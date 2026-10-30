@@ -139,16 +139,19 @@ def compute_smart_geometry(
     """
     metrics = get_screen_metrics(widget_or_parent)
 
-    # Maximum usable bounds inside available geometry (excluding taskbar)
-    max_allowed_w = max(min_w, int(metrics.avail_w * max_w_ratio))
-    max_allowed_h = max(min_h, min(int(metrics.avail_h * max_h_ratio), metrics.avail_h - margin_bottom))
+    # Hard screen limits (excluding taskbar and a tiny breathing room)
+    hard_max_w = max(320, metrics.avail_w - 16)
+    hard_max_h = max(260, metrics.avail_h - margin_bottom)
+
+    # Maximum usable bounds inside available geometry
+    clamped_min_w = min(min_w, hard_max_w)
+    clamped_min_h = min(min_h, hard_max_h)
+    max_allowed_w = min(hard_max_w, max(clamped_min_w, int(metrics.avail_w * max_w_ratio)))
+    max_allowed_h = min(hard_max_h, max(clamped_min_h, int(metrics.avail_h * max_h_ratio)))
 
     # Target dimensions: take ideal, clamped to max allowed and min size
-    target_w = min(ideal_w, max_allowed_w)
-    target_w = max(min(min_w, metrics.avail_w - 20), target_w)
-
-    target_h = min(ideal_h, max_allowed_h)
-    target_h = max(min(min_h, metrics.avail_h - margin_bottom), target_h)
+    target_w = max(clamped_min_w, min(ideal_w, max_allowed_w))
+    target_h = max(clamped_min_h, min(ideal_h, max_allowed_h))
 
     # Centering position within available work area
     x = metrics.avail_x + max(0, (metrics.avail_w - target_w) // 2)
@@ -179,6 +182,16 @@ def apply_smart_dialog_geometry(
         bool: True if the current screen is in compact mode (laptop / scaled DPI).
     """
     metrics = get_screen_metrics(dialog)
+    if dialog.layout() is not None:
+        dialog.layout().activate()
+        min_hint = dialog.minimumSizeHint()
+        if min_hint.width() > 0:
+            ideal_w = max(ideal_w, min_hint.width())
+            min_w = max(min_w, min_hint.width())
+        if min_hint.height() > 0:
+            ideal_h = max(ideal_h, min_hint.height())
+            min_h = max(min_h, min_hint.height())
+
     x, y, target_w, target_h, is_compact = compute_smart_geometry(
         widget_or_parent=dialog,
         ideal_w=ideal_w,
@@ -215,8 +228,21 @@ def ensure_window_fits_screen(window: QWidget, margin_bottom: int = 16) -> None:
 
     changed = False
 
-    # Height overflow check
+    # Respect layout minimumSizeHint so widgets never overlap on initial show
     max_allowed_h = metrics.avail_h - margin_bottom
+    if window.layout() is not None:
+        window.layout().activate()
+        min_hint = window.minimumSizeHint()
+        req_w = min(min_hint.width(), metrics.avail_w)
+        req_h = min(min_hint.height(), max_allowed_h)
+        if new_w < req_w:
+            new_w = req_w
+            changed = True
+        if new_h < req_h:
+            new_h = req_h
+            changed = True
+
+    # Height overflow check
     if new_h > max_allowed_h:
         new_h = max_allowed_h
         changed = True
@@ -250,6 +276,11 @@ def ensure_window_fits_screen(window: QWidget, margin_bottom: int = 16) -> None:
 
     if changed:
         try:
+            if window.minimumWidth() > metrics.avail_w or window.minimumHeight() > max_allowed_h:
+                window.setMinimumSize(
+                    min(window.minimumWidth(), max(300, metrics.avail_w - 16)),
+                    min(window.minimumHeight(), max(240, max_allowed_h)),
+                )
             window.setGeometry(new_x, new_y, new_w, new_h)
         except Exception as exc:
             logger.warning("Could not adjust window bounds: %s", exc)

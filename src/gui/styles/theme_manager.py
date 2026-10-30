@@ -13,13 +13,27 @@ from pathlib import Path
 from typing import Any
 
 from PyQt6.QtCore import QByteArray, QObject, QSize, Qt, pyqtSignal
-from PyQt6.QtGui import QIcon, QPainter, QPixmap
+from PyQt6.QtGui import QColor, QIcon, QPainter, QPalette, QPixmap
 from PyQt6.QtSvg import QSvgRenderer
 from PyQt6.QtWidgets import QApplication
 
 from src.gui.styles.tokens import (
+    COLOR_DARK_BG_CANVAS,
+    COLOR_DARK_BORDER_GRID,
+    COLOR_DARK_BRAND_PRIMARY,
+    COLOR_DARK_HEADER_BG,
+    COLOR_DARK_ROW_SELECTED,
+    COLOR_DARK_SURFACE,
     COLOR_DARK_TEXT_PRIMARY,
+    COLOR_DARK_TEXT_SECONDARY,
+    COLOR_LIGHT_BG_CANVAS,
+    COLOR_LIGHT_BORDER_GRID,
+    COLOR_LIGHT_BRAND_PRIMARY,
+    COLOR_LIGHT_HEADER_BG,
+    COLOR_LIGHT_ROW_SELECTED,
+    COLOR_LIGHT_SURFACE,
     COLOR_LIGHT_TEXT_PRIMARY,
+    COLOR_LIGHT_TEXT_SECONDARY,
 )
 
 logger = logging.getLogger(__name__)
@@ -145,6 +159,78 @@ class ThemeManager(QObject):
         logger.error(f"QSS stylesheet file not found: {qss_path}")
         return ""
 
+    @staticmethod
+    def build_palette(theme_name: str) -> QPalette:
+        """Build an explicit QPalette matching the effective theme ('light' or 'dark').
+
+        Prevents Windows OS Dark Mode from bleeding dark native backgrounds (#1e1e1e / #333333)
+        into QScrollArea viewports, QDateEdit, QSpinBox, QListWidget, or QCalendarWidget when
+        the application is running in Light Mode (and vice-versa).
+        """
+        is_dark = theme_name == "dark"
+        win_bg = QColor(COLOR_DARK_BG_CANVAS if is_dark else COLOR_LIGHT_BG_CANVAS)
+        base_bg = QColor(COLOR_DARK_SURFACE if is_dark else COLOR_LIGHT_SURFACE)
+        alt_bg = QColor(COLOR_DARK_HEADER_BG if is_dark else COLOR_LIGHT_HEADER_BG)
+        text_fg = QColor(COLOR_DARK_TEXT_PRIMARY if is_dark else COLOR_LIGHT_TEXT_PRIMARY)
+        muted_fg = QColor("#64748B" if is_dark else "#94A3B8")
+        placeholder_fg = QColor(COLOR_DARK_TEXT_SECONDARY if is_dark else COLOR_LIGHT_TEXT_SECONDARY)
+        btn_bg = QColor("#1E293B" if is_dark else COLOR_LIGHT_SURFACE)
+        highlight_bg = QColor(COLOR_DARK_ROW_SELECTED if is_dark else COLOR_LIGHT_ROW_SELECTED)
+        highlight_fg = QColor(COLOR_DARK_TEXT_PRIMARY if is_dark else COLOR_LIGHT_TEXT_PRIMARY)
+        accent_col = QColor(COLOR_DARK_BRAND_PRIMARY if is_dark else COLOR_LIGHT_BRAND_PRIMARY)
+        border_col = QColor(COLOR_DARK_BORDER_GRID if is_dark else COLOR_LIGHT_BORDER_GRID)
+
+        palette = QPalette()
+        for group in (QPalette.ColorGroup.Active, QPalette.ColorGroup.Inactive):
+            palette.setColor(group, QPalette.ColorRole.Window, win_bg)
+            palette.setColor(group, QPalette.ColorRole.WindowText, text_fg)
+            palette.setColor(group, QPalette.ColorRole.Base, base_bg)
+            palette.setColor(group, QPalette.ColorRole.AlternateBase, alt_bg)
+            palette.setColor(group, QPalette.ColorRole.ToolTipBase, base_bg)
+            palette.setColor(group, QPalette.ColorRole.ToolTipText, text_fg)
+            palette.setColor(group, QPalette.ColorRole.PlaceholderText, placeholder_fg)
+            palette.setColor(group, QPalette.ColorRole.Text, text_fg)
+            palette.setColor(group, QPalette.ColorRole.Button, btn_bg)
+            palette.setColor(group, QPalette.ColorRole.ButtonText, text_fg)
+            palette.setColor(group, QPalette.ColorRole.BrightText, QColor("#FFFFFF"))
+            palette.setColor(group, QPalette.ColorRole.Light, base_bg)
+            palette.setColor(group, QPalette.ColorRole.Midlight, alt_bg)
+            palette.setColor(group, QPalette.ColorRole.Mid, border_col)
+            palette.setColor(group, QPalette.ColorRole.Dark, border_col)
+            palette.setColor(group, QPalette.ColorRole.Shadow, QColor("#000000"))
+            palette.setColor(group, QPalette.ColorRole.Highlight, highlight_bg)
+            palette.setColor(group, QPalette.ColorRole.HighlightedText, highlight_fg)
+            palette.setColor(group, QPalette.ColorRole.Link, accent_col)
+            palette.setColor(group, QPalette.ColorRole.LinkVisited, accent_col)
+
+        disabled_bg = QColor("#111722" if is_dark else "#F1F5F9")
+        palette.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Window, win_bg)
+        palette.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.WindowText, muted_fg)
+        palette.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Base, disabled_bg)
+        palette.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.AlternateBase, disabled_bg)
+        palette.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Text, muted_fg)
+        palette.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Button, disabled_bg)
+        palette.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.ButtonText, muted_fg)
+        palette.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.PlaceholderText, muted_fg)
+        palette.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Highlight, highlight_bg)
+        palette.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.HighlightedText, muted_fg)
+        return palette
+
+    def _sync_app_palette_and_scheme(self, app: QApplication) -> None:
+        """Synchronize Qt6 QStyleHints colorScheme and QPalette with effective theme."""
+        try:
+            hints = app.styleHints()
+            if hints is not None and hasattr(hints, "setColorScheme") and hasattr(Qt, "ColorScheme"):
+                scheme = Qt.ColorScheme.Dark if self._effective_theme == "dark" else Qt.ColorScheme.Light
+                hints.setColorScheme(scheme)
+        except Exception as e:
+            logger.debug(f"Could not set Qt ColorScheme hint: {e}")
+
+        try:
+            app.setPalette(self.build_palette(self._effective_theme))
+        except Exception as e:
+            logger.debug(f"Could not set QApplication palette: {e}")
+
     def set_theme(
         self,
         theme_name: str,
@@ -171,22 +257,23 @@ class ThemeManager(QObject):
         if save_preference:
             self.save_theme(self._current_theme)
 
-        # Apply to running QApplication only if requested and changed
+        # Apply to running QApplication only if requested
         if apply_stylesheet:
             app = QApplication.instance()
             if app is not None and isinstance(app, QApplication):
+                self._sync_app_palette_and_scheme(app)
                 qss = self.get_stylesheet(self._effective_theme)
                 if app.styleSheet() != qss:
                     app.setStyleSheet(qss)
 
         self.theme_changed.emit(self._effective_theme)
-        eff_vn = "Sáng" if self._effective_theme == "light" else "Tối"
-        logger.debug(f"Kích hoạt giao diện: {self._current_theme} (áp dụng: {eff_vn})")
+        logger.debug("Activated theme: %s (effective: %s)", self._current_theme, self._effective_theme)
 
     def apply_theme_to_app(self) -> None:
-        """Apply the current effective stylesheet to active QApplication."""
+        """Apply the current effective palette, color scheme, and stylesheet to active QApplication."""
         app = QApplication.instance()
         if app is not None and isinstance(app, QApplication):
+            self._sync_app_palette_and_scheme(app)
             app.setStyleSheet(self.get_stylesheet(self._effective_theme))
 
     def get_icon_path(self, icon_name: str) -> Path:

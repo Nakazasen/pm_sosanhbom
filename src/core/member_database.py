@@ -34,14 +34,14 @@ from src.core.path_utils import (
 
 logger = logging.getLogger(__name__)
 
-# Default UNC Network path requested by User
+# Default UNC Network path requested by User (FQDN for cross-factory access VN/CN/JP)
 DEFAULT_SHARED_DB_PATH = (
-    r"\\fstvn01\Data\00_KDTVN Common(KDTVN共通)\⑤Production Engineering(製造技術)"
+    r"\\fstvn01.kdtvn.local\Data\00_KDTVN Common(KDTVN共通)\⑤Production Engineering(製造技術)"
     r"\Hang muc can luu\Vinh\Pm_sosanhBOM\ssbom_master.db"
 )
 
 DEFAULT_MEMBER_EXCEL_PATH = (
-    r"\\fstvn01\Data\00_KDTVN Common(KDTVN共通)\⑤Production Engineering(製造技術)"
+    r"\\fstvn01.kdtvn.local\Data\00_KDTVN Common(KDTVN共通)\⑤Production Engineering(製造技術)"
     r"\Hang muc can luu\Vinh\Pm_sosanhBOM\Danhsachthanhvien.xlsx"
 )
 

@@ -55,8 +55,17 @@ from src.automation.tc2412.standardizer import (
 )
 from src.gui.styles import (
     apply_smart_dialog_geometry,
+    auto_fit_table_columns,
     ensure_window_fits_screen,
     get_theme_manager,
+    setup_interactive_table,
+)
+from src.ui.i18n import (
+    format_date,
+    get_date_display_format,
+    get_i18n,
+    sanitize_error_for_user,
+    t,
 )
 
 logger = logging.getLogger(__name__)
@@ -545,13 +554,13 @@ class BOMPartStatus:
     @property
     def status_summary(self) -> str:
         if self.is_complete:
-            return "✓ Đã đầy đủ cả 2"
+            return t("plm_scan.status_complete")
         elif self.needs_r3:
-            return "⚠️ Cần tải bù SAP R3"
+            return t("plm_scan.status_needs_r3")
         elif self.needs_plm:
-            return "⚠️ Cần tải bù PLM"
+            return t("plm_scan.status_needs_plm")
         else:
-            return "- Chưa tải file nào"
+            return t("plm_scan.status_none")
 
 
 def extract_part_from_name(name: str) -> Optional[str]:
@@ -723,7 +732,7 @@ class UnifiedBOMDownloadWorker(QObject):
         """Run download and standardization pipeline according to selected mode."""
         total_parts = len(self.items)
         if total_parts == 0:
-            self.finished.emit(False, "Không có mã BOM nào để tải.")
+            self.finished.emit(False, t("plm_download.worker_no_parts"))
             return
 
         try:
@@ -756,18 +765,23 @@ class UnifiedBOMDownloadWorker(QObject):
         total_steps = total_parts * steps_per_part
         current_step = 0
 
-        self.progress.emit(2, f"Bắt đầu tải {total_parts} mã BOM (Chế độ: {self.mode})...")
-        self.log_message.emit(f"=== BẮT ĐẦU TIẾN TRÌNH TẢI BOM ===")
-        self.log_message.emit(f"[*] Chế độ thực hiện: {self.mode}")
-        self.log_message.emit(f"[*] Số lượng mã BOM: {total_parts}")
-        self.log_message.emit(f"[*] Thư mục lưu kết quả: {self.dest_dir}")
+        self.progress.emit(
+            2,
+            t("plm_download.worker_prog_start", total=total_parts, mode=self.mode),
+        )
+        self.log_message.emit(t("plm_download.worker_log_start_banner"))
+        self.log_message.emit(t("plm_download.worker_log_mode", mode=self.mode))
+        self.log_message.emit(t("plm_download.worker_log_count", count=total_parts))
+        self.log_message.emit(t("plm_download.worker_log_dest", path=self.dest_dir))
 
         # ---------------------------------------------------------------------
         # 1. Teamcenter TC24 PLM Download (No date parameter needed)
         # ---------------------------------------------------------------------
         if self.mode in (MODE_BOTH, MODE_PLM):
-            self.log_message.emit(f"\n>> BƯỚC 1: TẢI TỪ SIEMENS TEAMCENTER (TC24) [Tài khoản: {self.tc_account}]")
-            self.log_message.emit("   (Lưu ý: TC24 luôn tự động tải cây cấu trúc BOM mới nhất)")
+            self.log_message.emit(
+                t("plm_download.worker_log_step1_tc", account=self.tc_account)
+            )
+            self.log_message.emit(t("plm_download.worker_log_step1_note"))
 
             try:
                 from selenium.webdriver.common.by import By
@@ -794,8 +808,23 @@ class UnifiedBOMDownloadWorker(QObject):
                     part = item.part_number
                     current_step += 1
                     pct = int((current_step - 1) / total_steps * 95) + 2
-                    self.progress.emit(pct, f"[{current_step}/{total_steps}] TC24: Đang tải mã {part}...")
-                    self.log_message.emit(f"\n--- [TC24] Xử lý mã ({idx}/{total_parts}): {part} ---")
+                    self.progress.emit(
+                        pct,
+                        t(
+                            "plm_download.worker_prog_tc_item",
+                            step=current_step,
+                            total_steps=total_steps,
+                            part=part,
+                        ),
+                    )
+                    self.log_message.emit(
+                        t(
+                            "plm_download.worker_log_tc_item_header",
+                            idx=idx,
+                            total=total_parts,
+                            part=part,
+                        )
+                    )
 
                     tc_client = None
                     part_scratch = None
@@ -837,21 +866,27 @@ class UnifiedBOMDownloadWorker(QObject):
 
                             if not is_valid_raw:
                                 self.log_message.emit(
-                                    f"   [!] Bản lưu trữ {raw_file.name} không hoàn chỉnh (< 10 dòng hoặc lỗi). Sẽ tải mới từ TC24."
+                                    t("plm_download.worker_log_tc_invalid_backup", name=raw_file.name)
                                 )
                                 raw_file = None
 
                         target_dest = self.dest_dir / f"PLM_{part}.xlsx"
 
                         if raw_file and raw_file.exists():
-                            self.log_message.emit(f"[+] [TC24] Tìm thấy bản gốc lưu trữ: {raw_file.name}")
+                            self.log_message.emit(
+                                t("plm_download.worker_log_tc_found_backup", name=raw_file.name)
+                            )
                             orig_c, final_c = standardize_plm_file(
                                 raw_file,
                                 target_dest,
                                 prune_electrical=self.tc_auto_standardize,
                             )
                             self.log_message.emit(
-                                f"[+] [TC24] Chuẩn hóa 14 cột thành công: {orig_c:,} dòng raw -> {final_c:,} dòng chuẩn."
+                                t(
+                                    "plm_download.worker_log_tc_standardized_backup",
+                                    orig=f"{orig_c:,}",
+                                    final=f"{final_c:,}",
+                                )
                             )
                             plm_success += 1
                         else:
@@ -859,7 +894,9 @@ class UnifiedBOMDownloadWorker(QObject):
                             part_scratch = download_scratch / f"{part}_{int(time.time() * 1000)}"
                             part_scratch.mkdir(parents=True, exist_ok=True)
 
-                            self.log_message.emit(f"[*] [TC24] Khởi tạo phiên trình duyệt cô lập cho mã {part}...")
+                            self.log_message.emit(
+                                t("plm_download.worker_log_tc_init_browser", part=part)
+                            )
                             config = BrowserConfig(
                                 download_dir=part_scratch,
                                 headless=True,
@@ -867,12 +904,16 @@ class UnifiedBOMDownloadWorker(QObject):
                             sm = TC2412SessionManager(config=config)
                             tc_client = TC2412AutomationClient(session_manager=sm)
 
-                            self.log_message.emit(f"[*] [TC24] Đang đăng nhập tự động vào Teamcenter 2412 ({tc_user})...")
+                            self.log_message.emit(
+                                t("plm_download.worker_log_tc_login_start", user=tc_user)
+                            )
                             try:
                                 tc_client.login(username=tc_user, password=tc_pass)
-                                self.log_message.emit("[+] [TC24] Đăng nhập thành công! Bắt đầu trích xuất BOM.")
+                                self.log_message.emit(t("plm_download.worker_log_tc_login_ok"))
                             except Exception as login_err:
-                                self.log_message.emit(f"[-] [TC24] Cảnh báo đăng nhập: {login_err}")
+                                self.log_message.emit(
+                                    t("plm_download.worker_log_tc_login_warn", error=login_err)
+                                )
 
                             from selenium.common.exceptions import NoSuchElementException, StaleElementReferenceException
                             driver = tc_client.driver
@@ -889,12 +930,14 @@ class UnifiedBOMDownloadWorker(QObject):
                                 pass
 
                             # 1. Search item (allow up to 45s for heavy BOM queries)
-                            self.log_message.emit(f"[*] [TC24] Tìm kiếm mã {part} trên hệ thống...")
+                            self.log_message.emit(
+                                t("plm_download.worker_log_tc_search", part=part)
+                            )
                             tc_client.search_item(part, timeout=45)
                             time.sleep(2.5)
 
                             # 2. Content tab: Actively locate and click the Content tab element
-                            self.log_message.emit("   [*] Đang chuyển sang tab Content...")
+                            self.log_message.emit(t("plm_download.worker_log_tc_content_tab"))
                             content_tab_found = False
                             for attempt in range(10):
                                 tabs = driver.find_elements(
@@ -903,13 +946,13 @@ class UnifiedBOMDownloadWorker(QObject):
                                     " | //span[normalize-space()='Content' or @title='Content']"
                                     " | //li[contains(@class,'sw-tab')]//a[normalize-space()='Content']",
                                 )
-                                for t in tabs:
+                                for tab_el in tabs:
                                     try:
-                                        if t.is_displayed():
+                                        if tab_el.is_displayed():
                                             try:
-                                                t.click()
+                                                tab_el.click()
                                             except Exception:
-                                                driver.execute_script("arguments[0].click();", t)
+                                                driver.execute_script("arguments[0].click();", tab_el)
                                             content_tab_found = True
                                             break
                                     except Exception:
@@ -964,11 +1007,8 @@ class UnifiedBOMDownloadWorker(QObject):
                                     exp_below.click()
                                 except Exception:
                                     driver.execute_script("arguments[0].click();", exp_below)
-                                self.log_message.emit("   [*] Đang mở rộng toàn bộ cây BOM...")
+                                self.log_message.emit(t("plm_download.worker_log_tc_expanding"))
                                 time.sleep(15)
-
-                            # 4. Giữ chọn dòng gốc (Bỏ bước Select All theo khuyến nghị Slide 4:
-                            # giúp xuất toàn bộ cây cấu trúc assembly nhanh hơn, tránh lỗi tải DOM ảo và không làm vỡ Template).
 
                             # 5. Open Export to Excel
                             exp_imp_btn = wait.until(
@@ -1026,9 +1066,9 @@ class UnifiedBOMDownloadWorker(QObject):
                             )
                             has_ktct = ensure_ktct_trong_arrangement(driver, panel, wait)
                             if has_ktct:
-                                self.log_message.emit("   [+] Đã áp dụng quy tắc xuất KTCT_Trong (luật của KTCT_Trọng).")
+                                self.log_message.emit(t("plm_download.worker_log_tc_ktct_ok"))
                             else:
-                                self.log_message.emit("   [-] CẢNH BÁO: Chưa chọn được preset 'KTCT_Trong'. Tệp xuất có thể thiếu cột Parts Text!")
+                                self.log_message.emit(t("plm_download.worker_log_tc_ktct_warn"))
 
                             # Uncheck background for direct download
                             cbs = panel.find_elements(By.CSS_SELECTOR, "input[type='checkbox']")
@@ -1055,7 +1095,7 @@ class UnifiedBOMDownloadWorker(QObject):
                                 )
                             )
                             driver.execute_script("arguments[0].click();", export_btn)
-                            self.log_message.emit("   [*] Đã gửi yêu cầu Export, đang đợi máy chủ xuất file...")
+                            self.log_message.emit(t("plm_download.worker_log_tc_export_waiting"))
 
                             # Wait for download to complete and stabilize
                             start_dl_wait = time.time()
@@ -1107,7 +1147,7 @@ class UnifiedBOMDownloadWorker(QObject):
                                                 pass
 
                             if not downloaded_path:
-                                raise TimeoutError(f"Quá thời gian chờ tải file BOM cho {part}!")
+                                raise TimeoutError(t("plm_download.worker_err_tc_timeout", part=part))
 
                             # Ensure downloaded file has .xlsx extension for openpyxl compatibility
                             if downloaded_path.suffix.lower() not in (".xlsx", ".xlsm", ".xltx", ".xltm"):
@@ -1119,12 +1159,12 @@ class UnifiedBOMDownloadWorker(QObject):
                             # Convert macro-enabled Excel export to pure .xlsx
                             clean_xlsx = part_scratch / f"PLM_{part}.pure.xlsx"
                             if is_macro_file(downloaded_path):
-                                self.log_message.emit("   [*] Phát hiện file chứa macro/vba từ TC24, đang chuyển đổi sang pure .xlsx...")
+                                self.log_message.emit(t("plm_download.worker_log_tc_macro_convert"))
                                 conv_ok = convert_to_pure_xlsx(downloaded_path, clean_xlsx)
                                 if conv_ok and clean_xlsx.exists() and clean_xlsx.stat().st_size > 0:
                                     raw_source = clean_xlsx
                                 else:
-                                    self.log_message.emit("   [!] Chuyển đổi macro không khả dụng, giữ nguyên file gốc.")
+                                    self.log_message.emit(t("plm_download.worker_log_tc_macro_fallback"))
                                     raw_source = downloaded_path
                             else:
                                 raw_source = downloaded_path
@@ -1133,7 +1173,13 @@ class UnifiedBOMDownloadWorker(QObject):
                             bak_dir.mkdir(parents=True, exist_ok=True)
                             import shutil
                             shutil.copy2(raw_source, bak_dir / f"PLM_{part}.xlsx")
-                            self.log_message.emit(f"   [+] Đã lưu bản gốc trước khi lọc vào: {bak_dir_name}/PLM_{part}.xlsx")
+                            self.log_message.emit(
+                                t(
+                                    "plm_download.worker_log_tc_saved_backup",
+                                    bak_dir=bak_dir_name,
+                                    part=part,
+                                )
+                            )
 
                             # Standardize to 14 columns
                             orig_c, final_c = standardize_plm_file(
@@ -1141,7 +1187,13 @@ class UnifiedBOMDownloadWorker(QObject):
                                 target_dest,
                                 prune_electrical=self.tc_auto_standardize,
                             )
-                            self.log_message.emit(f"[+] [TC24] Tải và chuẩn hóa thành công: {orig_c:,} dòng raw -> {final_c:,} dòng chuẩn.")
+                            self.log_message.emit(
+                                t(
+                                    "plm_download.worker_log_tc_download_ok",
+                                    orig=f"{orig_c:,}",
+                                    final=f"{final_c:,}",
+                                )
+                            )
                             plm_success += 1
 
                             # Close Export command panel cleanly and clean up isolated scratch
@@ -1161,7 +1213,9 @@ class UnifiedBOMDownloadWorker(QObject):
                         if self.apply_bolocbom and target_dest.exists() and self.tc_auto_standardize:
                             try:
                                 from src.core.model_pruner import ModelPruner
-                                self.log_message.emit(f"   [*] [BolocBom] Đang áp dụng bộ lọc theo dòng máy '{part_model}'...")
+                                self.log_message.emit(
+                                    t("plm_download.worker_log_bolocbom_start", model=part_model)
+                                )
                                 pruner = ModelPruner()
                                 pruner.prune_excel_file(
                                     input_path=target_dest,
@@ -1173,11 +1227,20 @@ class UnifiedBOMDownloadWorker(QObject):
                                 pruned_rows = wb_p.active.max_row
                                 wb_p.close()
                                 self.log_message.emit(
-                                    f"[+] [BolocBom] Cắt tỉa theo quy tắc '{part_model}' thành công: "
-                                    f"còn lại {pruned_rows:,} dòng chuẩn."
+                                    t(
+                                        "plm_download.worker_log_bolocbom_ok",
+                                        model=part_model,
+                                        rows=f"{pruned_rows:,}",
+                                    )
                                 )
                             except Exception as prune_err:
-                                self.log_message.emit(f"   [!] [BolocBom] Cảnh báo khi áp dụng bộ lọc {part_model}: {prune_err}")
+                                self.log_message.emit(
+                                    t(
+                                        "plm_download.worker_log_bolocbom_warn",
+                                        model=part_model,
+                                        error=prune_err,
+                                    )
+                                )
 
                         # Sync to engineer subfolder if exists
                         if self.dest_dir.exists():
@@ -1186,14 +1249,18 @@ class UnifiedBOMDownloadWorker(QObject):
                                     import shutil
                                     sub_file = d / f"PLM_{part}.xlsx"
                                     shutil.copy2(target_dest, sub_file)
-                                    self.log_message.emit(f"[+] [TC24] Đã đồng bộ sang thư mục kỹ sư: {d.name}")
+                                    self.log_message.emit(
+                                        t("plm_download.worker_log_tc_sync_subfolder", folder=d.name)
+                                    )
                                     break
 
                     except Exception as exc:
                         import traceback
                         logger.error("TC24 error for %s: %s\n%s", part, exc, traceback.format_exc())
-                        error_messages.append(f"TC24 ({part}): {exc}")
-                        self.log_message.emit(f"[-] [TC24] LỖI khi xử lý mã {part}: {exc}")
+                        error_messages.append(f"TC24 ({part}): {sanitize_error_for_user(exc)}")
+                        self.log_message.emit(
+                            t("plm_download.worker_log_tc_item_error", part=part, error=exc)
+                        )
                     finally:
                         if tc_client is not None:
                             try:
@@ -1208,8 +1275,12 @@ class UnifiedBOMDownloadWorker(QObject):
                                 pass
 
             except Exception as outer_tc_exc:
-                error_messages.append(f"TC24 (Kết nối/Đăng nhập): {outer_tc_exc}")
-                self.log_message.emit(f"[-] [TC24] Sự cố kết nối Teamcenter: {outer_tc_exc}")
+                error_messages.append(
+                    t("plm_download.worker_err_tc_connect", error=sanitize_error_for_user(outer_tc_exc))
+                )
+                self.log_message.emit(
+                    t("plm_download.worker_log_tc_connect_error", error=outer_tc_exc)
+                )
             finally:
                 if tc_client is not None:
                     try:
@@ -1221,17 +1292,24 @@ class UnifiedBOMDownloadWorker(QObject):
         # 2. SAP R3 CS12 Multilevel BOM Download (Uses per-BOM or default date)
         # ---------------------------------------------------------------------
         if self.mode in (MODE_BOTH, MODE_SAP):
-            self.log_message.emit(f"\n>> BƯỚC 2: TẢI TỪ SAP R3 (CS12) [Plant: {self.sap_plant}, Usage: {self.sap_bom_usage}]")
+            self.log_message.emit(
+                t(
+                    "plm_download.worker_log_step2_sap",
+                    plant=self.sap_plant,
+                    usage=self.sap_bom_usage,
+                )
+            )
             conn_mgr = None
             sap_service = None
             try:
                 try:
                     from src.automation.sap.connection import SAPConnectionManager
                     from src.automation.sap.cs12 import CS12Service
-                    from src.automation.sap.models import CS12Params
+                    from src.automation.sap.models import CS12Params, SAPCredentials
 
-                    self.log_message.emit("[*] [SAP R3] Đang kết nối tới SAP GUI (chế độ chạy ngầm / ẩn)...")
-                    conn_mgr = SAPConnectionManager()
+                    self.log_message.emit(t("plm_download.worker_log_sap_connecting"))
+                    sap_creds = SAPCredentials.from_settings(prefer_plant=self.sap_plant)
+                    conn_mgr = SAPConnectionManager(credentials=sap_creds)
                     session = conn_mgr.get_or_create_session()
                     _minimize_sap_window(session)
 
@@ -1245,26 +1323,57 @@ class UnifiedBOMDownloadWorker(QObject):
                         status_callback=_on_sap_status,
                         on_session_refreshed=_minimize_sap_window,
                     )
-                    self.log_message.emit("[+] [SAP R3] Kết nối phiên SAP GUI thành công (chế độ ẩn hoàn toàn)!")
+                    self.log_message.emit(t("plm_download.worker_log_sap_connected"))
                 except Exception as conn_exc:
-                    sap_tip = "Gợi ý: Mở SAP GUI (đăng nhập vào hệ thống P1J) và kiểm tra mục Scripting đã Enable"
-                    error_messages.append(f"SAP R3 (Kết nối GUI): {conn_exc} ({sap_tip})")
-                    self.log_message.emit(f"[-] [SAP R3] Không thể kết nối SAP GUI: {conn_exc}")
+                    sap_tip = t("plm_download.worker_sap_tip")
+                    error_messages.append(
+                        t(
+                            "plm_download.worker_err_sap_connect",
+                            error=sanitize_error_for_user(conn_exc),
+                            tip=sap_tip,
+                        )
+                    )
+                    self.log_message.emit(
+                        t("plm_download.worker_log_sap_connect_failed", error=conn_exc)
+                    )
                     self.log_message.emit(f"    ({sap_tip})")
 
                 for idx, item in enumerate(self.items, 1):
                     part = item.part_number
                     eff_date = self.custom_dates_map.get(part, self.sap_default_date)
-                    date_tag = f"Ngày riêng: {eff_date.strftime('%Y/%m/%d')}" if part in self.custom_dates_map else f"Ngày chung: {eff_date.strftime('%Y/%m/%d')}"
+                    date_str = format_date(eff_date)
+                    date_tag = (
+                        t("plm_download.worker_date_custom", date=date_str)
+                        if part in self.custom_dates_map
+                        else t("plm_download.worker_date_default", date=date_str)
+                    )
 
                     current_step += 1
                     pct = int((current_step - 1) / total_steps * 95) + 2
-                    self.progress.emit(pct, f"[{current_step}/{total_steps}] SAP R3: Đang tải CS12 cho {part}...")
-                    self.log_message.emit(f"\n--- [SAP R3] Xử lý mã ({idx}/{total_parts}): {part} | {date_tag} ---")
+                    self.progress.emit(
+                        pct,
+                        t(
+                            "plm_download.worker_prog_sap_item",
+                            step=current_step,
+                            total_steps=total_steps,
+                            part=part,
+                        ),
+                    )
+                    self.log_message.emit(
+                        t(
+                            "plm_download.worker_log_sap_item_header",
+                            idx=idx,
+                            total=total_parts,
+                            part=part,
+                            date_tag=date_tag,
+                        )
+                    )
 
                     if sap_service is None:
-                        error_messages.append(f"SAP R3 ({part}): Bỏ qua do không có kết nối SAP GUI.")
-                        self.log_message.emit(f"[-] [SAP R3] Bỏ qua mã {part} do không có kết nối SAP GUI.")
+                        error_messages.append(t("plm_download.worker_err_sap_skipped", part=part))
+                        self.log_message.emit(
+                            t("plm_download.worker_log_sap_skipped", part=part)
+                        )
                         continue
 
                     try:
@@ -1279,32 +1388,43 @@ class UnifiedBOMDownloadWorker(QObject):
                         export_result = sap_service.execute_cs12_and_export(params)
                         if export_result.success:
                             self.log_message.emit(
-                                f"[+] [SAP R3] Xuất BOM CS12 thành công: {params.expected_filename} "
-                                f"({export_result.execution_time_sec:.1f}s)"
+                                t(
+                                    "plm_download.worker_log_sap_export_ok",
+                                    filename=params.expected_filename,
+                                    sec=f"{export_result.execution_time_sec:.1f}",
+                                )
                             )
                             sap_success += 1
                         else:
                             error_messages.append(f"SAP R3 ({part}): {export_result.error_message}")
                             self.log_message.emit(
-                                f"[-] [SAP R3] Lỗi từ SAP khi xử lý mã {part}: {export_result.error_message}"
+                                t(
+                                    "plm_download.worker_log_sap_export_err",
+                                    part=part,
+                                    error=export_result.error_message,
+                                )
                             )
                     except Exception as sap_err:
-                        error_messages.append(f"SAP R3 ({part}): {sap_err}")
-                        self.log_message.emit(f"[-] [SAP R3] LỖI khi tải CS12 mã {part}: {sap_err}")
+                        error_messages.append(f"SAP R3 ({part}): {sanitize_error_for_user(sap_err)}")
+                        self.log_message.emit(
+                            t("plm_download.worker_log_sap_item_error", part=part, error=sap_err)
+                        )
             finally:
                 if conn_mgr is not None and self.sap_auto_logout:
                     try:
                         if sap_service is not None or conn_mgr.is_connected():
-                            self.log_message.emit("\n[*] [SAP R3] Đang tự động đăng xuất và thoát tài khoản SAP R3 (/nex)...")
+                            self.log_message.emit(t("plm_download.worker_log_sap_logging_out"))
                             logged_off = conn_mgr.logoff_and_exit(close_saplogon=True)
                             if logged_off:
-                                self.log_message.emit("[+] [SAP R3] Đã thoát tài khoản và đóng ứng dụng SAP GUI an toàn.")
+                                self.log_message.emit(t("plm_download.worker_log_sap_logged_out_ok"))
                             else:
-                                self.log_message.emit("[*] [SAP R3] Phiên SAP GUI đã đóng hoặc đã ngắt kết nối trước đó; đã dọn dẹp tiến trình an toàn.")
+                                self.log_message.emit(t("plm_download.worker_log_sap_already_closed"))
                         else:
                             conn_mgr.logoff_and_exit(close_saplogon=True)
                     except Exception as logout_err:
-                        self.log_message.emit(f"[-] [SAP R3] Cảnh báo khi thoát SAP GUI: {logout_err}")
+                        self.log_message.emit(
+                            t("plm_download.worker_log_sap_logout_warn", error=logout_err)
+                        )
                     finally:
                         sap_service = None
                         session = None
@@ -1324,25 +1444,39 @@ class UnifiedBOMDownloadWorker(QObject):
 
         summary_lines = []
         if self.mode in (MODE_BOTH, MODE_PLM):
-            summary_lines.append(f"• Teamcenter TC24: Thành công {plm_success}/{total_parts} mã BOM.")
+            summary_lines.append(
+                t("plm_download.worker_summary_tc", success=plm_success, total=total_parts)
+            )
         if self.mode in (MODE_BOTH, MODE_SAP):
-            summary_lines.append(f"• SAP R3: Thành công {sap_success}/{total_parts} mã BOM.")
+            summary_lines.append(
+                t("plm_download.worker_summary_sap", success=sap_success, total=total_parts)
+            )
 
         full_summary = "\n".join(summary_lines)
 
         if successful_ops == 0:
-            final_status = f"Thất bại (0/{total_ops} tác vụ hoàn thành)"
+            final_status = t("plm_download.worker_status_failed", total=total_ops)
             self.progress.emit(100, final_status)
         elif successful_ops < total_ops:
-            final_status = f"Hoàn thành một phần ({successful_ops}/{total_ops} tác vụ hoàn thành)"
+            final_status = t(
+                "plm_download.worker_status_partial",
+                success=successful_ops,
+                total=total_ops,
+            )
             self.progress.emit(100, final_status)
         else:
-            final_status = f"Hoàn tất thành công toàn bộ ({successful_ops}/{total_ops} tác vụ)"
+            final_status = t(
+                "plm_download.worker_status_complete",
+                success=successful_ops,
+                total=total_ops,
+            )
             self.progress.emit(100, final_status)
 
-        self.log_message.emit(f"\n=== TỔNG KẾT TIẾN TRÌNH ===\n{full_summary}")
+        self.log_message.emit(t("plm_download.worker_log_summary_header", summary=full_summary))
         if error_messages:
-            self.log_message.emit(f"\n[!] CHI TIẾT SỰ CỐ GẶP PHẢI ({len(error_messages)}):")
+            self.log_message.emit(
+                t("plm_download.worker_log_errors_header", count=len(error_messages))
+            )
             for err in error_messages:
                 self.log_message.emit(f"   * {err}")
 
@@ -1373,7 +1507,9 @@ class BOMScanDialog(QDialog):
         self.selected_parts: List[str] = []
         self._scanned_items: List[BOMPartStatus] = []
 
-        self.setWindowTitle("Quét & Lựa chọn Mã BOM (Phân tích PLM & SAP R3)")
+        self.setWindowTitle(t("plm_scan.title"))
+        self._is_compact = False
+        self._init_ui()
         self._is_compact = apply_smart_dialog_geometry(
             self,
             ideal_w=800,
@@ -1384,8 +1520,8 @@ class BOMScanDialog(QDialog):
             max_h_ratio=0.84,
             margin_bottom=20,
         )
-        self._init_ui()
         self._refresh_scan()
+        get_i18n().subscribe(self.retranslate_ui)
 
     def showEvent(self, event: Any) -> None:
         """Ensure scan dialog is securely clamped within available screen boundaries."""
@@ -1401,14 +1537,14 @@ class BOMScanDialog(QDialog):
         layout.setSpacing(10)
 
         # 1. Source selector
-        source_group = QGroupBox("Nguồn dữ liệu quét mã máy / BOM")
-        sg_layout = QVBoxLayout(source_group)
+        self.source_group = QGroupBox(t("plm_scan.group_source"))
+        sg_layout = QVBoxLayout(self.source_group)
         sg_layout.setSpacing(6)
 
         self.btn_group_source = QButtonGroup(self)
 
         row_folder = QHBoxLayout()
-        self.rb_folder = QRadioButton("Quét từ Thư mục:")
+        self.rb_folder = QRadioButton(t("plm_scan.rb_folder"))
         self.rb_folder.setChecked(True)
         self.btn_group_source.addButton(self.rb_folder)
         row_folder.addWidget(self.rb_folder)
@@ -1418,7 +1554,7 @@ class BOMScanDialog(QDialog):
         self.edit_scan_dir.setReadOnly(True)
         row_folder.addWidget(self.edit_scan_dir, stretch=1)
 
-        self.btn_browse_scan = QPushButton(" Duyệt...")
+        self.btn_browse_scan = QPushButton(t("plm_scan.btn_browse"))
         self.btn_browse_scan.setIcon(theme_mgr.get_styled_icon("folder"))
         self.btn_browse_scan.clicked.connect(self._browse_scan_dir)
         row_folder.addWidget(self.btn_browse_scan)
@@ -1428,9 +1564,9 @@ class BOMScanDialog(QDialog):
         row_proj = QHBoxLayout()
         proj_count = len(self.project_parts)
         proj_text = (
-            f"Lấy từ Dự án hiện tại ({proj_count} mã máy đã khai báo ở Bước 1)"
+            t("plm_scan.rb_project_count", count=proj_count)
             if proj_count > 0
-            else "Lấy từ Dự án hiện tại (Chưa có mã nào trong dự án)"
+            else t("plm_scan.rb_project_empty")
         )
         self.rb_project = QRadioButton(proj_text)
         self.rb_project.setEnabled(proj_count > 0)
@@ -1438,48 +1574,58 @@ class BOMScanDialog(QDialog):
         row_proj.addWidget(self.rb_project)
         row_proj.addStretch()
 
-        self.btn_refresh = QPushButton(" Quét lại")
+        self.btn_refresh = QPushButton(t("plm_scan.btn_rescan"))
         self.btn_refresh.setIcon(theme_mgr.get_styled_icon("refresh"))
         self.btn_refresh.clicked.connect(self._refresh_scan)
         row_proj.addWidget(self.btn_refresh)
         sg_layout.addLayout(row_proj)
 
         self.rb_folder.toggled.connect(self._on_source_toggled)
-        layout.addWidget(source_group)
+        layout.addWidget(self.source_group)
 
         # 2. Quick Filter Toolbar
+        is_dark = theme_mgr.is_dark()
         filter_box = QHBoxLayout()
-        filter_lbl = QLabel("<b>Chọn nhanh theo trạng thái:</b>")
-        filter_lbl.setStyleSheet("color: #1E293B; font-size: 11.5px;")
-        filter_box.addWidget(filter_lbl)
+        self.filter_lbl = QLabel(t("plm_scan.lbl_quick_filter"))
+        self.filter_lbl.setStyleSheet(f"color: {'#E2E8F0' if is_dark else '#1E293B'}; font-size: 11.5px;")
+        filter_box.addWidget(self.filter_lbl)
 
-        self.btn_sel_all = QPushButton("⚡ Tất cả mã")
+        self.btn_sel_all = QPushButton(t("plm_scan.btn_sel_all_init"))
         self.btn_sel_all.setStyleSheet("padding: 3px 8px; font-weight: bold;")
         self.btn_sel_all.clicked.connect(self._select_all)
         filter_box.addWidget(self.btn_sel_all)
 
-        self.btn_sel_missing_r3 = QPushButton("⚠️ Chỉ thiếu R3")
+        self.btn_sel_missing_r3 = QPushButton(t("plm_scan.btn_sel_missing_r3_init"))
+        r3_bg = "#451A03" if is_dark else "#FEF3C7"
+        r3_fg = "#FCD34D" if is_dark else "#92400E"
+        r3_bd = "#D97706" if is_dark else "#FDE68A"
         self.btn_sel_missing_r3.setStyleSheet(
-            "background-color: #FEF3C7; color: #92400E; border: 1px solid #FDE68A; font-weight: bold; padding: 3px 8px; border-radius: 4px;"
+            f"background-color: {r3_bg}; color: {r3_fg}; border: 1px solid {r3_bd}; font-weight: bold; padding: 3px 8px; border-radius: 4px;"
         )
         self.btn_sel_missing_r3.clicked.connect(self._select_missing_r3)
         filter_box.addWidget(self.btn_sel_missing_r3)
 
-        self.btn_sel_missing_plm = QPushButton("⚠️ Chỉ thiếu PLM")
+        self.btn_sel_missing_plm = QPushButton(t("plm_scan.btn_sel_missing_plm_init"))
+        plm_bg = "#0C4A6E" if is_dark else "#E0F2FE"
+        plm_fg = "#7DD3FC" if is_dark else "#0369A1"
+        plm_bd = "#0284C7" if is_dark else "#BAE6FD"
         self.btn_sel_missing_plm.setStyleSheet(
-            "background-color: #E0F2FE; color: #0369A1; border: 1px solid #BAE6FD; font-weight: bold; padding: 3px 8px; border-radius: 4px;"
+            f"background-color: {plm_bg}; color: {plm_fg}; border: 1px solid {plm_bd}; font-weight: bold; padding: 3px 8px; border-radius: 4px;"
         )
         self.btn_sel_missing_plm.clicked.connect(self._select_missing_plm)
         filter_box.addWidget(self.btn_sel_missing_plm)
 
-        self.btn_sel_complete = QPushButton("✅ Đã đủ cả 2")
+        self.btn_sel_complete = QPushButton(t("plm_scan.btn_sel_complete_init"))
+        cmp_bg = "#064E3B" if is_dark else "#DCFCE7"
+        cmp_fg = "#6EE7B7" if is_dark else "#166534"
+        cmp_bd = "#059669" if is_dark else "#BBF7D0"
         self.btn_sel_complete.setStyleSheet(
-            "background-color: #DCFCE7; color: #166534; border: 1px solid #BBF7D0; padding: 3px 8px; border-radius: 4px;"
+            f"background-color: {cmp_bg}; color: {cmp_fg}; border: 1px solid {cmp_bd}; padding: 3px 8px; border-radius: 4px;"
         )
         self.btn_sel_complete.clicked.connect(self._select_complete)
         filter_box.addWidget(self.btn_sel_complete)
 
-        self.btn_sel_none = QPushButton("Bỏ chọn hết")
+        self.btn_sel_none = QPushButton(t("plm_scan.btn_sel_none"))
         self.btn_sel_none.setStyleSheet("padding: 3px 8px;")
         self.btn_sel_none.clicked.connect(self._select_none)
         filter_box.addWidget(self.btn_sel_none)
@@ -1490,48 +1636,49 @@ class BOMScanDialog(QDialog):
         # 3. Status Table
         self.table = QTableWidget(0, 5)
         self.table.setHorizontalHeaderLabels([
-            "Chọn",
-            "Mã máy / BOM",
-            "Trạng thái BOM PLM",
-            "Trạng thái BOM SAP R3",
-            "Trạng thái / Đề xuất",
+            t("plm_scan.col_select"),
+            t("plm_scan.col_part"),
+            t("plm_scan.col_plm_status"),
+            t("plm_scan.col_r3_status"),
+            t("plm_scan.col_summary"),
         ])
-        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
-        self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
-        self.table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
-        self.table.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
+        setup_interactive_table(
+            self.table,
+            default_widths={0: 60, 1: 130, 2: 170, 3: 170, 4: 200},
+            min_widths={0: 48, 1: 100, 2: 120, 3: 120, 4: 130},
+            stretch_cols=[2, 3, 4],
+        )
         self.table.verticalHeader().setDefaultSectionSize(28)
         self.table.setShowGrid(True)
         self.table.setAlternatingRowColors(True)
-        self.table.setStyleSheet("QTableWidget { gridline-color: #CBD5E1; }")
+        self.table.setStyleSheet(f"QTableWidget {{ gridline-color: {'#334155' if is_dark else '#CBD5E1'}; }}")
         self.table.itemChanged.connect(self._on_table_item_changed)
         layout.addWidget(self.table, stretch=1)
 
         # 4. Bottom bar
         bottom_layout = QHBoxLayout()
 
-        self.chk_auto_suggest = QCheckBox("Tự động hiển thị thanh gợi ý nhanh khi mở cửa sổ tải BOM")
+        self.chk_auto_suggest = QCheckBox(t("plm_scan.chk_auto_suggest"))
         self.chk_auto_suggest.setChecked(is_bom_scan_suggestion_enabled(self.config_path))
         self.chk_auto_suggest.toggled.connect(self._on_toggle_suggestion_pref)
         bottom_layout.addWidget(self.chk_auto_suggest)
 
         bottom_layout.addStretch()
 
-        self.lbl_selected_summary = QLabel("Đã chọn: 0 mã")
-        self.lbl_selected_summary.setStyleSheet("font-weight: bold; color: #0F172A;")
+        self.lbl_selected_summary = QLabel(t("plm_scan.lbl_selected_init"))
+        self.lbl_selected_summary.setStyleSheet(f"font-weight: bold; color: {'#F8FAFC' if is_dark else '#0F172A'};")
         bottom_layout.addWidget(self.lbl_selected_summary)
 
-        self.btn_apply_filter = QPushButton("⚡ Lọc lại file có sẵn...")
+        self.btn_apply_filter = QPushButton(t("plm_scan.btn_apply_filter"))
         self.btn_apply_filter.setFont(QFont("Calibri", 9, QFont.Weight.Bold))
         self.btn_apply_filter.setStyleSheet(
             "background-color: #2563EB; color: white; border-radius: 4px; padding: 6px 12px;"
         )
-        self.btn_apply_filter.setToolTip("Lọc lại các file Excel PLM trong thư mục này theo bộ quy tắc mà không cần tải lại từ TC24")
+        self.btn_apply_filter.setToolTip(t("plm_scan.tooltip_apply_filter"))
         self.btn_apply_filter.clicked.connect(self._on_apply_standalone_filter)
         bottom_layout.addWidget(self.btn_apply_filter)
 
-        self.btn_confirm = QPushButton(" Nạp vào danh sách tải")
+        self.btn_confirm = QPushButton(t("plm_scan.btn_confirm"))
         self.btn_confirm.setIcon(theme_mgr.get_styled_icon("download", color="#FFFFFF"))
         self.btn_confirm.setStyleSheet(
             "background-color: #059669; color: white; font-weight: bold; padding: 6px 14px; border-radius: 4px;"
@@ -1539,11 +1686,39 @@ class BOMScanDialog(QDialog):
         self.btn_confirm.clicked.connect(self._confirm_selection)
         bottom_layout.addWidget(self.btn_confirm)
 
-        self.btn_close = QPushButton("Đóng")
+        self.btn_close = QPushButton(t("common.close"))
         self.btn_close.clicked.connect(self.reject)
         bottom_layout.addWidget(self.btn_close)
 
         layout.addLayout(bottom_layout)
+
+    def retranslate_ui(self, _lang: str | None = None) -> None:
+        self.setWindowTitle(t("plm_scan.title"))
+        self.source_group.setTitle(t("plm_scan.group_source"))
+        self.rb_folder.setText(t("plm_scan.rb_folder"))
+        self.btn_browse_scan.setText(t("plm_scan.btn_browse"))
+        proj_count = len(self.project_parts)
+        self.rb_project.setText(
+            t("plm_scan.rb_project_count", count=proj_count)
+            if proj_count > 0
+            else t("plm_scan.rb_project_empty")
+        )
+        self.btn_refresh.setText(t("plm_scan.btn_rescan"))
+        self.filter_lbl.setText(t("plm_scan.lbl_quick_filter"))
+        self.btn_sel_none.setText(t("plm_scan.btn_sel_none"))
+        self.table.setHorizontalHeaderLabels([
+            t("plm_scan.col_select"),
+            t("plm_scan.col_part"),
+            t("plm_scan.col_plm_status"),
+            t("plm_scan.col_r3_status"),
+            t("plm_scan.col_summary"),
+        ])
+        self.chk_auto_suggest.setText(t("plm_scan.chk_auto_suggest"))
+        self.btn_apply_filter.setText(t("plm_scan.btn_apply_filter"))
+        self.btn_apply_filter.setToolTip(t("plm_scan.tooltip_apply_filter"))
+        self.btn_confirm.setText(t("plm_scan.btn_confirm"))
+        self.btn_close.setText(t("common.close"))
+        self._refresh_scan()
 
     def _on_apply_standalone_filter(self) -> None:
         """Open Standalone BOM Filtering dialog initialized with the current scan directory."""
@@ -1557,7 +1732,7 @@ class BOMScanDialog(QDialog):
     def _browse_scan_dir(self) -> None:
         folder = QFileDialog.getExistingDirectory(
             self,
-            "Chọn thư mục để quét mã BOM",
+            t("plm_scan.browse_dialog_title"),
             str(self.dest_dir),
         )
         if folder:
@@ -1615,11 +1790,11 @@ class BOMScanDialog(QDialog):
 
             # Col 2: PLM status
             if itm.has_plm:
-                sz_str = f"{itm.plm_size // 1024:,} KB" if itm.plm_size > 0 else "Có file"
-                plm_text = f"✓ Đã có ({sz_str})"
+                sz_str = f"{itm.plm_size // 1024:,} KB" if itm.plm_size > 0 else t("plm_scan.has_file")
+                plm_text = t("plm_scan.file_present", size=sz_str)
                 plm_color = QColor("#059669")
             else:
-                plm_text = "✗ Chưa có"
+                plm_text = t("plm_scan.file_missing")
                 plm_color = QColor("#DC2626")
             plm_item = QTableWidgetItem(plm_text)
             plm_item.setForeground(plm_color)
@@ -1628,11 +1803,11 @@ class BOMScanDialog(QDialog):
 
             # Col 3: SAP R3 status
             if itm.has_r3:
-                sz_str = f"{itm.r3_size // 1024:,} KB" if itm.r3_size > 0 else "Có file"
-                r3_text = f"✓ Đã có ({sz_str})"
+                sz_str = f"{itm.r3_size // 1024:,} KB" if itm.r3_size > 0 else t("plm_scan.has_file")
+                r3_text = t("plm_scan.file_present", size=sz_str)
                 r3_color = QColor("#059669")
             else:
-                r3_text = "✗ Chưa có"
+                r3_text = t("plm_scan.file_missing")
                 r3_color = QColor("#DC2626")
             r3_item = QTableWidgetItem(r3_text)
             r3_item.setForeground(r3_color)
@@ -1664,12 +1839,13 @@ class BOMScanDialog(QDialog):
                     it.setCheckState(Qt.CheckState.Checked)
 
         self.table.blockSignals(False)
+        auto_fit_table_columns(self.table)
 
         # Update filter button texts
-        self.btn_sel_all.setText(f"⚡ Tất cả ({len(self._scanned_items)})")
-        self.btn_sel_missing_r3.setText(f"⚠️ Chỉ thiếu R3 ({count_missing_r3})")
-        self.btn_sel_missing_plm.setText(f"⚠️ Chỉ thiếu PLM ({count_missing_plm})")
-        self.btn_sel_complete.setText(f"✅ Đã đủ cả 2 ({count_complete})")
+        self.btn_sel_all.setText(t("plm_scan.btn_sel_all_count", count=len(self._scanned_items)))
+        self.btn_sel_missing_r3.setText(t("plm_scan.btn_sel_missing_r3_count", count=count_missing_r3))
+        self.btn_sel_missing_plm.setText(t("plm_scan.btn_sel_missing_plm_count", count=count_missing_plm))
+        self.btn_sel_complete.setText(t("plm_scan.btn_sel_complete_count", count=count_complete))
 
         self._update_selected_count()
 
@@ -1679,7 +1855,9 @@ class BOMScanDialog(QDialog):
             1 for r in range(total)
             if self.table.item(r, 0) and self.table.item(r, 0).checkState() == Qt.CheckState.Checked
         )
-        self.lbl_selected_summary.setText(f"Đã chọn: {checked} / {total} mã")
+        self.lbl_selected_summary.setText(
+            t("plm_scan.lbl_selected_count", checked=checked, total=total)
+        )
 
     def _on_table_item_changed(self, item: QTableWidgetItem) -> None:
         if item.column() == 0:
@@ -1742,7 +1920,11 @@ class BOMScanDialog(QDialog):
                 chosen.append(p_it.text().strip())
 
         if not chosen:
-            QMessageBox.warning(self, "Chưa chọn mã", "Vui lòng tích chọn ít nhất một mã BOM để nạp!")
+            QMessageBox.warning(
+                self,
+                t("plm_scan.msg_none_selected_title"),
+                t("plm_scan.msg_none_selected_body"),
+            )
             return
 
         self.selected_parts = chosen
@@ -1801,7 +1983,9 @@ class PLMDownloadDialog(QDialog):
         self._detected_model_name: str | None = None
         self._detected_models_map: Dict[str, str] = {}
 
-        self.setWindowTitle("Tải Tự Động BOM Đa Nguồn (Siemens TC24 & SAP R3)")
+        self.setWindowTitle(t("plm_download.title"))
+        self._is_compact = False
+        self._init_ui()
         self._is_compact = apply_smart_dialog_geometry(
             self,
             ideal_w=880,
@@ -1812,8 +1996,8 @@ class PLMDownloadDialog(QDialog):
             max_h_ratio=0.86,
             margin_bottom=20,
         )
-        self._init_ui()
         self._update_smart_suggestion()
+        get_i18n().subscribe(self.retranslate_ui)
 
     def showEvent(self, event: Any) -> None:
         """Ensure download dialog is safely positioned within available work area."""
@@ -1843,8 +2027,8 @@ class PLMDownloadDialog(QDialog):
                                     self._stale_threads = []
                                 self._stale_threads.append(thread)
                                 thread.finished.connect(
-                                    lambda t=thread: self._stale_threads.remove(t)
-                                    if hasattr(self, "_stale_threads") and t in self._stale_threads
+                                    lambda t_ref=thread: self._stale_threads.remove(t_ref)
+                                    if hasattr(self, "_stale_threads") and t_ref in self._stale_threads
                                     else None
                                 )
                                 self.thread = None
@@ -1904,45 +2088,45 @@ class PLMDownloadDialog(QDialog):
         scroll_area.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
 
         scroll_content = QWidget()
+        scroll_content.setObjectName("scroll_content")
         layout = QVBoxLayout(scroll_content)
         layout.setContentsMargins(2, 2, 4, 2)
         layout.setSpacing(6 if getattr(self, "_is_compact", False) else 8)
 
         # Header with non-tech explanation
+        is_dark = theme_mgr.is_dark()
         header_box = QGroupBox()
-        header_box.setStyleSheet("background-color: #f8fafc; border: 1px solid #e2e8f0; border-radius: 6px;")
+        hdr_bg = "#1E293B" if is_dark else "#f8fafc"
+        hdr_bd = "#334155" if is_dark else "#e2e8f0"
+        header_box.setStyleSheet(f"background-color: {hdr_bg}; border: 1px solid {hdr_bd}; border-radius: 6px;")
         hb_layout = QVBoxLayout(header_box)
         hb_layout.setContentsMargins(10, 6, 10, 6)
         hb_layout.setSpacing(2)
 
-        title_lbl = QLabel("<b>HƯỚNG DẪN 3 BƯỚC TẢI BOM TỰ ĐỘNG</b>")
-        title_lbl.setStyleSheet("color: #1e293b; font-size: 13px;")
-        hb_layout.addWidget(title_lbl)
+        self.title_lbl = QLabel(t("plm_download.guide_title"))
+        self.title_lbl.setStyleSheet(f"color: {'#F8FAFC' if is_dark else '#1e293b'}; font-size: 13px;")
+        hb_layout.addWidget(self.title_lbl)
 
-        guide_lbl = QLabel(
-            "<b>Bước 1:</b> Dán danh sách mã máy/BOM vào ô bên dưới.<br>"
-            "<b>Bước 2:</b> Chọn ngày hiệu lực nếu cần tải từ SAP R3 <i>(Teamcenter TC24 tự động lấy BOM mới nhất, không cần ngày)</i>.<br>"
-            "<b>Bước 3:</b> Bấm nút màu xanh <b>'Tải đồng thời cả PLM & SAP R3'</b> ở thanh cố định phía dưới để tải."
-        )
-        guide_lbl.setStyleSheet("color: #475569; font-size: 11.5px; line-height: 1.4;")
-        hb_layout.addWidget(guide_lbl)
+        self.guide_lbl = QLabel(t("plm_download.guide_steps_html"))
+        self.guide_lbl.setStyleSheet(f"color: {'#CBD5E1' if is_dark else '#475569'}; font-size: 11.5px; line-height: 1.4;")
+        hb_layout.addWidget(self.guide_lbl)
         layout.addWidget(header_box)
 
         # ---------------------------------------------------------------------
         # Bước 1: Danh sách mã máy
         # ---------------------------------------------------------------------
-        part_group = QGroupBox("Bước 1: Nhập hoặc dán danh sách mã máy / mã BOM")
-        part_layout = QVBoxLayout(part_group)
+        self.part_group = QGroupBox(t("plm_download.step1_title"))
+        part_layout = QVBoxLayout(self.part_group)
 
         # Model Selector and Auto-detection Row
         model_row = QHBoxLayout()
-        model_lbl = QLabel("Dòng máy / Model:")
-        model_lbl.setFont(QFont("Calibri", 10, QFont.Weight.Bold))
-        model_row.addWidget(model_lbl)
+        self.model_lbl = QLabel(t("plm_download.lbl_model"))
+        self.model_lbl.setFont(QFont("Calibri", 10, QFont.Weight.Bold))
+        model_row.addWidget(self.model_lbl)
 
         self.combo_model = NoScrollComboBox()
         self.combo_model.setFont(QFont("Calibri", 10))
-        self.combo_model.addItem("-- Tự động nhận diện theo mã BOM --")
+        self.combo_model.addItem(t("plm_download.combo_model_auto"))
         try:
             for m_name in self._machine_dict.get_model_names():
                 self.combo_model.addItem(m_name)
@@ -1971,39 +2155,34 @@ class PLMDownloadDialog(QDialog):
         # BolocBom filter option right under Model row in Step 1
         filter_opt_row = QHBoxLayout()
         filter_opt_row.setContentsMargins(0, 2, 0, 2)
-        self.chk_apply_bolocbom = QCheckBox(
-            "Tự động áp dụng Bộ lọc BOM (BolocBom) theo từng loại máy ngay sau khi tải"
-        )
+        self.chk_apply_bolocbom = QCheckBox(t("plm_download.chk_apply_bolocbom"))
         self.chk_apply_bolocbom.setChecked(True)
         self.chk_apply_bolocbom.setFont(QFont("Calibri", 10))
-        self.chk_apply_bolocbom.setToolTip(
-            "Sau khi tải và chuẩn hóa 14 cột, tự động nhận diện dòng máy và chạy cắt tỉa "
-            "các cụm con/phantom branch theo đúng quy tắc Sheet BolocBom."
-        )
+        self.chk_apply_bolocbom.setToolTip(t("plm_download.tooltip_apply_bolocbom"))
         filter_opt_row.addWidget(self.chk_apply_bolocbom)
         filter_opt_row.addStretch()
         part_layout.addLayout(filter_opt_row)
 
         # Toolbar above text edit
         tools_layout = QHBoxLayout()
-        self.lbl_count = QLabel("Đã nhận diện: <b>0</b> mã BOM")
+        self.lbl_count = QLabel(t("plm_download.lbl_count_zero"))
         self.lbl_count.setStyleSheet("color: #64748b; font-size: 12px;")
         tools_layout.addWidget(self.lbl_count)
         tools_layout.addStretch()
 
-        self.btn_scan = QPushButton(" Quét & Nạp mã...")
+        self.btn_scan = QPushButton(t("plm_download.btn_scan"))
         self.btn_scan.setIcon(theme_mgr.get_styled_icon("search"))
         self.btn_scan.setStyleSheet("padding: 4px 10px; font-weight: bold;")
         self.btn_scan.clicked.connect(self._open_scan_dialog)
         tools_layout.addWidget(self.btn_scan)
 
-        self.btn_paste = QPushButton(" Dán từ Clipboard")
+        self.btn_paste = QPushButton(t("plm_download.btn_paste"))
         self.btn_paste.setIcon(theme_mgr.get_styled_icon("clipboard"))
         self.btn_paste.setStyleSheet("padding: 4px 10px; font-weight: bold;")
         self.btn_paste.clicked.connect(self._paste_clipboard)
         tools_layout.addWidget(self.btn_paste)
 
-        self.btn_clear = QPushButton(" Xóa hết")
+        self.btn_clear = QPushButton(t("plm_download.btn_clear"))
         self.btn_clear.setIcon(theme_mgr.get_styled_icon("trash-2"))
         self.btn_clear.setStyleSheet("padding: 4px 10px;")
         self.btn_clear.clicked.connect(self._clear_parts)
@@ -2011,77 +2190,36 @@ class PLMDownloadDialog(QDialog):
 
         part_layout.addLayout(tools_layout)
 
-        # Smart Suggestion Banner
+        # Smart Suggestion Banner (2-row layout so message text is never crushed by action buttons)
         self.banner_frame = QFrame()
-        self.banner_frame.setStyleSheet("""
-            QFrame {
-                background-color: #F0FDF4;
-                border: 1px solid #BBF7D0;
-                border-radius: 6px;
-            }
-        """)
-        banner_layout = QHBoxLayout(self.banner_frame)
+        self.banner_frame.setObjectName("smart_banner_frame")
+        bn_bg = "#064E3B" if is_dark else "#F0FDF4"
+        bn_bd = "#059669" if is_dark else "#86EFAC"
+        self.banner_frame.setStyleSheet(
+            f"QFrame#smart_banner_frame {{ background-color: {bn_bg}; border: 1px solid {bn_bd}; border-radius: 6px; }}"
+        )
+        banner_layout = QVBoxLayout(self.banner_frame)
         banner_layout.setContentsMargins(10, 6, 10, 6)
         banner_layout.setSpacing(6)
 
-        self.lbl_banner_icon = QLabel("💡")
+        banner_top = QHBoxLayout()
+        banner_top.setSpacing(6)
+        self.lbl_banner_icon = QLabel()
+        self.lbl_banner_icon.setPixmap(theme_mgr.get_styled_icon("info", color="#34D399" if is_dark else "#16A34A").pixmap(18, 18))
         self.lbl_banner_msg = QLabel("")
+        self.lbl_banner_msg.setWordWrap(True)
         self.lbl_banner_msg.setFont(QFont("Calibri", 10))
-        self.lbl_banner_msg.setStyleSheet("color: #166534;")
-        banner_layout.addWidget(self.lbl_banner_icon)
-        banner_layout.addWidget(self.lbl_banner_msg, stretch=1)
-
-        self.btn_banner_missing_r3 = QPushButton("⚡ Nạp mã thiếu R3")
-        self.btn_banner_missing_r3.setStyleSheet(
-            "background-color: #D97706; color: white; font-weight: bold; padding: 4px 10px; border-radius: 4px;"
-        )
-        self.btn_banner_missing_r3.clicked.connect(self._on_banner_load_missing_r3)
-        banner_layout.addWidget(self.btn_banner_missing_r3)
-
-        self.btn_banner_missing_plm = QPushButton("⚡ Nạp mã thiếu PLM")
-        self.btn_banner_missing_plm.setStyleSheet(
-            "background-color: #0284C7; color: white; font-weight: bold; padding: 4px 10px; border-radius: 4px;"
-        )
-        self.btn_banner_missing_plm.clicked.connect(self._on_banner_load_missing_plm)
-        banner_layout.addWidget(self.btn_banner_missing_plm)
-
-        self.btn_banner_all = QPushButton("⚡ Nạp tất cả")
-        self.btn_banner_all.setStyleSheet(
-            "background-color: #2563EB; color: white; font-weight: bold; padding: 4px 10px; border-radius: 4px;"
-        )
-        self.btn_banner_all.clicked.connect(self._on_banner_load_all)
-        banner_layout.addWidget(self.btn_banner_all)
-
-        self.btn_banner_scan = QPushButton("📂 Chi tiết...")
-        self.btn_banner_scan.setObjectName("btn_banner_scan")
-        self.btn_banner_scan.setStyleSheet("""
-            QPushButton#btn_banner_scan {
-                background-color: #FFFFFF;
-                color: #1E293B;
-                border: 1px solid #CBD5E1;
-                font-weight: 600;
-                padding: 4px 10px;
-                border-radius: 4px;
-                font-size: 11.5px;
-            }
-            QPushButton#btn_banner_scan:hover {
-                background-color: #F1F5F9;
-                border-color: #94A3B8;
-            }
-            QPushButton#btn_banner_scan:pressed {
-                background-color: #E2E8F0;
-            }
-        """)
-        self.btn_banner_scan.clicked.connect(self._open_scan_dialog)
-        banner_layout.addWidget(self.btn_banner_scan)
+        self.lbl_banner_msg.setStyleSheet(f"color: {'#ECFDF5' if is_dark else '#14532D'}; border: none;")
+        banner_top.addWidget(self.lbl_banner_icon)
+        banner_top.addWidget(self.lbl_banner_msg, stretch=1)
 
         self.btn_banner_dismiss = QPushButton()
         self.btn_banner_dismiss.setObjectName("btn_banner_dismiss")
-        self.btn_banner_dismiss.setIcon(theme_mgr.get_styled_icon("x-circle", color="#475569"))
+        self.btn_banner_dismiss.setIcon(theme_mgr.get_styled_icon("x-circle", color="#94A3B8" if is_dark else "#475569"))
         self.btn_banner_dismiss.setIconSize(QSize(16, 16))
         self.btn_banner_dismiss.setFixedSize(26, 26)
         self.btn_banner_dismiss.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_banner_dismiss.setToolTip("Đóng thanh gợi ý này")
+        self.btn_banner_dismiss.setToolTip(t("plm_download.tooltip_banner_dismiss"))
         self.btn_banner_dismiss.setStyleSheet("""
             QPushButton#btn_banner_dismiss {
                 background-color: transparent;
@@ -2104,20 +2242,66 @@ class PLMDownloadDialog(QDialog):
             }
         """)
         self.btn_banner_dismiss.clicked.connect(self._dismiss_smart_suggestion)
-        banner_layout.addWidget(self.btn_banner_dismiss)
+        banner_top.addWidget(self.btn_banner_dismiss)
+        banner_layout.addLayout(banner_top)
+
+        banner_btns = QHBoxLayout()
+        banner_btns.setSpacing(6)
+
+        self.btn_banner_missing_r3 = QPushButton(t("plm_download.btn_banner_missing_r3_init"))
+        self.btn_banner_missing_r3.setStyleSheet(
+            "background-color: #D97706; color: white; font-weight: bold; padding: 4px 10px; min-height: 0px; border-radius: 4px;"
+        )
+        self.btn_banner_missing_r3.clicked.connect(self._on_banner_load_missing_r3)
+        banner_btns.addWidget(self.btn_banner_missing_r3)
+
+        self.btn_banner_missing_plm = QPushButton(t("plm_download.btn_banner_missing_plm_init"))
+        self.btn_banner_missing_plm.setStyleSheet(
+            "background-color: #0284C7; color: white; font-weight: bold; padding: 4px 10px; min-height: 0px; border-radius: 4px;"
+        )
+        self.btn_banner_missing_plm.clicked.connect(self._on_banner_load_missing_plm)
+        banner_btns.addWidget(self.btn_banner_missing_plm)
+
+        self.btn_banner_all = QPushButton(t("plm_download.btn_banner_all_init"))
+        self.btn_banner_all.setStyleSheet(
+            "background-color: #2563EB; color: white; font-weight: bold; padding: 4px 10px; min-height: 0px; border-radius: 4px;"
+        )
+        self.btn_banner_all.clicked.connect(self._on_banner_load_all)
+        banner_btns.addWidget(self.btn_banner_all)
+
+        self.btn_banner_scan = QPushButton(t("plm_download.btn_banner_details"))
+        self.btn_banner_scan.setObjectName("btn_banner_scan")
+        scan_bg = "#1E293B" if is_dark else "#FFFFFF"
+        scan_fg = "#F8FAFC" if is_dark else "#1E293B"
+        scan_bd = "#475569" if is_dark else "#CBD5E1"
+        scan_hov = "#334155" if is_dark else "#F1F5F9"
+        self.btn_banner_scan.setStyleSheet(f"""
+            QPushButton#btn_banner_scan {{
+                background-color: {scan_bg};
+                color: {scan_fg};
+                border: 1px solid {scan_bd};
+                font-weight: 600;
+                padding: 4px 10px;
+                min-height: 0px;
+                border-radius: 4px;
+                font-size: 11.5px;
+            }}
+            QPushButton#btn_banner_scan:hover {{
+                background-color: {scan_hov};
+                border-color: #94A3B8;
+            }}
+        """)
+        self.btn_banner_scan.clicked.connect(self._open_scan_dialog)
+        banner_btns.addWidget(self.btn_banner_scan)
+        banner_btns.addStretch()
+        banner_layout.addLayout(banner_btns)
 
         self.banner_frame.setVisible(False)
         part_layout.addWidget(self.banner_frame)
 
         # Multi-line PlainTextEdit
         self.txt_parts = QPlainTextEdit()
-        self.txt_parts.setPlaceholderText(
-            "Dán danh sách mã BOM vào đây (mỗi mã 1 dòng).\n"
-            "Ví dụ:\n"
-            "110C113NL0\n"
-            "110C122US0\n"
-            "110C132NL0"
-        )
+        self.txt_parts.setPlaceholderText(t("plm_download.placeholder_parts"))
         self.txt_parts.setFont(QFont("Consolas", 10))
         min_txt_h = 55 if getattr(self, "_is_compact", False) else 70
         max_txt_h = 85 if getattr(self, "_is_compact", False) else 105
@@ -2126,13 +2310,13 @@ class PLMDownloadDialog(QDialog):
         self.txt_parts.textChanged.connect(self._on_text_changed)
         part_layout.addWidget(self.txt_parts)
 
-        layout.addWidget(part_group)
+        layout.addWidget(self.part_group)
 
         # ---------------------------------------------------------------------
         # Bước 2: Cấu hình tải
         # ---------------------------------------------------------------------
-        config_group = QGroupBox("Bước 2: Cấu hình nguồn tải & Thư mục lưu")
-        config_layout = QVBoxLayout(config_group)
+        self.config_group = QGroupBox(t("plm_download.step2_title"))
+        config_layout = QVBoxLayout(self.config_group)
 
         self.tab_config = QTabWidget()
 
@@ -2144,26 +2328,31 @@ class PLMDownloadDialog(QDialog):
 
         self.combo_account = NoScrollComboBox()
         self.combo_account.addItems([
-            "vn_pe02 : 製造技術2課 (KTCT_Trọng)",
-            "vn_pe01 : Cơ 1",
-            "vn_pe03 : Phát triển hệ thống",
-            "vn_pe04 : Kỹ thuật chế tạo điện",
+            t("plm_download.account_pe02"),
+            t("plm_download.account_pe01"),
+            t("plm_download.account_pe03"),
+            t("plm_download.account_pe04"),
         ])
-        tc_form.addRow("Tài khoản tải TC24:", self.combo_account)
+        self.lbl_tc_account = QLabel(t("plm_download.lbl_tc_account"))
+        tc_form.addRow(self.lbl_tc_account, self.combo_account)
 
-        self.chk_standardize = QCheckBox("Tự động chuẩn hóa 14 cột tiêu chuẩn")
+        self.chk_standardize = QCheckBox(t("plm_download.chk_standardize"))
         self.chk_standardize.setChecked(True)
-        tc_form.addRow("Quy chuẩn PLM:", self.chk_standardize)
+        self.lbl_tc_std = QLabel(t("plm_download.lbl_tc_std"))
+        tc_form.addRow(self.lbl_tc_std, self.chk_standardize)
         self.chk_standardize.toggled.connect(self._on_standardize_toggled)
         tc_layout.addLayout(tc_form)
 
         # Non-tech note for PLM
-        plm_note = QLabel("<b>Quy tắc Teamcenter (TC24):</b> Hệ thống luôn tự động tải cây cấu trúc BOM mới nhất. Bạn không cần thiết lập ngày hiệu lực cho PLM.")
-        plm_note.setStyleSheet("color: #0369a1; font-size: 11px; background-color: #f0f9ff; padding: 6px; border-radius: 4px; border: 1px solid #bae6fd;")
-        tc_layout.addWidget(plm_note)
+        self.plm_note = QLabel(t("plm_download.plm_note_html"))
+        p_bg = "#0C4A6E" if is_dark else "#f0f9ff"
+        p_fg = "#7DD3FC" if is_dark else "#0369a1"
+        p_bd = "#0284C7" if is_dark else "#bae6fd"
+        self.plm_note.setStyleSheet(f"color: {p_fg}; font-size: 11px; background-color: {p_bg}; padding: 6px; border-radius: 4px; border: 1px solid {p_bd};")
+        tc_layout.addWidget(self.plm_note)
         tc_layout.addStretch()
 
-        self.tab_config.addTab(tc_widget, "Siemens Teamcenter (TC24)")
+        self.tab_config.addTab(tc_widget, t("plm_download.tab_tc"))
 
         # Tab: SAP R3
         sap_widget = QWidget()
@@ -2172,27 +2361,47 @@ class PLMDownloadDialog(QDialog):
         sap_form = QFormLayout()
         sap_form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
 
-        self.edit_sap_plant = QLineEdit("2200")
-        sap_form.addRow("Mã nhà máy (Plant):", self.edit_sap_plant)
+        from src.automation.sap.models import load_sap_settings_dict
 
-        self.edit_sap_usage = QLineEdit("pp01")
-        sap_form.addRow("BOM Usage:", self.edit_sap_usage)
+        sap_cfg = load_sap_settings_dict(getattr(self, "_config_path", None))
+        default_plant = str(sap_cfg.get("plant", "2200")).strip() or "2200"
+        try:
+            if (
+                get_i18n().current_language == "zh"
+                and default_plant == "2200"
+                and str(sap_cfg.get("username", "v130474")).strip().lower() == "v130474"
+            ):
+                default_plant = "2100"
+        except Exception:
+            pass
+        default_usage = str(sap_cfg.get("bom_usage", "pp01")).strip() or "pp01"
+        default_alt = str(sap_cfg.get("alternative", "01")).strip() or "01"
 
-        self.edit_sap_alt = QLineEdit("01")
-        sap_form.addRow("Alternative (Alt):", self.edit_sap_alt)
+        self.edit_sap_plant = QLineEdit(default_plant)
+        self.lbl_sap_plant = QLabel(t("plm_download.lbl_sap_plant"))
+        sap_form.addRow(self.lbl_sap_plant, self.edit_sap_plant)
+
+        self.edit_sap_usage = QLineEdit(default_usage)
+        self.lbl_sap_usage = QLabel(t("plm_download.lbl_sap_usage"))
+        sap_form.addRow(self.lbl_sap_usage, self.edit_sap_usage)
+
+        self.edit_sap_alt = QLineEdit(default_alt)
+        self.lbl_sap_alt = QLabel(t("plm_download.lbl_sap_alt"))
+        sap_form.addRow(self.lbl_sap_alt, self.edit_sap_alt)
 
         self.date_sap_valid = QDateEdit(QDate.currentDate())
-        self.date_sap_valid.setDisplayFormat("yyyy/MM/dd")
+        self.date_sap_valid.setDisplayFormat(get_date_display_format())
         self.date_sap_valid.setCalendarPopup(True)
         self.date_sap_valid.dateChanged.connect(self._on_default_date_changed)
-        sap_form.addRow("Ngày hiệu lực:", self.date_sap_valid)
+        self.lbl_sap_date = QLabel(t("plm_download.lbl_sap_valid_date"))
+        sap_form.addRow(self.lbl_sap_date, self.date_sap_valid)
 
         sap_layout.addLayout(sap_form)
 
         # Advanced Option: Checkbox to toggle per-BOM date table
-        self.chk_custom_dates = QCheckBox("Nhập ngày hiệu lực riêng cho từng mã (Chỉ bật khi các mã cần ngày khác nhau)")
+        self.chk_custom_dates = QCheckBox(t("plm_download.chk_custom_dates"))
         self.chk_custom_dates.setFont(QFont("Calibri", 10, QFont.Weight.Bold))
-        self.chk_custom_dates.setStyleSheet("color: #b45309; margin-top: 4px;")
+        self.chk_custom_dates.setStyleSheet(f"color: {'#FBBF24' if is_dark else '#b45309'}; margin-top: 4px;")
         self.chk_custom_dates.toggled.connect(self._on_toggle_custom_dates)
         sap_layout.addWidget(self.chk_custom_dates)
 
@@ -2200,37 +2409,48 @@ class PLMDownloadDialog(QDialog):
         self.date_table = QTableWidget(0, 3)
         self.date_table.setShowGrid(True)
         self.date_table.verticalHeader().setDefaultSectionSize(32)
-        self.date_table.setStyleSheet("QTableWidget { gridline-color: #CBD5E1; border: 1px solid #CBD5E1; }")
-        self.date_table.setHorizontalHeaderLabels(["STT", "Mã máy / BOM", "Ngày hiệu lực SAP R3"])
-        self.date_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        self.date_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
-        self.date_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        tbl_bd = "#334155" if is_dark else "#CBD5E1"
+        self.date_table.setStyleSheet(f"QTableWidget {{ gridline-color: {tbl_bd}; border: 1px solid {tbl_bd}; }}")
+        self.date_table.setHorizontalHeaderLabels([
+            t("common.col_no"),
+            t("plm_download.col_part"),
+            t("plm_download.col_sap_date"),
+        ])
+        setup_interactive_table(
+            self.date_table,
+            default_widths={0: 50, 1: 140, 2: 180},
+            min_widths={0: 42, 1: 100, 2: 130},
+            stretch_cols=[2],
+        )
         self.date_table.setMaximumHeight(140)
         self.date_table.setVisible(False)
         sap_layout.addWidget(self.date_table)
 
-        sap_note = QLabel("<b>Quy tắc SAP R3:</b> Ngày hiệu lực dùng để truy xuất cấu trúc BOM đa tầng theo mốc thời gian đã chọn.")
-        sap_note.setStyleSheet("color: #4d7c0f; font-size: 11px; background-color: #f7fee7; padding: 6px; border-radius: 4px; border: 1px solid #d9f99d;")
-        sap_layout.addWidget(sap_note)
+        self.sap_note = QLabel(t("plm_download.sap_note_html"))
+        s_bg = "#14532D" if is_dark else "#f7fee7"
+        s_fg = "#86EFAC" if is_dark else "#4d7c0f"
+        s_bd = "#16A34A" if is_dark else "#d9f99d"
+        self.sap_note.setStyleSheet(f"color: {s_fg}; font-size: 11px; background-color: {s_bg}; padding: 6px; border-radius: 4px; border: 1px solid {s_bd};")
+        sap_layout.addWidget(self.sap_note)
 
-        self.chk_sap_auto_logout = QCheckBox("Tự động thoát tài khoản & đóng SAP GUI sau khi tải xong")
+        self.chk_sap_auto_logout = QCheckBox(t("plm_download.chk_sap_auto_logout"))
         self.chk_sap_auto_logout.setChecked(True)
-        self.chk_sap_auto_logout.setStyleSheet("color: #15803d; font-weight: bold; margin-top: 4px;")
+        self.chk_sap_auto_logout.setStyleSheet(f"color: {'#4ADE80' if is_dark else '#15803d'}; font-weight: bold; margin-top: 4px;")
         sap_layout.addWidget(self.chk_sap_auto_logout)
 
-        self.tab_config.addTab(sap_widget, "SAP R3")
+        self.tab_config.addTab(sap_widget, t("plm_download.tab_sap"))
         config_layout.addWidget(self.tab_config)
 
         # Destination Directory Picker (Shared)
         dest_layout = QHBoxLayout()
-        dest_lbl = QLabel("Thư mục lưu kết quả:")
-        dest_lbl.setFont(QFont("Calibri", 10, QFont.Weight.Bold))
-        dest_layout.addWidget(dest_lbl)
+        self.dest_lbl = QLabel(t("plm_download.lbl_dest_dir"))
+        self.dest_lbl.setFont(QFont("Calibri", 10, QFont.Weight.Bold))
+        dest_layout.addWidget(self.dest_lbl)
 
         self.edit_dest = QLineEdit(str(self.dest_dir))
         self.edit_dest.setFont(QFont("Consolas", 9))
         self.edit_dest.editingFinished.connect(self._on_dest_editing_finished)
-        self.btn_browse = QPushButton(" Duyệt...")
+        self.btn_browse = QPushButton(t("plm_download.btn_browse"))
         self.btn_browse.setIcon(theme_mgr.get_styled_icon("folder"))
         self.btn_browse.clicked.connect(self._browse_dest_dir)
         dest_layout.addWidget(self.edit_dest)
@@ -2238,27 +2458,30 @@ class PLMDownloadDialog(QDialog):
         config_layout.addLayout(dest_layout)
 
         self.lbl_backup_preview = QLabel()
-        self.lbl_backup_preview.setStyleSheet("color: #475569; font-size: 11px; margin-top: 2px;")
+        self.lbl_backup_preview.setStyleSheet(f"color: {'#94A3B8' if is_dark else '#475569'}; font-size: 11px; margin-top: 2px;")
         config_layout.addWidget(self.lbl_backup_preview)
         self._update_backup_preview()
 
-        layout.addWidget(config_group)
+        layout.addWidget(self.config_group)
 
         # Nhật ký hoạt động chi tiết
-        exec_group = QGroupBox("Nhật ký chi tiết hoạt động")
-        exec_layout = QVBoxLayout(exec_group)
+        self.exec_group = QGroupBox(t("plm_download.group_log"))
+        exec_layout = QVBoxLayout(self.exec_group)
 
         self.log_box = QTextEdit()
         self.log_box.setReadOnly(True)
         self.log_box.setFont(QFont("Consolas", 10))
-        self.log_box.setStyleSheet("background-color: #F8FAFC; border: 1px solid #CBD5E1; color: #0F172A; font-family: Consolas, monospace;")
+        log_bg = "#0F172A" if is_dark else "#F8FAFC"
+        log_fg = "#E2E8F0" if is_dark else "#0F172A"
+        log_bd = "#334155" if is_dark else "#CBD5E1"
+        self.log_box.setStyleSheet(f"background-color: {log_bg}; border: 1px solid {log_bd}; color: {log_fg}; font-family: Consolas, monospace;")
         min_log_h = 45 if getattr(self, "_is_compact", False) else 60
         max_log_h = 80 if getattr(self, "_is_compact", False) else 95
         self.log_box.setMinimumHeight(min_log_h)
         self.log_box.setMaximumHeight(max_log_h)
         exec_layout.addWidget(self.log_box)
 
-        layout.addWidget(exec_group)
+        layout.addWidget(self.exec_group)
 
         scroll_area.setWidget(scroll_content)
         main_layout.addWidget(scroll_area, stretch=1)
@@ -2274,8 +2497,8 @@ class PLMDownloadDialog(QDialog):
 
         # Thanh tiến độ và nhãn trạng thái trực quan
         status_prog_layout = QHBoxLayout()
-        self.lbl_status = QLabel("Trạng thái: Sẵn sàng")
-        self.lbl_status.setStyleSheet("font-style: italic; color: #475569; font-size: 11px;")
+        self.lbl_status = QLabel(t("plm_download.status_ready"))
+        self.lbl_status.setStyleSheet(f"font-style: italic; color: {'#94A3B8' if is_dark else '#475569'}; font-size: 11px;")
         status_prog_layout.addWidget(self.lbl_status, stretch=1)
 
         self.progress_bar = QProgressBar()
@@ -2284,27 +2507,29 @@ class PLMDownloadDialog(QDialog):
         self.progress_bar.setFixedHeight(12)
         self.progress_bar.setTextVisible(True)
         self.progress_bar.setFormat("%p%")
-        self.progress_bar.setStyleSheet("""
-            QProgressBar {
-                border: 1px solid #CBD5E1;
+        pbar_bg = "#1E293B" if is_dark else "#F1F5F9"
+        pbar_bd = "#334155" if is_dark else "#CBD5E1"
+        self.progress_bar.setStyleSheet(f"""
+            QProgressBar {{
+                border: 1px solid {pbar_bd};
                 border-radius: 3px;
                 text-align: center;
                 height: 12px;
                 font-size: 9px;
                 font-weight: bold;
-                background-color: #F1F5F9;
-            }
-            QProgressBar::chunk {
+                background-color: {pbar_bg};
+            }}
+            QProgressBar::chunk {{
                 background-color: #2563EB;
                 border-radius: 2px;
-            }
+            }}
         """)
         status_prog_layout.addWidget(self.progress_bar, stretch=1)
         bottom_dock_layout.addLayout(status_prog_layout)
 
         # Bước 3: Nút bấm thực thi
-        btn_box = QGroupBox("Bước 3: Chọn lệnh tải tự động")
-        btn_layout = QHBoxLayout(btn_box)
+        self.btn_box = QGroupBox(t("plm_download.step3_title"))
+        btn_layout = QHBoxLayout(self.btn_box)
         btn_layout.setContentsMargins(8, 4, 8, 4)
         btn_layout.setSpacing(6)
 
@@ -2314,7 +2539,7 @@ class PLMDownloadDialog(QDialog):
         btn_font_size = 10 if is_compact else 11
 
         # Button 1: Download BOTH (Primary - Highly visible)
-        self.btn_both = QPushButton(" Tải đồng thời cả PLM && SAP R3")
+        self.btn_both = QPushButton(t("plm_download.btn_both"))
         self.btn_both.setIcon(theme_mgr.get_styled_icon("download", color="#FFFFFF"))
         self.btn_both.setFont(QFont("Calibri", btn_font_size, QFont.Weight.Bold))
         self.btn_both.setStyleSheet(
@@ -2324,7 +2549,7 @@ class PLMDownloadDialog(QDialog):
         btn_layout.addWidget(self.btn_both)
 
         # Button 2: PLM Only
-        self.btn_plm_only = QPushButton(" Chỉ tải BOM PLM (TC24)")
+        self.btn_plm_only = QPushButton(t("plm_download.btn_plm_only"))
         self.btn_plm_only.setIcon(theme_mgr.get_styled_icon("download", color="#FFFFFF"))
         self.btn_plm_only.setFont(QFont("Calibri", 10, QFont.Weight.Bold))
         self.btn_plm_only.setStyleSheet(
@@ -2334,7 +2559,7 @@ class PLMDownloadDialog(QDialog):
         btn_layout.addWidget(self.btn_plm_only)
 
         # Button 3: SAP R3 Only
-        self.btn_sap_only = QPushButton(" Chỉ tải BOM SAP R3")
+        self.btn_sap_only = QPushButton(t("plm_download.btn_sap_only"))
         self.btn_sap_only.setIcon(theme_mgr.get_styled_icon("download", color="#FFFFFF"))
         self.btn_sap_only.setFont(QFont("Calibri", 10, QFont.Weight.Bold))
         self.btn_sap_only.setStyleSheet(
@@ -2343,18 +2568,158 @@ class PLMDownloadDialog(QDialog):
         self.btn_sap_only.clicked.connect(lambda: self._trigger_download(MODE_SAP))
         btn_layout.addWidget(self.btn_sap_only)
 
-        self.btn_close = QPushButton("Đóng")
+        # Button 4: Send Error Log to LAN Server (for remote support across VN/CN/JP)
+        self.btn_send_log = QPushButton(self._get_send_log_btn_text())
+        self.btn_send_log.setFont(QFont("Calibri", 9, QFont.Weight.Bold))
+        snd_bg = "#451A03" if is_dark else "#FEF3C7"
+        snd_fg = "#FCD34D" if is_dark else "#92400E"
+        self.btn_send_log.setStyleSheet(
+            f"background-color: {snd_bg}; color: {snd_fg}; border: 1px solid #F59E0B; padding: {btn_padding_secondary}; border-radius: 5px;"
+        )
+        self.btn_send_log.setToolTip(self._get_send_log_tooltip_text())
+        self.btn_send_log.clicked.connect(self._send_diagnostic_log_manual)
+        btn_layout.addWidget(self.btn_send_log)
+
+        self.btn_close = QPushButton(t("common.close"))
         self.btn_close.setFont(QFont("Calibri", 10))
         self.btn_close.setStyleSheet(f"padding: {btn_padding_secondary};")
         self.btn_close.clicked.connect(self.close)
         btn_layout.addWidget(self.btn_close)
 
-        bottom_dock_layout.addWidget(btn_box)
+        bottom_dock_layout.addWidget(self.btn_box)
         main_layout.addWidget(bottom_dock)
+
+    def retranslate_ui(self, _lang: str | None = None) -> None:
+        self.setWindowTitle(t("plm_download.title"))
+        self.title_lbl.setText(t("plm_download.guide_title"))
+        self.guide_lbl.setText(t("plm_download.guide_steps_html"))
+        self.part_group.setTitle(t("plm_download.step1_title"))
+        self.model_lbl.setText(t("plm_download.lbl_model"))
+        if self.combo_model.count() > 0:
+            self.combo_model.setItemText(0, t("plm_download.combo_model_auto"))
+        self.chk_apply_bolocbom.setText(t("plm_download.chk_apply_bolocbom"))
+        self.chk_apply_bolocbom.setToolTip(t("plm_download.tooltip_apply_bolocbom"))
+        self.btn_scan.setText(t("plm_download.btn_scan"))
+        self.btn_paste.setText(t("plm_download.btn_paste"))
+        self.btn_clear.setText(t("plm_download.btn_clear"))
+        self.btn_banner_scan.setText(t("plm_download.btn_banner_details"))
+        self.btn_banner_dismiss.setToolTip(t("plm_download.tooltip_banner_dismiss"))
+        self.txt_parts.setPlaceholderText(t("plm_download.placeholder_parts"))
+        self.config_group.setTitle(t("plm_download.step2_title"))
+        if self.combo_account.count() >= 4:
+            self.combo_account.setItemText(0, t("plm_download.account_pe02"))
+            self.combo_account.setItemText(1, t("plm_download.account_pe01"))
+            self.combo_account.setItemText(2, t("plm_download.account_pe03"))
+            self.combo_account.setItemText(3, t("plm_download.account_pe04"))
+        self.lbl_tc_account.setText(t("plm_download.lbl_tc_account"))
+        self.chk_standardize.setText(t("plm_download.chk_standardize"))
+        self.lbl_tc_std.setText(t("plm_download.lbl_tc_std"))
+        self.plm_note.setText(t("plm_download.plm_note_html"))
+        self.tab_config.setTabText(0, t("plm_download.tab_tc"))
+        self.tab_config.setTabText(1, t("plm_download.tab_sap"))
+        self.lbl_sap_plant.setText(t("plm_download.lbl_sap_plant"))
+        try:
+            curr_lang = get_i18n().current_language
+            curr_plant = self.edit_sap_plant.text().strip()
+            if curr_lang == "zh" and curr_plant == "2200":
+                self.edit_sap_plant.setText("2100")
+            elif curr_lang == "vi" and curr_plant == "2100":
+                self.edit_sap_plant.setText("2200")
+        except Exception:
+            pass
+        self.lbl_sap_usage.setText(t("plm_download.lbl_sap_usage"))
+        self.lbl_sap_alt.setText(t("plm_download.lbl_sap_alt"))
+        self.lbl_sap_date.setText(t("plm_download.lbl_sap_valid_date"))
+        self.date_sap_valid.setDisplayFormat(get_date_display_format())
+        self.chk_custom_dates.setText(t("plm_download.chk_custom_dates"))
+        self.date_table.setHorizontalHeaderLabels([
+            t("common.col_no"),
+            t("plm_download.col_part"),
+            t("plm_download.col_sap_date"),
+        ])
+        for row in range(self.date_table.rowCount()):
+            dw = self.date_table.cellWidget(row, 2)
+            if isinstance(dw, QDateEdit):
+                dw.setDisplayFormat(get_date_display_format())
+        self.sap_note.setText(t("plm_download.sap_note_html"))
+        self.chk_sap_auto_logout.setText(t("plm_download.chk_sap_auto_logout"))
+        self.dest_lbl.setText(t("plm_download.lbl_dest_dir"))
+        self.btn_browse.setText(t("plm_download.btn_browse"))
+        self.exec_group.setTitle(t("plm_download.group_log"))
+        if self.progress_bar.value() == 0:
+            self.lbl_status.setText(t("plm_download.status_ready"))
+        self.btn_box.setTitle(t("plm_download.step3_title"))
+        self.btn_both.setText(t("plm_download.btn_both"))
+        self.btn_plm_only.setText(t("plm_download.btn_plm_only"))
+        self.btn_sap_only.setText(t("plm_download.btn_sap_only"))
+        if hasattr(self, "btn_send_log"):
+            self.btn_send_log.setText(self._get_send_log_btn_text())
+            self.btn_send_log.setToolTip(self._get_send_log_tooltip_text())
+        self.btn_close.setText(t("common.close"))
+        self._on_text_changed()
+        self._update_smart_suggestion()
+        self._update_backup_preview()
 
     # -------------------------------------------------------------------------
     # Helper & Event Handlers
     # -------------------------------------------------------------------------
+
+    def _get_send_log_btn_text(self) -> str:
+        return t("plm_download.btn_send_log")
+
+    def _get_send_log_tooltip_text(self) -> str:
+        return t("plm_download.tooltip_send_log")
+
+    def _send_diagnostic_log_manual(self) -> None:
+        """Manually upload current diagnostic log & worker output to shared LAN error_logs folder."""
+        try:
+            from src.core.error_telemetry import upload_diagnostic_report
+
+            error_messages = []
+            if getattr(self, "worker", None) is not None:
+                try:
+                    error_messages = list(getattr(self.worker, "error_messages", []) or [])
+                except Exception:
+                    pass
+
+            res = upload_diagnostic_report(
+                source="manual_user_report",
+                summary=self.lbl_status.text() if hasattr(self, "lbl_status") else "User manual report",
+                error_messages=error_messages,
+                worker_log_text=self.log_box.toPlainText() if hasattr(self, "log_box") else "",
+                extra_context={
+                    "sap_plant": self.edit_sap_plant.text().strip() if hasattr(self, "edit_sap_plant") else "",
+                    "sap_usage": self.edit_sap_usage.text().strip() if hasattr(self, "edit_sap_usage") else "",
+                    "sap_alt": self.edit_sap_alt.text().strip() if hasattr(self, "edit_sap_alt") else "",
+                    "dest_dir": str(self.dest_dir),
+                    "parts": [it.part_number for it in getattr(self, "current_items", [])],
+                },
+            )
+            inc_id = res.get("incident_id", "")
+            remote_path = res.get("remote_txt_path") or res.get("local_txt_path") or ""
+            if res.get("uploaded"):
+                QMessageBox.information(
+                    self,
+                    t("plm_download.msg_log_uploaded_title"),
+                    t("plm_download.msg_log_uploaded_body", inc_id=inc_id, path=remote_path),
+                )
+            else:
+                QMessageBox.warning(
+                    self,
+                    t("plm_download.msg_log_saved_local_title"),
+                    t(
+                        "plm_download.msg_log_saved_local_body",
+                        error=res.get("upload_error"),
+                        inc_id=inc_id,
+                        path=remote_path,
+                    ),
+                )
+        except Exception as exc:
+            QMessageBox.warning(
+                self,
+                t("plm_download.msg_log_error_title"),
+                t("plm_download.msg_log_error_body", error=exc),
+            )
 
     def _get_current_default_date(self) -> date:
         qdate = self.date_sap_valid.date()
@@ -2362,7 +2727,7 @@ class PLMDownloadDialog(QDialog):
 
     def get_current_model_name(self) -> str:
         txt = self.combo_model.currentText().strip()
-        if not txt or txt.startswith("--"):
+        if not txt or txt.startswith("--") or self.combo_model.currentIndex() == 0:
             return self._detected_model_name or self._initial_model or "Virgo"
         return txt
 
@@ -2384,8 +2749,7 @@ class PLMDownloadDialog(QDialog):
                 ]
                 preview_list = ", ".join(slug_tags)
                 self.lbl_backup_preview.setText(
-                    f"Thư mục sao lưu file gốc (trước khi lọc): "
-                    f"<b style='color: #0284c7;'>Tự động tách riêng theo từng dòng máy ({preview_list})</b>"
+                    t("plm_download.backup_preview_multi_html", list=preview_list)
                 )
                 return
 
@@ -2393,7 +2757,7 @@ class PLMDownloadDialog(QDialog):
         model_slug = re.sub(r"[^\w]+", "_", model_name.strip().lower()).strip("_")
         bak_name = f"backup_before_{model_slug}_filter"
         self.lbl_backup_preview.setText(
-            f"Thư mục sao lưu file gốc (trước khi lọc): <b style='color: #0284c7;'>{bak_name}/</b>"
+            t("plm_download.backup_preview_single_html", name=bak_name)
         )
 
     def _on_model_selection_changed(self, index: int) -> None:
@@ -2455,24 +2819,47 @@ class PLMDownloadDialog(QDialog):
         model_name = self.get_current_model_name()
 
         if missing_r3 and not missing_plm:
-            msg = f"Tìm thấy <b>{total}</b> mã trong {model_name} (Có <b>{len(missing_r3)}</b> mã đã có PLM nhưng <b>chưa có BOM R3</b>):"
+            msg = t(
+                "plm_download.banner_msg_missing_r3_html",
+                total=total,
+                model=model_name,
+                missing=len(missing_r3),
+            )
         elif missing_plm and not missing_r3:
-            msg = f"Tìm thấy <b>{total}</b> mã trong {model_name} (Có <b>{len(missing_plm)}</b> mã đã có R3 nhưng <b>chưa có BOM PLM</b>):"
+            msg = t(
+                "plm_download.banner_msg_missing_plm_html",
+                total=total,
+                model=model_name,
+                missing=len(missing_plm),
+            )
         elif missing_r3 and missing_plm:
-            msg = f"Tìm thấy <b>{total}</b> mã ({len(missing_r3)} thiếu R3, {len(missing_plm)} thiếu PLM):"
+            msg = t(
+                "plm_download.banner_msg_missing_both_html",
+                total=total,
+                missing_r3=len(missing_r3),
+                missing_plm=len(missing_plm),
+            )
         else:
-            msg = f"Tìm thấy <b>{total}</b> mã BOM trong thư mục {model_name}:"
+            msg = t(
+                "plm_download.banner_msg_complete_html",
+                total=total,
+                model=model_name,
+            )
 
         self.lbl_banner_msg.setText(msg)
         self.btn_banner_missing_r3.setVisible(len(missing_r3) > 0)
         if len(missing_r3) > 0:
-            self.btn_banner_missing_r3.setText(f"⚡ Nạp {len(missing_r3)} mã thiếu R3")
+            self.btn_banner_missing_r3.setText(
+                t("plm_download.btn_banner_missing_r3", count=len(missing_r3))
+            )
 
         self.btn_banner_missing_plm.setVisible(len(missing_plm) > 0)
         if len(missing_plm) > 0:
-            self.btn_banner_missing_plm.setText(f"⚡ Nạp {len(missing_plm)} mã thiếu PLM")
+            self.btn_banner_missing_plm.setText(
+                t("plm_download.btn_banner_missing_plm", count=len(missing_plm))
+            )
 
-        self.btn_banner_all.setText(f"⚡ Nạp tất cả ({total})")
+        self.btn_banner_all.setText(t("plm_download.btn_banner_all", count=total))
         self.banner_frame.setVisible(True)
 
     def _on_banner_load_missing_r3(self) -> None:
@@ -2500,7 +2887,7 @@ class PLMDownloadDialog(QDialog):
         count = len(self.current_items)
 
         if count == 0:
-            self.lbl_count.setText("Đã nhận diện: <b>0</b> mã BOM")
+            self.lbl_count.setText(t("plm_download.lbl_count_zero"))
             self.lbl_count.setStyleSheet("color: #64748b; font-size: 12px;")
             self.lbl_model_badge.setVisible(False)
             self._detected_model_name = None
@@ -2509,7 +2896,7 @@ class PLMDownloadDialog(QDialog):
         else:
             if hasattr(self, "banner_frame"):
                 self.banner_frame.setVisible(False)
-            self.lbl_count.setText(f"Đã nhận diện: <b>{count}</b> mã BOM hợp lệ")
+            self.lbl_count.setText(t("plm_download.lbl_count_valid", count=count))
             self.lbl_count.setStyleSheet("color: #16a34a; font-size: 12px; font-weight: bold;")
 
             # Auto-detect machine model using MachineDictService across all items
@@ -2534,11 +2921,11 @@ class PLMDownloadDialog(QDialog):
                 self._detected_model_name = model_name
                 info = detected_infos[model_name]
                 matched_codes = ", ".join(info.machine_codes) if info.machine_codes else ""
-                badge_text = f"✓ Nhận diện từ file_loaimay: <b>{model_name}</b>"
+                badge_text = t("plm_download.badge_single_model", model=model_name)
                 if count > 1:
-                    badge_text += f" (Tất cả {count} mã)"
+                    badge_text += t("plm_download.badge_all_count_suffix", count=count)
                 if matched_codes:
-                    badge_text += f" (Mã: {matched_codes})"
+                    badge_text += t("plm_download.badge_codes_suffix", codes=matched_codes)
 
                 self.lbl_model_badge.setText(badge_text)
                 self.lbl_model_badge.setStyleSheet(
@@ -2553,8 +2940,10 @@ class PLMDownloadDialog(QDialog):
 
             elif len(distinct_models) > 1:
                 self._detected_model_name = distinct_models[0]
-                parts_breakdown = ", ".join([f"<b>{m}</b> ({c} mã)" for m, c in model_counts.items()])
-                badge_text = f"✓ Nhận diện đa dòng máy: {parts_breakdown}"
+                parts_breakdown = ", ".join(
+                    [t("plm_download.badge_multi_item", model=m, count=c) for m, c in model_counts.items()]
+                )
+                badge_text = t("plm_download.badge_multi_model", breakdown=parts_breakdown)
                 self.lbl_model_badge.setText(badge_text)
                 self.lbl_model_badge.setStyleSheet(
                     "color: #1e40af; background-color: #dbeafe; padding: 3px 8px; "
@@ -2567,7 +2956,7 @@ class PLMDownloadDialog(QDialog):
             else:
                 self._detected_model_name = None
                 if self.combo_model.currentIndex() == 0:
-                    self.lbl_model_badge.setText("Chưa tìm thấy mã máy tương ứng trong file_loaimay")
+                    self.lbl_model_badge.setText(t("plm_download.badge_unknown_model"))
                     self.lbl_model_badge.setStyleSheet(
                         "color: #92400e; background-color: #fef3c7; padding: 3px 8px; "
                         "border-radius: 4px; border: 1px solid #fde68a; font-size: 11px;"
@@ -2620,11 +3009,12 @@ class PLMDownloadDialog(QDialog):
 
             # Date Edit widget inside cell
             date_widget = QDateEdit()
-            date_widget.setDisplayFormat("yyyy/MM/dd")
+            date_widget.setDisplayFormat(get_date_display_format())
             date_widget.setCalendarPopup(True)
             active_dt = itm.custom_date or def_date
             date_widget.setDate(QDate(active_dt.year, active_dt.month, active_dt.day))
             self.date_table.setCellWidget(row, 2, date_widget)
+        auto_fit_table_columns(self.date_table)
 
     def _get_effective_custom_dates(self) -> Dict[str, date]:
         """Retrieve custom dates from table if checkbox is checked."""
@@ -2661,7 +3051,7 @@ class PLMDownloadDialog(QDialog):
     def _browse_dest_dir(self) -> None:
         folder = QFileDialog.getExistingDirectory(
             self,
-            "Chọn thư mục lưu BOM",
+            t("plm_download.browse_dest_title"),
             self.edit_dest.text().strip() or str(self.dest_dir),
         )
         if folder:
@@ -2707,14 +3097,18 @@ class PLMDownloadDialog(QDialog):
         if not self.current_items:
             QMessageBox.warning(
                 self,
-                "Chưa nhập mã BOM",
-                "Vui lòng dán danh sách ít nhất một mã máy/BOM vào ô ở Bước 1!",
+                t("plm_download.msg_no_parts_title"),
+                t("plm_download.msg_no_parts_body"),
             )
             return
 
         dest_path_str = self.edit_dest.text().strip()
         if not dest_path_str:
-            QMessageBox.warning(self, "Chưa chọn thư mục", "Vui lòng chọn thư mục lưu BOM!")
+            QMessageBox.warning(
+                self,
+                t("plm_download.msg_no_dir_title"),
+                t("plm_download.msg_no_dir_body"),
+            )
             return
 
         self.dest_dir = Path(dest_path_str)
@@ -2728,8 +3122,8 @@ class PLMDownloadDialog(QDialog):
         except Exception as exc:
             QMessageBox.critical(
                 self,
-                "Lỗi thư mục",
-                f"Không thể tạo hoặc truy cập thư mục lưu trữ:\n{exc}",
+                t("plm_download.msg_dir_error_title"),
+                t("plm_download.msg_dir_error_body", error=sanitize_error_for_user(exc)),
             )
             return
 
@@ -2765,7 +3159,7 @@ class PLMDownloadDialog(QDialog):
             }
         """)
         self.lbl_status.setStyleSheet("font-style: italic; color: #475569; font-size: 11px;")
-        self.lbl_status.setText(f"Đang chuẩn bị tải BOM (Chế độ: {mode})...")
+        self.lbl_status.setText(t("plm_download.status_preparing", mode=mode))
 
         # Collect part -> model mapping
         if self.combo_model.currentIndex() > 0:
@@ -2818,9 +3212,11 @@ class PLMDownloadDialog(QDialog):
             elapsed = time.time() - self._download_start_time
             total_est = elapsed / (pct / 100.0)
             remaining = max(0, int(total_est - elapsed))
-            rem_str = f" (~{remaining}s còn lại)"
+            rem_str = t("plm_download.progress_remaining_suffix", sec=remaining)
         self.progress_bar.setFormat(f"{pct}%{rem_str}")
-        self.lbl_status.setText(f"Trạng thái: {msg} | Tiến độ: {pct}%{rem_str}")
+        self.lbl_status.setText(
+            t("plm_download.status_running", msg=msg, pct=pct, rem=rem_str)
+        )
 
     def _on_log(self, text: str) -> None:
         self.log_box.append(text)
@@ -2837,6 +3233,33 @@ class PLMDownloadDialog(QDialog):
                 total_ops = getattr(self.worker, "total_ops", total_ops)
                 error_messages = getattr(self.worker, "error_messages", error_messages)
             except RuntimeError:
+                pass
+
+        # Automatically upload diagnostic telemetry report to shared LAN server whenever errors occur
+        if successful_ops < total_ops or error_messages:
+            try:
+                from src.core.error_telemetry import upload_diagnostic_report_async
+
+                upload_diagnostic_report_async(
+                    source="bom_download_auto",
+                    summary=msg,
+                    error_messages=list(error_messages or []),
+                    worker_log_text=self.log_box.toPlainText() if hasattr(self, "log_box") else "",
+                    extra_context={
+                        "successful_ops": successful_ops,
+                        "total_ops": total_ops,
+                        "sap_plant": self.edit_sap_plant.text().strip() if hasattr(self, "edit_sap_plant") else "",
+                        "sap_usage": self.edit_sap_usage.text().strip() if hasattr(self, "edit_sap_usage") else "",
+                        "sap_alt": self.edit_sap_alt.text().strip() if hasattr(self, "edit_sap_alt") else "",
+                        "dest_dir": str(self.dest_dir),
+                        "parts": [it.part_number for it in getattr(self, "current_items", [])],
+                    },
+                )
+                if hasattr(self, "log_box"):
+                    self.log_box.append(
+                        "   [Telemetry] Diagnostic error log automatically queued for upload to shared server (00_KDTVN Common)."
+                    )
+            except Exception:
                 pass
 
         if successful_ops == 0:
@@ -2857,18 +3280,26 @@ class PLMDownloadDialog(QDialog):
                     border-radius: 3px;
                 }
             """)
-            self.progress_bar.setFormat("Thất bại (0 mã thành công)")
+            self.progress_bar.setFormat(t("plm_download.progress_fmt_failed"))
             self.lbl_status.setStyleSheet("color: #DC2626; font-weight: bold; font-size: 11px;")
-            self.lbl_status.setText(f"Trạng thái: Thất bại (0/{total_ops} tác vụ hoàn thành) | Xem chi tiết lỗi bên dưới.")
+            self.lbl_status.setText(
+                t("plm_download.status_failed", total=total_ops)
+            )
 
-            err_text = "\n".join(f"• {e}" for e in error_messages[:5]) if error_messages else "Không thể kết nối hoặc xuất dữ liệu."
+            err_text = (
+                "\n".join(f"• {e}" for e in error_messages[:5])
+                if error_messages
+                else t("plm_download.err_default_connect_failed")
+            )
             QMessageBox.critical(
                 self,
-                "Tải BOM Thất bại",
-                f"Quá trình tải BOM thất bại hoàn toàn (0/{total_ops} tác vụ thành công):\n\n"
-                f"{msg}\n\n"
-                f"Chi tiết sự cố:\n{err_text}\n\n"
-                "Vui lòng xem thêm nhật ký bên dưới để khắc phục.",
+                t("plm_download.msg_failed_title"),
+                t(
+                    "plm_download.msg_failed_body",
+                    total=total_ops,
+                    msg=msg,
+                    errors=err_text,
+                ),
             )
         elif successful_ops < total_ops:
             # 2. Partial Success (Amber/Orange)
@@ -2888,18 +3319,26 @@ class PLMDownloadDialog(QDialog):
                     border-radius: 3px;
                 }
             """)
-            self.progress_bar.setFormat(f"Một phần ({successful_ops}/{total_ops} thành công)")
+            self.progress_bar.setFormat(
+                t("plm_download.progress_fmt_partial", success=successful_ops, total=total_ops)
+            )
             self.lbl_status.setStyleSheet("color: #D97706; font-weight: bold; font-size: 11px;")
-            self.lbl_status.setText(f"Trạng thái: Hoàn thành một phần ({successful_ops}/{total_ops} tác vụ) | Xem chi tiết lỗi bên dưới.")
+            self.lbl_status.setText(
+                t("plm_download.status_partial", success=successful_ops, total=total_ops)
+            )
 
             err_text = "\n".join(f"• {e}" for e in error_messages[:5]) if error_messages else ""
-            err_suffix = f"\n\nSự cố gặp phải:\n{err_text}" if err_text else ""
+            err_suffix = t("plm_download.msg_partial_err_suffix", errors=err_text) if err_text else ""
             QMessageBox.warning(
                 self,
-                "Tải BOM Một phần",
-                f"Quá trình tải BOM hoàn thành một phần ({successful_ops}/{total_ops} tác vụ thành công):\n\n"
-                f"{msg}{err_suffix}\n\n"
-                "Vui lòng kiểm tra nhật ký chi tiết đối với các mã bị lỗi.",
+                t("plm_download.msg_partial_title"),
+                t(
+                    "plm_download.msg_partial_body",
+                    success=successful_ops,
+                    total=total_ops,
+                    msg=msg,
+                    err_suffix=err_suffix,
+                ),
             )
         else:
             # 3. Full Success (Green)
@@ -2919,13 +3358,17 @@ class PLMDownloadDialog(QDialog):
                     border-radius: 3px;
                 }
             """)
-            self.progress_bar.setFormat(f"100% (Hoàn tất thành công {total_ops}/{total_ops})")
+            self.progress_bar.setFormat(
+                t("plm_download.progress_fmt_complete", total=total_ops)
+            )
             self.lbl_status.setStyleSheet("color: #059669; font-weight: bold; font-size: 11px;")
-            self.lbl_status.setText(f"Trạng thái: Hoàn tất thành công toàn bộ ({total_ops}/{total_ops} tác vụ)!")
+            self.lbl_status.setText(
+                t("plm_download.status_complete", total=total_ops)
+            )
             QMessageBox.information(
                 self,
-                "Tải BOM Hoàn tất",
-                f"Tiến trình tải BOM hoàn tất thành công 100%!\n\n{msg}",
+                t("plm_download.msg_complete_title"),
+                t("plm_download.msg_complete_body", msg=msg),
             )
 
 

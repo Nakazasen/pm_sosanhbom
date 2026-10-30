@@ -34,12 +34,15 @@ from PyQt6.QtWidgets import (
 from src.core.member_database import MemberDatabaseManager, get_member_database_manager
 from src.gui.styles import (
     apply_smart_dialog_geometry,
+    auto_fit_table_columns,
     ensure_window_fits_screen,
     get_theme_manager,
+    setup_interactive_table,
 )
 from src.reporting.outlook_mailer import EmailPreview, OutlookMailer
 from src.services.machine_dict_service import DEFAULT_DICT_PATH, MachineDictService, MachineInfo, get_machine_dict_service
 from src.services.pcd_plan_service import PCDPlanItem, PCDPlanScanResult, PCDPlanService
+from src.ui.i18n import get_i18n, sanitize_error_for_user, t
 
 logger = logging.getLogger(__name__)
 
@@ -98,7 +101,10 @@ class PCDPlanScanDialog(QDialog):
         self.mailer = mailer or OutlookMailer()
         self.db_manager = db_manager or get_member_database_manager(base_dir=getattr(parent, "base_dir", None))
 
-        self.setWindowTitle("Quét Kế Hoạch Sản Xuất Tháng PCD & Khởi Tạo Dự Án Tự Động")
+        self.setWindowTitle(t("pcd_plan.title"))
+        self._scanned_items: list[PCDPlanItem] = []
+        self._detected_file_type_key: str = "pcd_plan.file_type_none"
+        self._init_ui()
         self._is_compact = apply_smart_dialog_geometry(
             self,
             ideal_w=1020,
@@ -109,10 +115,8 @@ class PCDPlanScanDialog(QDialog):
             max_h_ratio=0.86,
             margin_bottom=20,
         )
-
-        self._scanned_items: list[PCDPlanItem] = []
-        self._init_ui()
         self._auto_detect_plan()
+        get_i18n().subscribe(self.retranslate_ui)
 
     def showEvent(self, event: Any) -> None:
         """Ensure dialog is cleanly clamped within available geometry before display."""
@@ -125,50 +129,54 @@ class PCDPlanScanDialog(QDialog):
         layout.setSpacing(8)
 
         # 1. Top Section: Date & File Selection
-        top_group = QGroupBox("1. Thông tin Kế hoạch Sản xuất Tháng (PCD)")
-        top_layout = QVBoxLayout(top_group)
+        self.top_group = QGroupBox(t("pcd_plan.group_info"))
+        top_layout = QVBoxLayout(self.top_group)
         top_layout.setContentsMargins(8, 8, 8, 8)
         top_layout.setSpacing(6)
 
         h_date = QHBoxLayout()
-        h_date.addWidget(QLabel("Năm:"))
+        self.lbl_year = QLabel(t("pcd_plan.lbl_year"))
+        h_date.addWidget(self.lbl_year)
         self.spin_year = QSpinBox()
         self.spin_year.setRange(2020, 2035)
         self.spin_year.setValue(datetime.datetime.now().year)
         h_date.addWidget(self.spin_year)
 
-        h_date.addWidget(QLabel("Tháng:"))
+        self.lbl_month = QLabel(t("pcd_plan.lbl_month"))
+        h_date.addWidget(self.lbl_month)
         self.combo_month = QComboBox()
         for m in range(1, 13):
-            self.combo_month.addItem(f"Tháng {m:02d}", m)
+            self.combo_month.addItem(t("pcd_plan.month_item", month=f"{m:02d}"), m)
         self.combo_month.setCurrentIndex(datetime.datetime.now().month - 1)
         h_date.addWidget(self.combo_month)
 
-        self.btn_auto_find = QPushButton("Tìm theo ngày hiện tại")
+        self.btn_auto_find = QPushButton(t("pcd_plan.btn_auto_find"))
         self.btn_auto_find.setIcon(get_theme_manager().get_styled_icon("search"))
         self.btn_auto_find.clicked.connect(self._auto_detect_plan)
         h_date.addWidget(self.btn_auto_find)
 
         h_date.addStretch()
 
-        self.lbl_file_type = QLabel("Chưa phát hiện tệp kế hoạch")
-        self.lbl_file_type.setStyleSheet("font-weight: bold; color: #666;")
+        self.lbl_file_type = QLabel(t("pcd_plan.file_type_none"))
+        is_dark = get_theme_manager().is_dark()
+        self.lbl_file_type.setStyleSheet(f"font-weight: bold; color: {'#94A3B8' if is_dark else '#666'};")
         h_date.addWidget(self.lbl_file_type)
 
         top_layout.addLayout(h_date)
 
         h_file = QHBoxLayout()
-        h_file.addWidget(QLabel("Tệp kế hoạch Excel:"))
+        self.lbl_plan_file = QLabel(t("pcd_plan.lbl_plan_file"))
+        h_file.addWidget(self.lbl_plan_file)
         self.edit_plan_file = QLineEdit()
-        self.edit_plan_file.setPlaceholderText("Đường dẫn tệp (*定期計画後明細計画.xlsx hoặc *月初明細計画.xlsx)...")
+        self.edit_plan_file.setPlaceholderText(t("pcd_plan.placeholder_plan_file"))
         h_file.addWidget(self.edit_plan_file, stretch=1)
 
-        self.btn_browse_plan = QPushButton("Chọn tệp...")
+        self.btn_browse_plan = QPushButton(t("pcd_plan.btn_browse_plan"))
         self.btn_browse_plan.clicked.connect(self._browse_plan_file)
         h_file.addWidget(self.btn_browse_plan)
 
-        self.btn_auto_download = QPushButton("🚀 Tải Tự Động Từ SharePoint")
-        self.btn_auto_download.setToolTip("Tự động điều khiển trình duyệt Edge chạy ngầm kết nối SharePoint PCD, tìm và tải file kế hoạch của tháng được chọn")
+        self.btn_auto_download = QPushButton(t("pcd_plan.btn_auto_download"))
+        self.btn_auto_download.setToolTip(t("pcd_plan.tooltip_auto_download"))
         self.btn_auto_download.setStyleSheet(
             "QPushButton { background-color: #107C41; color: white; font-weight: bold; padding: 4px 12px; border-radius: 4px; }"
             "QPushButton:hover { background-color: #0B5A2F; }"
@@ -177,8 +185,8 @@ class PCDPlanScanDialog(QDialog):
         self.btn_auto_download.clicked.connect(self._on_auto_download_clicked)
         h_file.addWidget(self.btn_auto_download)
 
-        self.btn_open_sharepoint = QPushButton("🌐 Mở SharePoint PCD...")
-        self.btn_open_sharepoint.setToolTip("Mở trang web Kế hoạch R3 tổng của phòng Quản lý sản xuất (PCD) trên trình duyệt")
+        self.btn_open_sharepoint = QPushButton(t("pcd_plan.btn_open_sharepoint"))
+        self.btn_open_sharepoint.setToolTip(t("pcd_plan.tooltip_open_sharepoint"))
         self.btn_open_sharepoint.setStyleSheet(
             "QPushButton { background-color: #0F6CBD; color: white; font-weight: bold; padding: 4px 10px; border-radius: 4px; }"
             "QPushButton:hover { background-color: #115EA3; }"
@@ -186,7 +194,7 @@ class PCDPlanScanDialog(QDialog):
         self.btn_open_sharepoint.clicked.connect(self._on_open_sharepoint_clicked)
         h_file.addWidget(self.btn_open_sharepoint)
 
-        self.btn_scan = QPushButton("Quét Dữ Liệu (Sheet 詳細日程)")
+        self.btn_scan = QPushButton(t("pcd_plan.btn_scan"))
         self.btn_scan.setFont(QFont("Calibri", 10, QFont.Weight.Bold))
         self.btn_scan.setStyleSheet("background-color: #0078D4; color: white; padding: 4px 14px; border-radius: 4px;")
         self.btn_scan.clicked.connect(self._on_scan_clicked)
@@ -207,32 +215,30 @@ class PCDPlanScanDialog(QDialog):
         h_status.addWidget(self.lbl_download_status)
         top_layout.addLayout(h_status)
 
-        lbl_hint = QLabel(
-            "💡 <b>Tự động hóa phòng ban:</b> Bấm <b>'🚀 Tải Tự Động Từ SharePoint'</b> để phần mềm tự động lấy file kế hoạch mới nhất từ SharePoint PCD mà không cần cấu hình thủ công. Hoặc mở SharePoint và bấm <b>'Thêm lối tắt vào OneDrive'</b> để tự đồng bộ về máy."
-        )
-        lbl_hint.setWordWrap(True)
-        lbl_hint.setStyleSheet("color: #94A3B8; font-size: 11px; padding: 2px 4px;")
-        top_layout.addWidget(lbl_hint)
+        self.lbl_hint = QLabel(t("pcd_plan.lbl_hint"))
+        self.lbl_hint.setWordWrap(True)
+        self.lbl_hint.setStyleSheet("color: #94A3B8; font-size: 11px; padding: 2px 4px;")
+        top_layout.addWidget(self.lbl_hint)
 
-        layout.addWidget(top_group)
+        layout.addWidget(self.top_group)
 
         # 2. Results Table: Detected NEW materials
-        mid_group = QGroupBox("2. Danh sách Mã Máy Mới (履歴 = 'NEW' & Mã bắt đầu bằng 'T1' hoặc '11')")
-        mid_layout = QVBoxLayout(mid_group)
+        self.mid_group = QGroupBox(t("pcd_plan.group_results"))
+        mid_layout = QVBoxLayout(self.mid_group)
         mid_layout.setContentsMargins(8, 8, 8, 8)
         mid_layout.setSpacing(6)
 
         h_tools = QHBoxLayout()
-        self.btn_select_all = QPushButton("Chọn tất cả")
+        self.btn_select_all = QPushButton(t("common.select_all"))
         self.btn_select_all.clicked.connect(lambda: self._set_all_rows_checked(True))
-        self.btn_deselect_all = QPushButton("Bỏ chọn")
+        self.btn_deselect_all = QPushButton(t("common.deselect_all"))
         self.btn_deselect_all.clicked.connect(lambda: self._set_all_rows_checked(False))
-        self.btn_reload_dict = QPushButton("Tải lại từ điển Loại máy")
+        self.btn_reload_dict = QPushButton(t("pcd_plan.btn_reload_dict"))
         self.btn_reload_dict.setIcon(get_theme_manager().get_styled_icon("refresh"))
         self.btn_reload_dict.clicked.connect(self._reload_dictionary)
 
-        self.btn_add_to_dict = QPushButton("+ Thêm mã vào từ điển")
-        self.btn_add_to_dict.setToolTip("Ghi ngược mã máy mới vào file_loaimay_nhommail.xlsx")
+        self.btn_add_to_dict = QPushButton(t("pcd_plan.btn_add_to_dict"))
+        self.btn_add_to_dict.setToolTip(t("pcd_plan.tooltip_add_to_dict"))
         self.btn_add_to_dict.clicked.connect(self._open_add_to_dict_dialog)
 
         h_tools.addWidget(self.btn_select_all)
@@ -241,50 +247,47 @@ class PCDPlanScanDialog(QDialog):
         h_tools.addWidget(self.btn_add_to_dict)
         h_tools.addStretch()
 
-        self.lbl_stats = QLabel("Chưa có dữ liệu.")
-        self.lbl_stats.setStyleSheet("font-weight: bold; color: #1F497D;")
+        self.lbl_stats = QLabel(t("pcd_plan.stats_empty"))
+        self.lbl_stats.setStyleSheet(f"font-weight: bold; color: {'#60A5FA' if is_dark else '#1F497D'};")
         h_tools.addWidget(self.lbl_stats)
 
         mid_layout.addLayout(h_tools)
 
         self.table = QTableWidget(0, 7)
         self.table.setHorizontalHeaderLabels([
-            "Chọn",
-            "Mã Vật Tư (Material)",
-            "Mã Máy (4 ký tự)",
-            "Trạng Thái",
-            "Tên Loại Máy (Từ Điển)",
-            "Giai Đoạn (Phase)",
-            "Đường Dẫn Lưu Trữ Dự Kiến",
+            t("pcd_plan.col_select"),
+            t("pcd_plan.col_material"),
+            t("pcd_plan.col_machine_code"),
+            t("pcd_plan.col_status"),
+            t("pcd_plan.col_machine_name"),
+            t("pcd_plan.col_phase"),
+            t("pcd_plan.col_storage_path"),
         ])
         self.table.setShowGrid(True)
         self.table.verticalHeader().setDefaultSectionSize(30)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        h_header = self.table.horizontalHeader()
-        h_header.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
-        self.table.setColumnWidth(0, 45)
-        h_header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
-        h_header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
-        h_header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
-        h_header.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
-        h_header.setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
-        h_header.setSectionResizeMode(6, QHeaderView.ResizeMode.Stretch)
+        setup_interactive_table(
+            self.table,
+            default_widths={0: 55, 1: 140, 2: 95, 3: 110, 4: 130, 5: 90, 6: 260},
+            min_widths={0: 45, 1: 105, 2: 75, 3: 85, 4: 95, 5: 75, 6: 160},
+            stretch_cols=[6],
+        )
 
         mid_layout.addWidget(self.table)
-        layout.addWidget(mid_group)
+        layout.addWidget(self.mid_group)
 
         # 3. Bottom Action Bar
-        bot_group = QGroupBox("3. Thiết lập Khởi tạo & Thông báo Email")
-        bot_layout = QVBoxLayout(bot_group)
+        self.bot_group = QGroupBox(t("pcd_plan.group_actions"))
+        bot_layout = QVBoxLayout(self.bot_group)
         bot_layout.setContentsMargins(8, 6, 8, 6)
         bot_layout.setSpacing(6)
 
         h_opt = QHBoxLayout()
-        self.chk_send_email = QCheckBox("Gửi Email Thông Báo Yêu Cầu Phụ Trách Sau Khi Tạo Thư Mục")
+        self.chk_send_email = QCheckBox(t("pcd_plan.chk_send_email"))
         self.chk_send_email.setChecked(True)
         h_opt.addWidget(self.chk_send_email)
 
-        self.chk_test_mode = QCheckBox("Chế độ Thử Nghiệm (Test Mode - Gửi tới vinh.bd@dtvn.kyocera.com)")
+        self.chk_test_mode = QCheckBox(t("pcd_plan.chk_test_mode"))
         self.chk_test_mode.setChecked(True)
         h_opt.addWidget(self.chk_test_mode)
 
@@ -292,7 +295,7 @@ class PCDPlanScanDialog(QDialog):
         bot_layout.addLayout(h_opt)
 
         h_action = QHBoxLayout()
-        self.btn_execute = QPushButton("Khởi Tạo Thư Mục & Sinh Gói File Làm Việc Cho Mã Đã Chọn")
+        self.btn_execute = QPushButton(t("pcd_plan.btn_execute"))
         self.btn_execute.setFont(QFont("Calibri", 11, QFont.Weight.Bold))
         self.btn_execute.setMinimumHeight(36)
         self.btn_execute.setStyleSheet(
@@ -300,7 +303,7 @@ class PCDPlanScanDialog(QDialog):
         )
         self.btn_execute.clicked.connect(self._on_execute_clicked)
 
-        self.btn_close = QPushButton("Đóng")
+        self.btn_close = QPushButton(t("common.close"))
         self.btn_close.setMinimumHeight(36)
         self.btn_close.clicked.connect(self.reject)
 
@@ -308,7 +311,53 @@ class PCDPlanScanDialog(QDialog):
         h_action.addWidget(self.btn_close)
         bot_layout.addLayout(h_action)
 
-        layout.addWidget(bot_group)
+        layout.addWidget(self.bot_group)
+
+    def retranslate_ui(self, _lang: str | None = None) -> None:
+        self.setWindowTitle(t("pcd_plan.title"))
+        self.top_group.setTitle(t("pcd_plan.group_info"))
+        self.lbl_year.setText(t("pcd_plan.lbl_year"))
+        self.lbl_month.setText(t("pcd_plan.lbl_month"))
+        for idx in range(self.combo_month.count()):
+            m = self.combo_month.itemData(idx)
+            if m is not None:
+                self.combo_month.setItemText(idx, t("pcd_plan.month_item", month=f"{int(m):02d}"))
+        self.btn_auto_find.setText(t("pcd_plan.btn_auto_find"))
+        self.lbl_file_type.setText(t(self._detected_file_type_key))
+        self.lbl_plan_file.setText(t("pcd_plan.lbl_plan_file"))
+        self.edit_plan_file.setPlaceholderText(t("pcd_plan.placeholder_plan_file"))
+        self.btn_browse_plan.setText(t("pcd_plan.btn_browse_plan"))
+        self.btn_auto_download.setText(t("pcd_plan.btn_auto_download"))
+        self.btn_auto_download.setToolTip(t("pcd_plan.tooltip_auto_download"))
+        self.btn_open_sharepoint.setText(t("pcd_plan.btn_open_sharepoint"))
+        self.btn_open_sharepoint.setToolTip(t("pcd_plan.tooltip_open_sharepoint"))
+        self.btn_scan.setText(t("pcd_plan.btn_scan"))
+        self.lbl_hint.setText(t("pcd_plan.lbl_hint"))
+        self.mid_group.setTitle(t("pcd_plan.group_results"))
+        self.btn_select_all.setText(t("common.select_all"))
+        self.btn_deselect_all.setText(t("common.deselect_all"))
+        self.btn_reload_dict.setText(t("pcd_plan.btn_reload_dict"))
+        self.btn_add_to_dict.setText(t("pcd_plan.btn_add_to_dict"))
+        self.btn_add_to_dict.setToolTip(t("pcd_plan.tooltip_add_to_dict"))
+        self.table.setHorizontalHeaderLabels([
+            t("pcd_plan.col_select"),
+            t("pcd_plan.col_material"),
+            t("pcd_plan.col_machine_code"),
+            t("pcd_plan.col_status"),
+            t("pcd_plan.col_machine_name"),
+            t("pcd_plan.col_phase"),
+            t("pcd_plan.col_storage_path"),
+        ])
+        if self._scanned_items:
+            self.lbl_stats.setText(t("pcd_plan.stats_found", count=len(self._scanned_items)))
+            self._populate_table()
+        else:
+            self.lbl_stats.setText(t("pcd_plan.stats_empty"))
+        self.bot_group.setTitle(t("pcd_plan.group_actions"))
+        self.chk_send_email.setText(t("pcd_plan.chk_send_email"))
+        self.chk_test_mode.setText(t("pcd_plan.chk_test_mode"))
+        self.btn_execute.setText(t("pcd_plan.btn_execute"))
+        self.btn_close.setText(t("common.close"))
 
     def _auto_detect_plan(self) -> None:
         """Attempt to locate the plan file automatically from OneDrive or local paths."""
@@ -320,38 +369,45 @@ class PCDPlanScanDialog(QDialog):
             p, ftype = found
             self.edit_plan_file.setText(str(p))
             if ftype == "end_of_period":
-                self.lbl_file_type.setText("⭐ Ưu tiên: File kế hoạch cuối kỳ (*定期計画後明細計画)")
+                self._detected_file_type_key = "pcd_plan.file_type_end"
+                self.lbl_file_type.setText(t(self._detected_file_type_key))
                 self.lbl_file_type.setStyleSheet("color: #2E7D32; font-weight: bold;")
             elif ftype == "beginning_of_period":
-                self.lbl_file_type.setText("📄 File kế hoạch đầu kỳ (*月初明細計画)")
+                self._detected_file_type_key = "pcd_plan.file_type_beginning"
+                self.lbl_file_type.setText(t(self._detected_file_type_key))
                 self.lbl_file_type.setStyleSheet("color: #0078D4; font-weight: bold;")
             else:
-                self.lbl_file_type.setText("📄 Đã phát hiện tệp kế hoạch")
+                self._detected_file_type_key = "pcd_plan.file_type_detected"
+                self.lbl_file_type.setText(t(self._detected_file_type_key))
                 self.lbl_file_type.setStyleSheet("color: #333; font-weight: bold;")
         else:
             self.edit_plan_file.clear()
-            self.lbl_file_type.setText("⚠️ Chưa tìm thấy file kế hoạch cho tháng đang chọn. Vui lòng bấm 'Chọn tệp...'.")
+            self._detected_file_type_key = "pcd_plan.file_type_not_found"
+            self.lbl_file_type.setText(t(self._detected_file_type_key))
             self.lbl_file_type.setStyleSheet("color: #D32F2F;")
 
     def _browse_plan_file(self) -> None:
         start_dir = str(self.plan_service.base_dir) if self.plan_service.base_dir.exists() else ""
         path, _ = QFileDialog.getOpenFileName(
             self,
-            "Chọn tệp Kế hoạch Sản xuất Tháng (*.xlsx)",
+            t("pcd_plan.file_dialog_title"),
             start_dir,
-            "Excel Files (*.xlsx *.xlsm);;All Files (*.*)",
+            t("common.file_filter_excel"),
         )
         if path:
             self.edit_plan_file.setText(path)
             self._save_pcd_base_dir_to_settings(Path(path))
             if "定期計画後明細計画" in path:
-                self.lbl_file_type.setText("⭐ Ưu tiên: File kế hoạch cuối kỳ (*定期計画後明細計画)")
+                self._detected_file_type_key = "pcd_plan.file_type_end"
+                self.lbl_file_type.setText(t(self._detected_file_type_key))
                 self.lbl_file_type.setStyleSheet("color: #2E7D32; font-weight: bold;")
             elif "月初明細計画" in path:
-                self.lbl_file_type.setText("📄 File kế hoạch đầu kỳ (*月初明細計画)")
+                self._detected_file_type_key = "pcd_plan.file_type_beginning"
+                self.lbl_file_type.setText(t(self._detected_file_type_key))
                 self.lbl_file_type.setStyleSheet("color: #0078D4; font-weight: bold;")
             else:
-                self.lbl_file_type.setText("📄 Đã chọn tệp kế hoạch thủ công")
+                self._detected_file_type_key = "pcd_plan.file_type_manual"
+                self.lbl_file_type.setText(t(self._detected_file_type_key))
                 self.lbl_file_type.setStyleSheet("color: #333; font-weight: bold;")
 
     def _save_pcd_base_dir_to_settings(self, file_path: Path) -> None:
@@ -387,7 +443,9 @@ class PCDPlanScanDialog(QDialog):
         self.btn_scan.setEnabled(False)
         self.btn_browse_plan.setEnabled(False)
         self.pbar_download.setVisible(True)
-        self.lbl_download_status.setText(f"Đang kết nối SharePoint PCD Tháng {month:02d}/{year}...")
+        self.lbl_download_status.setText(
+            t("pcd_plan.status_connecting_sp", month=f"{int(month):02d}", year=year)
+        )
         self.lbl_download_status.setStyleSheet("color: #0F6CBD; font-weight: bold;")
 
         self._download_worker = PCDSharePointDownloadWorker(year=year, month=month, parent=self)
@@ -407,7 +465,7 @@ class PCDPlanScanDialog(QDialog):
         self.btn_auto_download.setEnabled(True)
         self.btn_scan.setEnabled(True)
         self.btn_browse_plan.setEnabled(True)
-        self.lbl_download_status.setText(f"✓ Đã tải xong: {file_path.name}")
+        self.lbl_download_status.setText(t("pcd_plan.status_downloaded", name=file_path.name))
         self.lbl_download_status.setStyleSheet("color: #2E7D32; font-weight: bold;")
 
         self.edit_plan_file.setText(str(file_path))
@@ -421,13 +479,12 @@ class PCDPlanScanDialog(QDialog):
         self.btn_auto_download.setEnabled(True)
         self.btn_scan.setEnabled(True)
         self.btn_browse_plan.setEnabled(True)
-        self.lbl_download_status.setText("Tải thất bại.")
+        self.lbl_download_status.setText(t("pcd_plan.status_download_failed"))
         self.lbl_download_status.setStyleSheet("color: #D32F2F; font-weight: bold;")
         QMessageBox.warning(
             self,
-            "Tải Kế Hoạch SharePoint",
-            f"Không thể tự động tải tệp kế hoạch từ SharePoint PCD:\n\n{err_msg}\n\n"
-            f"Bạn có thể bấm '🌐 Mở SharePoint PCD...' để kiểm tra trên trình duyệt hoặc tự chọn tệp kế hoạch bằng nút 'Chọn tệp...'.",
+            t("msg.error.sp_download_title"),
+            t("msg.error.sp_download_body", error=sanitize_error_for_user(err_msg)),
         )
 
     def _on_open_sharepoint_clicked(self) -> None:
@@ -437,14 +494,14 @@ class PCDPlanScanDialog(QDialog):
         if not success:
             QMessageBox.warning(
                 self,
-                "Không thể mở trình duyệt",
-                f"Không thể tự động mở trình duyệt web. Vui lòng truy cập đường dẫn:\n{OFFICIAL_PCD_SHAREPOINT_URL}",
+                t("msg.error.open_browser_title"),
+                t("msg.error.open_browser_body", url=OFFICIAL_PCD_SHAREPOINT_URL),
             )
 
     def _on_scan_clicked(self) -> None:
         file_path = self.edit_plan_file.text().strip()
         if not file_path or not Path(file_path).exists():
-            QMessageBox.warning(self, "Lỗi", "Vui lòng chọn tệp Kế hoạch Sản xuất (*.xlsx) hợp lệ!")
+            QMessageBox.warning(self, t("common.error"), t("pcd_plan.msg_invalid_plan_file"))
             return
 
         try:
@@ -453,16 +510,13 @@ class PCDPlanScanDialog(QDialog):
             self._scanned_items = result.items
             self._populate_table()
             if self._scanned_items:
-                self.lbl_stats.setText(f"Đã tìm thấy {len(self._scanned_items)} mã máy mới (NEW) thỏa mãn điều kiện.")
+                self.lbl_stats.setText(t("pcd_plan.stats_found", count=len(self._scanned_items)))
             else:
-                self.lbl_stats.setText("Quét xong: Không có mã máy mới (NEW) nào trong tệp này.")
+                self.lbl_stats.setText(t("pcd_plan.stats_none_found"))
                 QMessageBox.information(
                     self,
-                    "Kết quả quét",
-                    f"Đã đọc thành công tệp nhưng không tìm thấy dòng nào thỏa mãn:\n"
-                    f"• Cột H (履歴) = 'NEW'\n"
-                    f"• Cột D (Material) bắt đầu bằng '11' hoặc 'T1'\n\n"
-                    f"Tổng số dòng đã quét: {result.total_rows_scanned}.",
+                    t("pcd_plan.msg_scan_result_title"),
+                    t("pcd_plan.msg_scan_result_empty", total_rows=result.total_rows_scanned),
                 )
         except Exception as exc:
             logger.error("Error scanning plan file: %s", exc)
@@ -475,10 +529,8 @@ class PCDPlanScanDialog(QDialog):
         if is_cloud_placeholder(p) and not is_onedrive_running():
             reply = QMessageBox.question(
                 self,
-                "Tệp chưa tải về từ OneDrive",
-                f"Tệp '{p.name}' đang ở chế độ lưu trữ trực tuyến trên đám mây (Cloud-only) "
-                f"và ứng dụng OneDrive hiện chưa được mở trên máy tính.\n\n"
-                f"Bạn có muốn khởi động OneDrive ngay bây giờ để tải tệp về máy không?",
+                t("msg.confirm.onedrive_placeholder_title"),
+                t("msg.confirm.onedrive_placeholder_body", name=p.name),
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.Yes,
             )
@@ -487,26 +539,21 @@ class PCDPlanScanDialog(QDialog):
                 if started:
                     QMessageBox.information(
                         self,
-                        "Đã khởi động OneDrive",
-                        "Đã khởi động tiến trình OneDrive trong nền.\n"
-                        "Vui lòng đợi vài giây để OneDrive đồng bộ tệp về máy rồi bấm 'Quét Dữ Liệu' lại.",
+                        t("pcd_plan.msg_onedrive_started_title"),
+                        t("pcd_plan.msg_onedrive_started_body"),
                     )
                 else:
                     QMessageBox.warning(
                         self,
-                        "Không thể mở OneDrive",
-                        "Không tìm thấy file thực thi OneDrive.exe. Vui lòng mở OneDrive từ Start Menu của Windows.",
+                        t("msg.error.onedrive_open_title"),
+                        t("msg.error.onedrive_open_body"),
                     )
             return
 
         QMessageBox.critical(
             self,
-            "Lỗi quét tệp kế hoạch",
-            f"Không thể đọc tệp kế hoạch:\n{p.name}\n\n"
-            f"Nguyên nhân:\n{exc}\n\n"
-            f"Gợi ý khắc phục:\n"
-            f"1. Đảm bảo bạn đã chọn đúng tệp Kế hoạch Sản xuất Tháng (có chứa sheet '詳細日程').\n"
-            f"2. Nếu tệp đang lưu trên OneDrive, hãy mở tệp trực tiếp trong Microsoft Excel để tải về máy trước khi quét.",
+            t("msg.error.scan_plan_title"),
+            t("msg.error.scan_plan_body", name=p.name, error=sanitize_error_for_user(exc)),
         )
 
     def _populate_table(self) -> None:
@@ -538,15 +585,16 @@ class PCDPlanScanDialog(QDialog):
             self.table.setItem(row_idx, 2, item_code)
 
             # Col 3: Status
+            is_dark = get_theme_manager().is_dark()
             item_st = QTableWidgetItem(item.history_status)
-            item_st.setForeground(QColor("#2E7D32"))
+            item_st.setForeground(QColor("#34D399" if is_dark else "#2E7D32"))
             self.table.setItem(row_idx, 3, item_st)
 
             # Col 4: Machine Name / Model
-            model_name = item.machine_name or "(Chưa định nghĩa)"
+            model_name = item.machine_name or t("pcd_plan.undefined_model")
             item_model = QTableWidgetItem(model_name)
             if not item.machine_name:
-                item_model.setForeground(QColor("#C62828"))
+                item_model.setForeground(QColor("#F87171" if is_dark else "#C62828"))
                 item_model.setFont(QFont("Calibri", 10, QFont.Weight.Bold))
             self.table.setItem(row_idx, 4, item_model)
 
@@ -572,6 +620,7 @@ class PCDPlanScanDialog(QDialog):
             phase_combo.currentTextChanged.connect(
                 lambda val, r=row_idx, m=clean_model, ym=year_month_str, mat=item.material_code: self._update_row_path(r, m, val, ym, mat)
             )
+        auto_fit_table_columns(self.table)
 
     def _update_row_path(self, row: int, model: str, phase: str, ym: str, mat: str) -> None:
         expected_path = f"{DEFAULT_BOM_STORAGE_ROOT}\\{model}\\{phase}\\{ym}\\{mat}"
@@ -591,7 +640,7 @@ class PCDPlanScanDialog(QDialog):
     def _reload_dictionary(self) -> None:
         success, msg = self.dict_service.reload_from_excel()
         if success:
-            QMessageBox.information(self, "Thông báo", msg)
+            QMessageBox.information(self, t("common.info"), msg)
             # Re-match items
             for item in self._scanned_items:
                 matched = self.dict_service.extract_and_lookup_material(item.material_code)
@@ -599,7 +648,7 @@ class PCDPlanScanDialog(QDialog):
                 item.machine_name = matched.machine_name if matched else ""
             self._populate_table()
         else:
-            QMessageBox.warning(self, "Lỗi", msg)
+            QMessageBox.warning(self, t("common.error"), msg)
 
     def _open_add_to_dict_dialog(self) -> None:
         """Dialog to add a new machine code and write back 2-way to file_loaimay_nhommail.xlsx."""
@@ -610,18 +659,18 @@ class PCDPlanScanDialog(QDialog):
             default_code = self.table.item(r, 2).text() if self.table.item(r, 2) else ""
 
         dlg = QDialog(self)
-        dlg.setWindowTitle("Bổ Sung Mã Máy Vào Từ Điển (Ghi 2 chiều)")
+        dlg.setWindowTitle(t("pcd_plan.add_dict.title"))
         dlg.resize(450, 220)
         d_layout = QVBoxLayout(dlg)
 
         f_layout = QHBoxLayout()
-        f_layout.addWidget(QLabel("Mã máy (4 ký tự):"))
+        f_layout.addWidget(QLabel(t("pcd_plan.add_dict.lbl_code")))
         edit_code = QLineEdit(default_code)
         f_layout.addWidget(edit_code)
         d_layout.addLayout(f_layout)
 
         f_model = QHBoxLayout()
-        f_model.addWidget(QLabel("Tên Loại máy:"))
+        f_model.addWidget(QLabel(t("pcd_plan.add_dict.lbl_model")))
         combo_model = QComboBox()
         combo_model.setEditable(True)
         # Populate existing models
@@ -631,15 +680,15 @@ class PCDPlanScanDialog(QDialog):
         d_layout.addLayout(f_model)
 
         f_var = QHBoxLayout()
-        f_var.addWidget(QLabel("Kiểu / Biến thể:"))
+        f_var.addWidget(QLabel(t("pcd_plan.add_dict.lbl_variant")))
         edit_var = QLineEdit()
         f_var.addWidget(edit_var)
         d_layout.addLayout(f_var)
 
         btn_box = QHBoxLayout()
-        btn_save = QPushButton("Lưu vào File Excel Từ Điển")
+        btn_save = QPushButton(t("pcd_plan.add_dict.btn_save"))
         btn_save.setStyleSheet("background-color: #0078D4; color: white; font-weight: bold; padding: 6px;")
-        btn_cancel = QPushButton("Hủy")
+        btn_cancel = QPushButton(t("common.cancel"))
         btn_cancel.clicked.connect(dlg.reject)
 
         def _do_save():
@@ -647,15 +696,19 @@ class PCDPlanScanDialog(QDialog):
             m = combo_model.currentText().strip()
             v = edit_var.text().strip()
             if not c or not m:
-                QMessageBox.warning(dlg, "Thiếu thông tin", "Vui lòng nhập đầy đủ Mã máy và Tên loại máy!")
+                QMessageBox.warning(dlg, t("msg.error.missing_info_title"), t("pcd_plan.add_dict.msg_missing_fields"))
                 return
             success = self.dict_service.add_or_update_machine_code(machine_name=m, new_code=c, variant=v)
             if success:
-                QMessageBox.information(dlg, "Thành công", f"Đã bổ sung mã {c} cho loại máy {m} vào file_loaimay_nhommail.xlsx!")
+                QMessageBox.information(
+                    dlg,
+                    t("common.success"),
+                    t("pcd_plan.add_dict.msg_saved", code=c, model=m),
+                )
                 dlg.accept()
                 self._reload_dictionary()
             else:
-                QMessageBox.critical(dlg, "Lỗi", "Không thể ghi dữ liệu vào file Excel từ điển!")
+                QMessageBox.critical(dlg, t("common.error"), t("pcd_plan.add_dict.msg_save_failed"))
 
         btn_save.clicked.connect(_do_save)
         btn_box.addWidget(btn_save)
@@ -674,7 +727,7 @@ class PCDPlanScanDialog(QDialog):
                     selected_indices.append(r)
 
         if not selected_indices:
-            QMessageBox.warning(self, "Chưa chọn", "Vui lòng tích chọn ít nhất 1 mã máy để khởi tạo dự án!")
+            QMessageBox.warning(self, t("msg.error.not_selected_title"), t("pcd_plan.msg_select_at_least_one"))
             return
 
         # Prepare template
@@ -705,9 +758,8 @@ class PCDPlanScanDialog(QDialog):
             if target_folder.exists():
                 reply = QMessageBox.question(
                     self,
-                    "Xác nhận Thư mục Đã Tồn Tại",
-                    f"Thư mục dự án đã tồn tại:\n{target_folder}\n\n"
-                    f"Bạn có muốn ghi đè / tải lại PLM và R3 mới nhất không?",
+                    t("msg.confirm.folder_exists_title"),
+                    t("msg.confirm.folder_exists_body", path=target_folder),
                     QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                     QMessageBox.StandardButton.No,
                 )
@@ -743,19 +795,23 @@ class PCDPlanScanDialog(QDialog):
                         wb = openpyxl.Workbook()
                         ws = wb.active
                         ws.title = "CTTT"
-                        ws["A1"] = f"Mã Máy: {mat_code}"
-                        ws["F1"] = f"Phụ trách: {eng_name}"
+                        ws["A1"] = t("pcd_plan.excel_machine_code", code=mat_code)
+                        ws["F1"] = t("pcd_plan.excel_in_charge", name=eng_name)
                         wb.save(str(dest_file))
                         wb.close()
 
             except Exception as e:
                 logger.error("Error creating folder %s: %s", target_folder, e)
-                QMessageBox.critical(self, "Lỗi khởi tạo", f"Không thể tạo thư mục:\n{target_folder}\nLỗi: {e}")
+                QMessageBox.critical(
+                    self,
+                    t("msg.error.create_folder_title"),
+                    t("msg.error.create_folder_body", path=target_folder, error=sanitize_error_for_user(e)),
+                )
 
-        msg = f"Đã khởi tạo thành công {len(created_folders)} thư mục dự án và file phụ trách!"
+        msg = t("pcd_plan.msg_created_folders", count=len(created_folders))
         if skipped_count > 0:
-            msg += f"\n(Đã bỏ qua {skipped_count} thư mục có sẵn theo lựa chọn của bạn)"
-        QMessageBox.information(self, "Khởi tạo Hoàn tất", msg)
+            msg += "\n" + t("pcd_plan.msg_skipped_folders", count=skipped_count)
+        QMessageBox.information(self, t("pcd_plan.msg_create_done_title"), msg)
 
         # Prompt to send Email if checked - strictly separated by Model!
         if self.chk_send_email.isChecked() and created_folders:
@@ -790,7 +846,9 @@ class PCDPlanScanDialog(QDialog):
                     attachment_path=att_dir,
                 )
                 dlg = EmailPreviewDialog(preview=preview, mailer=self.mailer, parent=self)
-                dlg.setWindowTitle(f"Xem trước Email Phân Công ({idx}/{total_groups}) - Model: {mod_name} ({qty} mã)")
+                dlg.setWindowTitle(
+                    t("pcd_plan.email_preview_title", idx=idx, total=total_groups, model=mod_name, qty=qty)
+                )
                 dlg.exec()
 
         self.projects_created.emit(created_folders)

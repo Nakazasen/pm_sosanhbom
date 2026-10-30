@@ -18,7 +18,7 @@ from src.core.path_utils import is_unc_path_accessible, safe_exists
 logger = logging.getLogger(__name__)
 
 DEFAULT_DICT_PATH = (
-    r"\\fstvn01\Data\00_KDTVN Common(KDTVN共通)\⑤Production Engineering(製造技術)"
+    r"\\fstvn01.kdtvn.local\Data\00_KDTVN Common(KDTVN共通)\⑤Production Engineering(製造技術)"
     r"\Hang muc can luu\Vinh\Pm_sosanhBOM\file_loaimay_nhommail.xlsx"
 )
 

@@ -90,6 +90,21 @@ import time
 _unc_host_cache: dict[str, tuple[bool, float]] = {}
 
 
+def normalize_cross_factory_unc_path(path: Path | str | None) -> str:
+    """Convert short-hostname \\\\fstvn01\\... paths to FQDN \\\\fstvn01.kdtvn.local\\...
+    so users across Vietnam, China (KDTCN), and Japan (KDTJP) can access shared folders.
+    """
+    if path is None:
+        return ""
+    p_str = str(path).strip()
+    if not p_str:
+        return ""
+    p_norm = p_str.replace("/", "\\")
+    if p_norm.lower().startswith(r"\\fstvn01\data"):
+        return r"\\fstvn01.kdtvn.local" + p_norm[len(r"\\fstvn01") :]
+    return p_str
+
+
 def is_unc_path_accessible(path: Path | str | None, timeout: float = 0.3) -> bool:
     """Fast pre-flight network reachability test for UNC paths.
 
@@ -98,7 +113,7 @@ def is_unc_path_accessible(path: Path | str | None, timeout: float = 0.3) -> boo
     the timeout against Windows DNS resolution hangs, and caches host status for 15 seconds.
 
     Args:
-        path: Path to test (e.g. \\\\fstvn01\\Data\\... or //fstvn01/Data/...).
+        path: Path to test (e.g. \\\\fstvn01.kdtvn.local\\Data\\... or \\\\fstvn01\\Data\\...).
         timeout: Maximum duration to wait for host reachability (default 0.3s).
 
     Returns:
@@ -116,27 +131,38 @@ def is_unc_path_accessible(path: Path | str | None, timeout: float = 0.3) -> boo
         if not host:
             return False
 
+        hosts_to_try = [host]
+        if host.lower() == "fstvn01":
+            hosts_to_try.append("fstvn01.kdtvn.local")
+        elif host.lower() == "fstvn01.kdtvn.local":
+            hosts_to_try.append("fstvn01")
+
         now = time.time()
-        cached = _unc_host_cache.get(host)
-        if cached is not None and (now - cached[1] < 15.0):
-            return cached[0]
+        for h in hosts_to_try:
+            cached = _unc_host_cache.get(h)
+            if cached is not None and (now - cached[1] < 15.0):
+                if cached[0]:
+                    return True
+                continue
 
-        result = [False]
+            result = [False]
 
-        def _check() -> None:
-            try:
-                with socket.create_connection((host, 445), timeout=timeout):
-                    result[0] = True
-            except Exception:
-                pass
+            def _check(target_host: str = h) -> None:
+                try:
+                    with socket.create_connection((target_host, 445), timeout=timeout):
+                        result[0] = True
+                except Exception:
+                    pass
 
-        t = threading.Thread(target=_check, daemon=True)
-        t.start()
-        t.join(timeout=timeout)
+            t = threading.Thread(target=_check, daemon=True)
+            t.start()
+            t.join(timeout=timeout)
 
-        is_avail = result[0]
-        _unc_host_cache[host] = (is_avail, now)
-        return is_avail
+            is_avail = result[0]
+            _unc_host_cache[h] = (is_avail, now)
+            if is_avail:
+                return True
+        return False
 
     return safe_exists(p_str)
 

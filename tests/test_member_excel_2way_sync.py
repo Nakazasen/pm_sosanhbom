@@ -473,4 +473,98 @@ class TestMemberExcelTwoWaySync:
         assert not (mach_dir / "HaiDang_dien.xlsm").exists()
         assert not (mach_dir / "Son_PTHTCT.xlsm").exists()
 
+    def test_typing_machine_code_and_reload_button_syncs_model_and_staff_table(
+        self,
+        qapp: QApplication,
+        tmp_path: Path,
+    ) -> None:
+        """Verify typing a machine code in Table 1.2 or clicking btn_reload_staff
+        automatically syncs 1.1 Model máy (when 1 model) and filters Table 1.3 staff."""
+        from src.services.machine_dict_service import MachineDictService
+
+        # 1. Setup mock MachineDictService
+        excel_file = tmp_path / "test_dict.xlsx"
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = "Master"
+        ws.append(["Tên máy", "Kiểu", "Thương hiệu", "Mã máy", "Thông số kĩ thuật", "To", "Email"])
+        ws.append(["Polaris Next", "H", "KDC", "0C10; 0C0Z", None, "To", "pe_polaris@kdcf.com"])
+        ws.append(["Libra 2 35ppm", "MFP", "KDC", "0C3C; 0C3D", "35", "CC1", "pe_libra@kdcf.com"])
+        ws.append(["Spica", "H", "KDC", "0C2A", None, "CC2", "pe_spica@kdcf.com"])
+        wb.save(str(excel_file))
+        wb.close()
+
+        dict_svc = MachineDictService(excel_path=excel_file)
+        dict_svc.load()
+
+        # 2. Setup mock DB with 3 members: PolarisEng, LibraEng, SpicaEng
+        db_path = tmp_path / "ssbom_master.db"
+        mgr = MemberDatabaseManager(base_dir=tmp_path, remote_db_path=db_path)
+        mgr.add_member(MemberRecord(account_id="PolarisEng", full_name="Kỹ Sư Polaris", department="Cơ 1.1", machine_names="Polaris Next"))
+        mgr.add_member(MemberRecord(account_id="LibraEng", full_name="Kỹ Sư Libra", department="Cơ 1.2", machine_names="Libra 2, 6th A3"))
+        mgr.add_member(MemberRecord(account_id="SpicaEng", full_name="Kỹ Sư Spica", department="Cơ 2.1", machine_names="Spica"))
+
+        view = LeaderWorkspaceView(base_dir=tmp_path)
+        step1 = view.step1_widget
+        step1.dict_service = dict_svc
+
+        # Initially select Libra235ppm
+        step1.model_combo.setCurrentText("Libra235ppm")
+        step1._reload_roster_from_db(force_model_match=True)
+
+        row_map = {
+            step1.staff_table.item(r, 1).data(Qt.ItemDataRole.UserRole): r
+            for r in range(step1.staff_table.rowCount())
+        }
+        assert not step1.staff_table.isRowHidden(row_map["LibraEng"])
+        assert step1.staff_table.isRowHidden(row_map["PolarisEng"])
+        assert step1.staff_table.item(row_map["LibraEng"], 3).text() == "Libra235ppm"
+        assert step1.staff_table.item(row_map["PolarisEng"], 3).text() == "(Không áp dụng)"
+
+        # 3. User clears Table 1.2 and types '110C103NL0' (PolarisNext) in row 0, col 1
+        step1.machine_table.setRowCount(0)
+        step1._add_machine_row(code="", model_name="")
+        step1.machine_table.item(0, 1).setText("110C103NL0")
+
+        # Verify:
+        # - Col 2 resolves to PolarisNext
+        # - 1.1 Model máy (model_combo) auto-syncs to PolarisNext
+        # - Table 1.3 updates: PolarisEng is checked & visible (PolarisNext), LibraEng is unchecked & hidden
+        assert step1.machine_table.item(0, 2).text() == "PolarisNext"
+        assert step1.model_combo.currentText() == "PolarisNext"
+        assert not step1.staff_table.isRowHidden(row_map["PolarisEng"])
+        assert step1.staff_table.isRowHidden(row_map["LibraEng"])
+        assert step1.staff_table.item(row_map["PolarisEng"], 3).text() == "PolarisNext"
+        assert step1.staff_table.item(row_map["LibraEng"], 3).text() == "(Không áp dụng)"
+
+        # 4. Multi-model in Table 1.2: user adds a second row and types '110C3C3NL0' (Libra235ppm)
+        step1._add_machine_row(code="", model_name="")
+        step1.machine_table.item(1, 1).setText("110C3C3NL0")
+
+        assert step1.machine_table.item(1, 2).text() == "Libra235ppm"
+        assert step1.get_active_machine_models() == ["PolarisNext", "Libra235ppm"]
+        # Both PolarisEng and LibraEng must be visible and assigned their respective models; SpicaEng hidden
+        assert not step1.staff_table.isRowHidden(row_map["PolarisEng"])
+        assert not step1.staff_table.isRowHidden(row_map["LibraEng"])
+        assert step1.staff_table.isRowHidden(row_map["SpicaEng"])
+        assert step1.staff_table.item(row_map["PolarisEng"], 3).text() == "PolarisNext"
+        assert step1.staff_table.item(row_map["LibraEng"], 3).text() == "Libra235ppm"
+
+        # 5. Test manual reload button (btn_reload_staff) when a new member is added to DB
+        mgr.add_member(MemberRecord(account_id="PolarisEng2", full_name="Kỹ Sư Polaris 2", department="Cơ 1.1", machine_names="Polaris Next"))
+        # Delete row 1 so only PolarisNext remains
+        step1.machine_table.selectRow(1)
+        step1._del_machine_row()
+
+        step1._on_reload_staff_for_machines_clicked()
+        row_map = {
+            step1.staff_table.item(r, 1).data(Qt.ItemDataRole.UserRole): r
+            for r in range(step1.staff_table.rowCount())
+        }
+        assert "PolarisEng2" in row_map
+        assert not step1.staff_table.isRowHidden(row_map["PolarisEng2"])
+        assert step1.staff_table.item(row_map["PolarisEng2"], 3).text() == "PolarisNext"
+        assert step1.staff_table.isRowHidden(row_map["LibraEng"])
+
+
 

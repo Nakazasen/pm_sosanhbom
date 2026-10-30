@@ -4,6 +4,7 @@ Allows configuration and validation of:
 - Siemens Teamcenter TC14 Web Active Workspace credentials, URL, browser type, and timeouts.
 - SAP R3 CS12 transaction logon parameters, plant, usage, and saplogon.exe paths.
 - Project directories, master Fix Serial file path, and report output paths.
+- UI Theme & Language (Light / Dark / System + Tiếng Việt / 日本語 / 中文) with live preview.
 """
 
 from __future__ import annotations
@@ -39,6 +40,13 @@ from src.gui.styles import (
     ensure_window_fits_screen,
     get_theme_manager,
 )
+from src.ui.i18n import (
+    SUPPORTED_LANGUAGES,
+    get_i18n,
+    sanitize_error_for_user,
+    save_language_preference,
+    t,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -46,16 +54,16 @@ DEFAULT_CONFIG_PATH = Path("config/settings.json")
 FALLBACK_CONFIG_PATH = Path.home() / ".ssbom" / "config.json"
 
 DEFAULT_DICT_PATH = (
-    r"\\fstvn01\Data\00_KDTVN Common(KDTVN共通)\⑤Production Engineering(製造技術)"
+    r"\\fstvn01.kdtvn.local\Data\00_KDTVN Common(KDTVN共通)\⑤Production Engineering(製造技術)"
     r"\Hang muc can luu\Vinh\Pm_sosanhBOM\file_loaimay_nhommail.xlsx"
 )
 DEFAULT_MEMBER_TEMPLATE = (
-    r"\\fstvn01\Data\00_KDTVN Common(KDTVN共通)\⑤Production Engineering(製造技術)"
+    r"\\fstvn01.kdtvn.local\Data\00_KDTVN Common(KDTVN共通)\⑤Production Engineering(製造技術)"
     r"\Hang muc can luu\Vinh\Pm_sosanhBOM\formnguoidung.xlsm"
 )
 DEFAULT_MASTER_TEMPLATE = (
-    r"\\fstvn01\Data\00_KDTVN Common(KDTVN共通)\⑤Production Engineering(製造技術)"
-    r"\Hang muc can luu\Vinh\Pm_sosanhBOM\form_ssbom.xlsm"
+    r"\\fstvn01.kdtvn.local\Data\00_KDTVN Common(KDTVN共通)\⑤Production Engineering(製造技術)"
+    r"\Hang muc can luu\Vinh\Pm_sosanhBOM\tonghop_new12052026_ma1.xlsm"
 )
 
 _default_base = get_app_base_dir()
@@ -84,8 +92,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
         "fix_serial_path": str(_default_base / "FIX_SERIAL_DLTOOL_VER010.xls"),
         "reports_dir": str(_default_base / "Reports"),
         "default_model": "Virgo",
-        "shared_db_path": r"\\fstvn01\Data\00_KDTVN Common(KDTVN共通)\⑤Production Engineering(製造技術)\Hang muc can luu\Vinh\Pm_sosanhBOM\ssbom_master.db",
-        "update_dir": r"\\fstvn01\Data\00_KDTVN Common(KDTVN共通)\⑤Production Engineering(製造技術)\Hang muc can luu\Vinh\Pm_sosanhBOM\release_update",
+        "shared_db_path": r"\\fstvn01.kdtvn.local\Data\00_KDTVN Common(KDTVN共通)\⑤Production Engineering(製造技術)\Hang muc can luu\Vinh\Pm_sosanhBOM\ssbom_master.db",
+        "update_dir": r"\\fstvn01.kdtvn.local\Data\00_KDTVN Common(KDTVN共通)\⑤Production Engineering(製造技術)\Hang muc can luu\Vinh\Pm_sosanhBOM\release_update",
     },
     "email": {
         "test_mode": True,
@@ -99,6 +107,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     },
     "ui": {
         "theme": "light",
+        "language": "vi",
     },
 }
 
@@ -114,17 +123,7 @@ class SettingsDialog(QDialog):
         config_path: Path | None = None,
     ) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Cấu hình Hệ thống (System Settings)")
-        self._is_compact = apply_smart_dialog_geometry(
-            self,
-            ideal_w=580,
-            ideal_h=480,
-            min_w=460,
-            min_h=340,
-            max_w_ratio=0.92,
-            max_h_ratio=0.86,
-            margin_bottom=20,
-        )
+        self.setWindowTitle(t("settings.title"))
 
         if config_path is not None:
             self.config_path = Path(config_path)
@@ -137,7 +136,18 @@ class SettingsDialog(QDialog):
 
         self._current_settings: dict[str, Any] = json.loads(json.dumps(DEFAULT_SETTINGS))
         self._init_ui()
+        self._is_compact = apply_smart_dialog_geometry(
+            self,
+            ideal_w=580,
+            ideal_h=480,
+            min_w=460,
+            min_h=340,
+            max_w_ratio=0.92,
+            max_h_ratio=0.86,
+            margin_bottom=20,
+        )
         self.load_from_file()
+        get_i18n().subscribe(self.retranslate_ui)
 
     def showEvent(self, event: Any) -> None:
         super().showEvent(event)
@@ -156,8 +166,8 @@ class SettingsDialog(QDialog):
         # Tab 1: Teamcenter TC24
         tc_widget = QWidget()
         tc_layout = QVBoxLayout(tc_widget)
-        tc_group = QGroupBox("Cổng Web Siemens Teamcenter Active Workspace (TC24)")
-        tc_form = QFormLayout(tc_group)
+        self.grp_tc_conn = QGroupBox(t("settings.tc14.group_conn"))
+        tc_form = QFormLayout(self.grp_tc_conn)
 
         self.tc_url_edit = QLineEdit()
         self.tc_user_edit = QLineEdit()
@@ -167,45 +177,58 @@ class SettingsDialog(QDialog):
         self.tc_browser_combo = QComboBox()
         self.tc_browser_combo.addItems(["edge", "chrome"])
 
-        self.tc_headless_check = QCheckBox("Chạy ẩn danh (Headless - khuyến nghị)")
+        self.tc_headless_check = QCheckBox(t("settings.tc14.headless_chk"))
         self.tc_headless_check.setChecked(True)
+        self.tc_headless_chk = self.tc_headless_check
 
         self.tc_timeout_spin = QSpinBox()
         self.tc_timeout_spin.setRange(5, 120)
         self.tc_timeout_spin.setValue(30)
-        self.tc_timeout_spin.setSuffix(" giây")
+        self.tc_timeout_spin.setSuffix(t("settings.tc14.timeout_suffix"))
 
-        tc_form.addRow("URL Cổng TC24:", self.tc_url_edit)
-        tc_form.addRow("Tài khoản (Username):", self.tc_user_edit)
-        tc_form.addRow("Mật khẩu (Password):", self.tc_pass_edit)
-        tc_form.addRow("Trình duyệt (Browser):", self.tc_browser_combo)
-        tc_form.addRow("Chế độ trình duyệt:", self.tc_headless_check)
-        tc_form.addRow("Thời gian chờ (Timeout):", self.tc_timeout_spin)
+        self.lbl_tc_url = QLabel(t("settings.tc14.base_url"))
+        self.lbl_tc_user = QLabel(t("settings.tc14.username"))
+        self.lbl_tc_pass = QLabel(t("settings.tc14.password"))
+        self.lbl_tc_browser = QLabel(t("settings.tc14.browser"))
+        self.lbl_tc_headless = QLabel(t("settings.tc14.run_mode"))
+        self.lbl_tc_timeout = QLabel(t("settings.tc14.timeout_ms"))
+
+        tc_form.addRow(self.lbl_tc_url, self.tc_url_edit)
+        tc_form.addRow(self.lbl_tc_user, self.tc_user_edit)
+        tc_form.addRow(self.lbl_tc_pass, self.tc_pass_edit)
+        tc_form.addRow(self.lbl_tc_browser, self.tc_browser_combo)
+        tc_form.addRow(self.lbl_tc_headless, self.tc_headless_check)
+        tc_form.addRow(self.lbl_tc_timeout, self.tc_timeout_spin)
 
         tc_btn_layout = QHBoxLayout()
-        self.btn_test_tc = QPushButton(" Kiểm tra kết nối TC24")
+        self.btn_test_tc = QPushButton(t("settings.tc14.btn_test"))
         self.btn_test_tc.setIcon(theme_mgr.get_styled_icon("refresh"))
         self.btn_test_tc.clicked.connect(self._test_tc_connection)
         tc_btn_layout.addWidget(self.btn_test_tc)
         tc_btn_layout.addStretch()
 
-        tc_layout.addWidget(tc_group)
+        tc_layout.addWidget(self.grp_tc_conn)
         tc_layout.addLayout(tc_btn_layout)
         tc_layout.addStretch()
-        self.tab_widget.addTab(tc_widget, theme_mgr.get_styled_icon("layers"), "Teamcenter TC24")
+        self.tab_widget.addTab(tc_widget, theme_mgr.get_styled_icon("layers"), t("settings.tab.tc14"))
 
         # Tab 2: SAP R3
         sap_widget = QWidget()
         sap_layout = QVBoxLayout(sap_widget)
-        sap_group = QGroupBox("Thông số kết nối SAP R3 (CS12 Multilevel BOM)")
-        sap_form = QFormLayout(sap_group)
+        self.grp_sap_conn = QGroupBox(t("settings.sap.group_conn"))
+        sap_form = QFormLayout(self.grp_sap_conn)
+
+        self.sap_preset_combo = QComboBox()
+        self.sap_preset_combo.addItem(t("settings.sap.preset_vn"), "VN")
+        self.sap_preset_combo.addItem(t("settings.sap.preset_cn"), "CN")
+        self.sap_preset_combo.currentIndexChanged.connect(self._on_sap_preset_changed)
 
         self.sap_system_edit = QLineEdit()
         self.sap_client_edit = QLineEdit()
         self.sap_user_edit = QLineEdit()
         self.sap_pass_edit = QLineEdit()
         self.sap_pass_edit.setEchoMode(QLineEdit.EchoMode.Password)
-        self.sap_pass_edit.setPlaceholderText("Nhập mật khẩu SAP (nếu cần tự động đăng nhập)")
+        self.sap_pass_edit.setPlaceholderText(t("settings.sap.password_placeholder"))
         self.sap_lang_edit = QLineEdit()
         self.sap_plant_edit = QLineEdit()
         self.sap_usage_edit = QLineEdit()
@@ -213,177 +236,311 @@ class SettingsDialog(QDialog):
 
         sap_path_layout = QHBoxLayout()
         self.sap_path_edit = QLineEdit()
-        btn_browse_sap = QPushButton(" Chọn...")
-        btn_browse_sap.setIcon(theme_mgr.get_styled_icon("folder"))
-        btn_browse_sap.clicked.connect(self._browse_saplogon)
+        self.btn_browse_sap = QPushButton(t("common.browse"))
+        self.btn_browse_sap.setIcon(theme_mgr.get_styled_icon("folder"))
+        self.btn_browse_sap.clicked.connect(self._browse_saplogon)
         sap_path_layout.addWidget(self.sap_path_edit)
-        sap_path_layout.addWidget(btn_browse_sap)
+        sap_path_layout.addWidget(self.btn_browse_sap)
 
-        sap_form.addRow("System Description (P1J):", self.sap_system_edit)
-        sap_form.addRow("SAP Client:", self.sap_client_edit)
-        sap_form.addRow("Tài khoản SAP (User ID):", self.sap_user_edit)
-        sap_form.addRow("Mật khẩu SAP (Password):", self.sap_pass_edit)
-        sap_form.addRow("Ngôn ngữ (Language):", self.sap_lang_edit)
-        sap_form.addRow("Plant (Mã nhà máy):", self.sap_plant_edit)
-        sap_form.addRow("BOM Usage:", self.sap_usage_edit)
-        sap_form.addRow("Alternative:", self.sap_alt_edit)
-        sap_form.addRow("Đường dẫn saplogon.exe:", sap_path_layout)
+        self.lbl_sap_preset = QLabel(t("settings.sap.preset_label"))
+        self.lbl_sap_sys = QLabel(t("settings.sap.system_id"))
+        self.lbl_sap_client = QLabel(t("settings.sap.client"))
+        self.lbl_sap_user = QLabel(t("settings.sap.username"))
+        self.lbl_sap_pass = QLabel(t("settings.sap.password"))
+        self.lbl_sap_lang = QLabel(t("settings.sap.language"))
+        self.lbl_sap_plant = QLabel(t("settings.sap.plant"))
+        self.lbl_sap_usage = QLabel(t("settings.sap.bom_usage"))
+        self.lbl_sap_alt = QLabel(t("settings.sap.alternative"))
+        self.lbl_sap_path = QLabel(t("settings.sap.saplogon_path"))
+
+        sap_form.addRow(self.lbl_sap_preset, self.sap_preset_combo)
+        sap_form.addRow(self.lbl_sap_sys, self.sap_system_edit)
+        sap_form.addRow(self.lbl_sap_client, self.sap_client_edit)
+        sap_form.addRow(self.lbl_sap_user, self.sap_user_edit)
+        sap_form.addRow(self.lbl_sap_pass, self.sap_pass_edit)
+        sap_form.addRow(self.lbl_sap_lang, self.sap_lang_edit)
+        sap_form.addRow(self.lbl_sap_plant, self.sap_plant_edit)
+        sap_form.addRow(self.lbl_sap_usage, self.sap_usage_edit)
+        sap_form.addRow(self.lbl_sap_alt, self.sap_alt_edit)
+        sap_form.addRow(self.lbl_sap_path, sap_path_layout)
 
         sap_btn_layout = QHBoxLayout()
-        self.btn_test_sap = QPushButton(" Kiểm tra kết nối SAP GUI")
+        self.btn_test_sap = QPushButton(t("settings.sap.btn_test"))
         self.btn_test_sap.setIcon(theme_mgr.get_styled_icon("refresh"))
         self.btn_test_sap.clicked.connect(self._test_sap_connection)
         sap_btn_layout.addWidget(self.btn_test_sap)
         sap_btn_layout.addStretch()
 
-        sap_layout.addWidget(sap_group)
+        sap_layout.addWidget(self.grp_sap_conn)
         sap_layout.addLayout(sap_btn_layout)
         sap_layout.addStretch()
-        self.tab_widget.addTab(sap_widget, theme_mgr.get_styled_icon("download"), "SAP R3")
+        self.tab_widget.addTab(sap_widget, theme_mgr.get_styled_icon("download"), t("settings.tab.sap"))
 
         # Tab 3: Directories and Paths
         path_widget = QWidget()
         path_layout = QVBoxLayout(path_widget)
-        path_group = QGroupBox("Đường dẫn thư mục dự án và tệp mẫu")
-        path_form = QFormLayout(path_group)
+        self.grp_paths = QGroupBox(t("settings.paths.group_dirs"))
+        path_form = QFormLayout(self.grp_paths)
 
         # Base Dir
         base_layout = QHBoxLayout()
         self.base_dir_edit = QLineEdit()
-        btn_browse_base = QPushButton(" Chọn...")
-        btn_browse_base.setIcon(theme_mgr.get_styled_icon("folder"))
-        btn_browse_base.clicked.connect(lambda: self._browse_dir(self.base_dir_edit, "Chọn thư mục gốc dự án"))
+        self.btn_browse_base = QPushButton(t("common.browse"))
+        self.btn_browse_base.setIcon(theme_mgr.get_styled_icon("folder"))
+        self.btn_browse_base.clicked.connect(
+            lambda: self._browse_dir(self.base_dir_edit, t("settings.paths.browse_base_title"))
+        )
         base_layout.addWidget(self.base_dir_edit)
-        base_layout.addWidget(btn_browse_base)
+        base_layout.addWidget(self.btn_browse_base)
 
         # Fix serial path
         fs_layout = QHBoxLayout()
         self.fs_path_edit = QLineEdit()
-        btn_browse_fs = QPushButton(" Chọn...")
-        btn_browse_fs.setIcon(theme_mgr.get_styled_icon("folder"))
-        btn_browse_fs.clicked.connect(self._browse_fix_serial)
+        self.btn_browse_fs = QPushButton(t("common.browse"))
+        self.btn_browse_fs.setIcon(theme_mgr.get_styled_icon("folder"))
+        self.btn_browse_fs.clicked.connect(self._browse_fix_serial)
         fs_layout.addWidget(self.fs_path_edit)
-        fs_layout.addWidget(btn_browse_fs)
+        fs_layout.addWidget(self.btn_browse_fs)
 
         # Reports dir
         rep_layout = QHBoxLayout()
         self.reports_dir_edit = QLineEdit()
-        btn_browse_rep = QPushButton(" Chọn...")
-        btn_browse_rep.setIcon(theme_mgr.get_styled_icon("folder"))
-        btn_browse_rep.clicked.connect(lambda: self._browse_dir(self.reports_dir_edit, "Chọn thư mục lưu báo cáo"))
+        self.btn_browse_rep = QPushButton(t("common.browse"))
+        self.btn_browse_rep.setIcon(theme_mgr.get_styled_icon("folder"))
+        self.btn_browse_rep.clicked.connect(
+            lambda: self._browse_dir(self.reports_dir_edit, t("settings.paths.browse_rep_title"))
+        )
         rep_layout.addWidget(self.reports_dir_edit)
-        rep_layout.addWidget(btn_browse_rep)
+        rep_layout.addWidget(self.btn_browse_rep)
 
         # Shared Database path (SQLite LAN)
         shared_db_layout = QHBoxLayout()
         self.shared_db_edit = QLineEdit()
-        btn_browse_db = QPushButton(" Chọn...")
-        btn_browse_db.setIcon(theme_mgr.get_styled_icon("folder"))
-        btn_browse_db.clicked.connect(self._browse_shared_db)
+        self.btn_browse_db = QPushButton(t("common.browse"))
+        self.btn_browse_db.setIcon(theme_mgr.get_styled_icon("folder"))
+        self.btn_browse_db.clicked.connect(self._browse_shared_db)
         shared_db_layout.addWidget(self.shared_db_edit)
-        shared_db_layout.addWidget(btn_browse_db)
+        shared_db_layout.addWidget(self.btn_browse_db)
 
         # Update LAN Directory (.ssbupdate)
         update_dir_layout = QHBoxLayout()
         self.update_dir_edit = QLineEdit()
-        btn_browse_update = QPushButton(" Chọn...")
-        btn_browse_update.setIcon(theme_mgr.get_styled_icon("folder"))
-        btn_browse_update.clicked.connect(lambda: self._browse_dir(self.update_dir_edit, "Chọn thư mục phát hành cập nhật LAN"))
+        self.btn_browse_update = QPushButton(t("common.browse"))
+        self.btn_browse_update.setIcon(theme_mgr.get_styled_icon("folder"))
+        self.btn_browse_update.clicked.connect(
+            lambda: self._browse_dir(self.update_dir_edit, t("settings.paths.browse_update_title"))
+        )
         update_dir_layout.addWidget(self.update_dir_edit)
-        update_dir_layout.addWidget(btn_browse_update)
+        update_dir_layout.addWidget(self.btn_browse_update)
 
         self.default_model_combo = QComboBox()
         self.default_model_combo.addItems(["Virgo", "Libra2", "Iris2024", "Sirius2", "Mebius", "Polaris"])
 
-        path_form.addRow("Thư mục gốc dự án:", base_layout)
-        path_form.addRow("Tệp Master Fix Serial Tool:", fs_layout)
-        path_form.addRow("Thư mục xuất Báo cáo:", rep_layout)
-        path_form.addRow("CSDL Nhân sự chung (SQLite):", shared_db_layout)
-        path_form.addRow("Thư mục cập nhật LAN (.ssbupdate):", update_dir_layout)
+        self.lbl_base_dir = QLabel(t("settings.paths.workspace_base_dir"))
+        self.lbl_fs_path = QLabel(t("settings.paths.fix_serial_path"))
+        self.lbl_rep_dir = QLabel(t("settings.paths.reports_output_dir"))
+        self.lbl_shared_db = QLabel(t("settings.paths.shared_db_path"))
+        self.lbl_update_dir = QLabel(t("settings.paths.update_dir"))
 
-        path_layout.addWidget(path_group)
+        path_form.addRow(self.lbl_base_dir, base_layout)
+        path_form.addRow(self.lbl_fs_path, fs_layout)
+        path_form.addRow(self.lbl_rep_dir, rep_layout)
+        path_form.addRow(self.lbl_shared_db, shared_db_layout)
+        path_form.addRow(self.lbl_update_dir, update_dir_layout)
+
+        path_layout.addWidget(self.grp_paths)
         path_layout.addStretch()
-        self.tab_widget.addTab(path_widget, theme_mgr.get_styled_icon("folder"), "Đường dẫn & Dữ liệu")
+        self.tab_widget.addTab(path_widget, theme_mgr.get_styled_icon("folder"), t("settings.tab.paths"))
 
-        # Tab 4: Giao diện (UI Theme)
+        # Tab 4: Giao diện (UI Theme & Language)
         theme_widget = QWidget()
         theme_layout = QVBoxLayout(theme_widget)
-        theme_group = QGroupBox("Giao diện & Hiển thị (UI / Theme)")
-        theme_form = QFormLayout(theme_group)
+        self.grp_theme = QGroupBox(t("settings.ui.group_title"))
+        theme_form = QFormLayout(self.grp_theme)
 
         self.theme_combo = QComboBox()
-        self.theme_combo.addItem("Giao diện Sáng (Slate Industrial)", "light")
-        self.theme_combo.addItem("Giao diện Tối (Industrial Dark Mode)", "dark")
-        self.theme_combo.addItem("Theo cài đặt hệ thống Windows", "system")
+        self.theme_combo.addItem(t("settings.ui.theme_light"), "light")
+        self.theme_combo.addItem(t("settings.ui.theme_dark"), "dark")
+        self.theme_combo.addItem(t("settings.ui.theme_system"), "system")
         self.theme_combo.currentIndexChanged.connect(self._on_theme_selection_changed)
 
-        theme_form.addRow("Chế độ giao diện (Theme):", self.theme_combo)
+        self.lbl_theme_mode = QLabel(t("settings.ui.theme_mode"))
+        theme_form.addRow(self.lbl_theme_mode, self.theme_combo)
 
-        theme_note = QLabel(
-            "<b>Chuẩn Enterprise Data-Dense:</b> Hỗ trợ thay đổi theme tức thì (hot-reload) mà không cần khởi động lại ứng dụng. "
-            "Tối ưu tương phản WCAG AAA (> 7.0:1) cho môi trường nhà xưởng và văn phòng kỹ thuật."
-        )
-        theme_note.setWordWrap(True)
-        theme_note.setStyleSheet("color: #475569; font-size: 11.5px; line-height: 1.4; padding-top: 8px;")
-        theme_layout.addWidget(theme_group)
-        theme_layout.addWidget(theme_note)
+        self.lbl_language = QLabel(t("settings.ui.language_label"))
+        self.language_combo = QComboBox()
+        for code, name in SUPPORTED_LANGUAGES.items():
+            self.language_combo.addItem(f"{name} ({code.upper()})", code)
+        idx_cur_lang = self.language_combo.findData(get_i18n().current_language)
+        if idx_cur_lang >= 0:
+            self.language_combo.setCurrentIndex(idx_cur_lang)
+        self.language_combo.currentIndexChanged.connect(self._on_language_selection_changed)
+        theme_form.addRow(self.lbl_language, self.language_combo)
+
+        self.lbl_theme_desc = QLabel(t("settings.ui.theme_desc"))
+        self.lbl_theme_desc.setWordWrap(True)
+        desc_fg = "#94A3B8" if theme_mgr.is_dark() else "#475569"
+        self.lbl_theme_desc.setStyleSheet(f"color: {desc_fg}; font-size: 11.5px; line-height: 1.4; padding-top: 8px;")
+        theme_layout.addWidget(self.grp_theme)
+        theme_layout.addWidget(self.lbl_theme_desc)
         theme_layout.addStretch()
-        self.tab_widget.addTab(theme_widget, theme_mgr.get_styled_icon("sun"), "Giao diện (UI Theme)")
+        self.tab_widget.addTab(theme_widget, theme_mgr.get_styled_icon("sun"), t("settings.tab.ui_theme"))
 
         # Tab 5: Email & Mẫu Form Chuẩn
         mail_widget = QWidget()
         mail_layout = QVBoxLayout(mail_widget)
 
-        email_group = QGroupBox("Cấu hình Email Thông Báo (Outlook COM)")
-        email_form = QFormLayout(email_group)
+        self.grp_email = QGroupBox(t("settings.email.group_title"))
+        email_form = QFormLayout(self.grp_email)
 
-        self.email_test_mode_chk = QCheckBox("Bật chế độ Thử Nghiệm (Test Mode - Chuyển hướng toàn bộ thư tới người kiểm thử)")
+        self.email_test_mode_chk = QCheckBox(t("settings.email.test_mode_chk"))
         self.email_test_mode_chk.setChecked(True)
 
         self.email_test_recipient_edit = QLineEdit("vinh.bd@dtvn.kyocera.com")
         self.email_sender_edit = QLineEdit("vn_pe03@dtvn.kyocera.com")
 
-        email_form.addRow("Chế độ Thử nghiệm:", self.email_test_mode_chk)
-        email_form.addRow("Email người nhận Test:", self.email_test_recipient_edit)
-        email_form.addRow("Email người gửi mặc định:", self.email_sender_edit)
-        mail_layout.addWidget(email_group)
+        self.lbl_email_test_mode = QLabel(t("settings.email.mode_label"))
+        self.lbl_email_test_rcpt = QLabel(t("settings.email.recipients_to"))
+        self.lbl_email_sender = QLabel(t("settings.email.recipients_cc"))
 
-        tmpl_group = QGroupBox("Tệp Danh Bạ & Mẫu Form Chuẩn (Ổ Mạng LAN)")
-        tmpl_form = QFormLayout(tmpl_group)
+        email_form.addRow(self.lbl_email_test_mode, self.email_test_mode_chk)
+        email_form.addRow(self.lbl_email_test_rcpt, self.email_test_recipient_edit)
+        email_form.addRow(self.lbl_email_sender, self.email_sender_edit)
+        mail_layout.addWidget(self.grp_email)
+
+        self.grp_templates = QGroupBox(t("settings.templates.group_title"))
+        tmpl_form = QFormLayout(self.grp_templates)
 
         self.dict_path_edit = QLineEdit(DEFAULT_DICT_PATH)
         self.member_tmpl_edit = QLineEdit(DEFAULT_MEMBER_TEMPLATE)
         self.master_tmpl_edit = QLineEdit(DEFAULT_MASTER_TEMPLATE)
 
-        tmpl_form.addRow("Từ điển Loại máy & Nhóm Mail:", self.dict_path_edit)
-        tmpl_form.addRow("Mẫu Phụ trách (formnguoidung.xlsm):", self.member_tmpl_edit)
-        tmpl_form.addRow("Mẫu BOM Tổng (form_ssbom.xlsm):", self.master_tmpl_edit)
-        mail_layout.addWidget(tmpl_group)
+        self.lbl_dict_path = QLabel(t("settings.templates.dict_path"))
+        self.lbl_member_tmpl = QLabel(t("settings.templates.member_template"))
+        self.lbl_master_tmpl = QLabel(t("settings.templates.master_template"))
+
+        tmpl_form.addRow(self.lbl_dict_path, self.dict_path_edit)
+        tmpl_form.addRow(self.lbl_member_tmpl, self.member_tmpl_edit)
+        tmpl_form.addRow(self.lbl_master_tmpl, self.master_tmpl_edit)
+        mail_layout.addWidget(self.grp_templates)
 
         mail_layout.addStretch()
-        self.tab_widget.addTab(mail_widget, theme_mgr.get_styled_icon("mail"), "Email & Mẫu Form")
+        self.tab_widget.addTab(mail_widget, theme_mgr.get_styled_icon("mail"), t("settings.tab.email"))
 
         # Dialog Buttons
         bottom_layout = QHBoxLayout()
-        btn_reset = QPushButton(" Khôi phục mặc định")
-        btn_reset.setIcon(theme_mgr.get_styled_icon("rotate-ccw"))
-        btn_reset.clicked.connect(self.reset_to_defaults)
+        self.btn_reset = QPushButton(t("settings.btn_reset"))
+        self.btn_reset.setIcon(theme_mgr.get_styled_icon("rotate-ccw"))
+        self.btn_reset.clicked.connect(self.reset_to_defaults)
 
-        btn_save = QPushButton(" Lưu cấu hình")
-        btn_save.setIcon(theme_mgr.get_styled_icon("save", color="#FFFFFF"))
-        btn_save.setDefault(True)
-        btn_save.setStyleSheet("background-color: #059669; color: white; font-weight: bold; padding: 6px 14px;")
-        btn_save.clicked.connect(self.save_and_close)
+        self.btn_save = QPushButton(t("settings.btn_save"))
+        self.btn_save.setIcon(theme_mgr.get_styled_icon("save", color="#FFFFFF"))
+        self.btn_save.setDefault(True)
+        self.btn_save.setStyleSheet("background-color: #059669; color: white; font-weight: bold; padding: 6px 14px;")
+        self.btn_save.clicked.connect(self.save_and_close)
 
-        btn_cancel = QPushButton("Đóng")
-        btn_cancel.clicked.connect(self.reject)
+        self.btn_cancel = QPushButton(t("common.close"))
+        self.btn_cancel.clicked.connect(self.reject)
 
-        bottom_layout.addWidget(btn_reset)
+        bottom_layout.addWidget(self.btn_reset)
         bottom_layout.addStretch()
-        bottom_layout.addWidget(btn_save)
-        bottom_layout.addWidget(btn_cancel)
+        bottom_layout.addWidget(self.btn_save)
+        bottom_layout.addWidget(self.btn_cancel)
 
         main_layout.addLayout(bottom_layout)
+
+    def retranslate_ui(self, *_args: object) -> None:
+        """Dynamically update all labels, tabs, buttons, and placeholders when language changes."""
+        self.setWindowTitle(t("settings.title"))
+
+        self.tab_widget.setTabText(0, t("settings.tab.tc14"))
+        self.tab_widget.setTabText(1, t("settings.tab.sap"))
+        self.tab_widget.setTabText(2, t("settings.tab.paths"))
+        self.tab_widget.setTabText(3, t("settings.tab.ui_theme"))
+        self.tab_widget.setTabText(4, t("settings.tab.email"))
+
+        # Tab 1: TC14
+        self.grp_tc_conn.setTitle(t("settings.tc14.group_conn"))
+        self.lbl_tc_url.setText(t("settings.tc14.base_url"))
+        self.lbl_tc_user.setText(t("settings.tc14.username"))
+        self.lbl_tc_pass.setText(t("settings.tc14.password"))
+        self.lbl_tc_browser.setText(t("settings.tc14.browser"))
+        self.lbl_tc_headless.setText(t("settings.tc14.run_mode"))
+        self.tc_headless_check.setText(t("settings.tc14.headless_chk"))
+        self.lbl_tc_timeout.setText(t("settings.tc14.timeout_ms"))
+        self.tc_timeout_spin.setSuffix(t("settings.tc14.timeout_suffix"))
+        self.btn_test_tc.setText(t("settings.tc14.btn_test"))
+
+        # Tab 2: SAP
+        self.grp_sap_conn.setTitle(t("settings.sap.group_conn"))
+        if hasattr(self, "lbl_sap_preset"):
+            self.lbl_sap_preset.setText(t("settings.sap.preset_label"))
+        if hasattr(self, "sap_preset_combo"):
+            self.sap_preset_combo.blockSignals(True)
+            self.sap_preset_combo.setItemText(0, t("settings.sap.preset_vn"))
+            self.sap_preset_combo.setItemText(1, t("settings.sap.preset_cn"))
+            self.sap_preset_combo.blockSignals(False)
+        self.lbl_sap_sys.setText(t("settings.sap.system_id"))
+        self.lbl_sap_client.setText(t("settings.sap.client"))
+        self.lbl_sap_user.setText(t("settings.sap.username"))
+        self.lbl_sap_pass.setText(t("settings.sap.password"))
+        self.sap_pass_edit.setPlaceholderText(t("settings.sap.password_placeholder"))
+        self.lbl_sap_lang.setText(t("settings.sap.language"))
+        self.lbl_sap_plant.setText(t("settings.sap.plant"))
+        self.lbl_sap_usage.setText(t("settings.sap.bom_usage"))
+        self.lbl_sap_alt.setText(t("settings.sap.alternative"))
+        self.lbl_sap_path.setText(t("settings.sap.saplogon_path"))
+        self.btn_browse_sap.setText(t("common.browse"))
+        self.btn_test_sap.setText(t("settings.sap.btn_test"))
+        self._auto_sync_sap_preset_with_language()
+
+        # Tab 3: Paths
+        self.grp_paths.setTitle(t("settings.paths.group_dirs"))
+        self.lbl_base_dir.setText(t("settings.paths.workspace_base_dir"))
+        self.lbl_fs_path.setText(t("settings.paths.fix_serial_path"))
+        self.lbl_rep_dir.setText(t("settings.paths.reports_output_dir"))
+        self.lbl_shared_db.setText(t("settings.paths.shared_db_path"))
+        self.lbl_update_dir.setText(t("settings.paths.update_dir"))
+        self.btn_browse_base.setText(t("common.browse"))
+        self.btn_browse_fs.setText(t("common.browse"))
+        self.btn_browse_rep.setText(t("common.browse"))
+        self.btn_browse_db.setText(t("common.browse"))
+        self.btn_browse_update.setText(t("common.browse"))
+
+        # Tab 4: UI Theme & Language
+        self.grp_theme.setTitle(t("settings.ui.group_title"))
+        self.lbl_theme_mode.setText(t("settings.ui.theme_mode"))
+        self.theme_combo.blockSignals(True)
+        self.theme_combo.setItemText(0, t("settings.ui.theme_light"))
+        self.theme_combo.setItemText(1, t("settings.ui.theme_dark"))
+        self.theme_combo.setItemText(2, t("settings.ui.theme_system"))
+        self.theme_combo.blockSignals(False)
+
+        self.lbl_language.setText(t("settings.ui.language_label"))
+        idx_lang = self.language_combo.findData(get_i18n().current_language)
+        if idx_lang >= 0 and self.language_combo.currentIndex() != idx_lang:
+            self.language_combo.blockSignals(True)
+            self.language_combo.setCurrentIndex(idx_lang)
+            self.language_combo.blockSignals(False)
+
+        self.lbl_theme_desc.setText(t("settings.ui.theme_desc"))
+
+        # Tab 5: Email & Templates
+        self.grp_email.setTitle(t("settings.email.group_title"))
+        self.lbl_email_test_mode.setText(t("settings.email.mode_label"))
+        self.email_test_mode_chk.setText(t("settings.email.test_mode_chk"))
+        self.lbl_email_test_rcpt.setText(t("settings.email.recipients_to"))
+        self.lbl_email_sender.setText(t("settings.email.recipients_cc"))
+
+        self.grp_templates.setTitle(t("settings.templates.group_title"))
+        self.lbl_dict_path.setText(t("settings.templates.dict_path"))
+        self.lbl_member_tmpl.setText(t("settings.templates.member_template"))
+        self.lbl_master_tmpl.setText(t("settings.templates.master_template"))
+
+        # Footer Buttons
+        self.btn_reset.setText(t("settings.btn_reset"))
+        self.btn_save.setText(t("settings.btn_save"))
+        self.btn_cancel.setText(t("common.close"))
 
     # =========================================================================
     # Data Loading & Persistence
@@ -409,6 +566,7 @@ class SettingsDialog(QDialog):
         self.sap_usage_edit.setText(sap.get("bom_usage", DEFAULT_SETTINGS["sap"]["bom_usage"]))
         self.sap_alt_edit.setText(sap.get("alternative", DEFAULT_SETTINGS["sap"]["alternative"]))
         self.sap_path_edit.setText(sap.get("saplogon_path", DEFAULT_SETTINGS["sap"]["saplogon_path"]))
+        self._sync_sap_preset_combo_from_fields()
 
         paths = settings_dict.get("paths", {})
         self.base_dir_edit.setText(paths.get("base_dir", DEFAULT_SETTINGS["paths"]["base_dir"]))
@@ -423,13 +581,19 @@ class SettingsDialog(QDialog):
 
         email_cfg = settings_dict.get("email", {})
         self.email_test_mode_chk.setChecked(bool(email_cfg.get("test_mode", DEFAULT_SETTINGS["email"]["test_mode"])))
-        self.email_test_recipient_edit.setText(email_cfg.get("test_recipient", DEFAULT_SETTINGS["email"]["test_recipient"]))
+        self.email_test_recipient_edit.setText(
+            email_cfg.get("test_recipient", DEFAULT_SETTINGS["email"]["test_recipient"])
+        )
         self.email_sender_edit.setText(email_cfg.get("default_sender", DEFAULT_SETTINGS["email"]["default_sender"]))
 
         tmpl_cfg = settings_dict.get("templates", {})
         self.dict_path_edit.setText(tmpl_cfg.get("dict_path", DEFAULT_SETTINGS["templates"]["dict_path"]))
-        self.member_tmpl_edit.setText(tmpl_cfg.get("member_template", DEFAULT_SETTINGS["templates"]["member_template"]))
-        self.master_tmpl_edit.setText(tmpl_cfg.get("master_template", DEFAULT_SETTINGS["templates"]["master_template"]))
+        self.member_tmpl_edit.setText(
+            tmpl_cfg.get("member_template", DEFAULT_SETTINGS["templates"]["member_template"])
+        )
+        self.master_tmpl_edit.setText(
+            tmpl_cfg.get("master_template", DEFAULT_SETTINGS["templates"]["master_template"])
+        )
 
         ui_cfg = settings_dict.get("ui", {})
         theme_code = ui_cfg.get("theme", settings_dict.get("theme", "light"))
@@ -437,16 +601,82 @@ class SettingsDialog(QDialog):
         if idx_t >= 0:
             self.theme_combo.setCurrentIndex(idx_t)
 
+        lang_code = ui_cfg.get("language", settings_dict.get("language", get_i18n().current_language))
+        idx_l = self.language_combo.findData(lang_code)
+        if idx_l >= 0:
+            self.language_combo.blockSignals(True)
+            self.language_combo.setCurrentIndex(idx_l)
+            self.language_combo.blockSignals(False)
+
         self._current_settings = settings_dict
+
+    def _on_sap_preset_changed(self, index: int) -> None:
+        """Apply built-in factory SAP R3 preset (VN: 2200/v130474 or CN: 2100/C03000789C)."""
+        presets = {
+            "CN": {
+                "system_id": "P1J(ERP60-AWS)-CN",
+                "client": "100",
+                "username": "C03000789C",
+                "password": "kdtcn2026",
+                "language": "EN",
+                "plant": "2100",
+                "bom_usage": "pp01",
+                "alternative": "01",
+            },
+            "VN": dict(DEFAULT_SETTINGS["sap"]),
+        }
+        preset_code = str(self.sap_preset_combo.itemData(index) or "")
+        preset = presets.get(preset_code)
+        if preset:
+            self.sap_system_edit.setText(preset["system_id"])
+            self.sap_client_edit.setText(preset["client"])
+            self.sap_user_edit.setText(preset["username"])
+            self.sap_pass_edit.setText(preset["password"])
+            self.sap_lang_edit.setText(preset["language"])
+            self.sap_plant_edit.setText(preset["plant"])
+            self.sap_usage_edit.setText(preset["bom_usage"])
+            self.sap_alt_edit.setText(preset["alternative"])
+
+    def _sync_sap_preset_combo_from_fields(self) -> None:
+        """Update preset dropdown selection to reflect current SAP form fields without triggering overwrite."""
+        if not hasattr(self, "sap_preset_combo"):
+            return
+        user_lower = self.sap_user_edit.text().strip().lower()
+        plant_str = self.sap_plant_edit.text().strip()
+        target_code = "CN" if (user_lower == "c03000789c" or plant_str == "2100") else "VN"
+        idx = self.sap_preset_combo.findData(target_code)
+        if idx >= 0 and self.sap_preset_combo.currentIndex() != idx:
+            self.sap_preset_combo.blockSignals(True)
+            self.sap_preset_combo.setCurrentIndex(idx)
+            self.sap_preset_combo.blockSignals(False)
+
+    def _auto_sync_sap_preset_with_language(self) -> None:
+        """Automatically switch between default VN and CN SAP profiles when UI language is zh or vi."""
+        lang = get_i18n().current_language
+        user_lower = self.sap_user_edit.text().strip().lower()
+        if lang == "zh" and user_lower in ("", "v130474"):
+            self._on_sap_preset_changed(1)
+            self._sync_sap_preset_combo_from_fields()
+        elif lang == "vi" and user_lower in ("", "c03000789c"):
+            self._on_sap_preset_changed(0)
+            self._sync_sap_preset_combo_from_fields()
 
     def _on_theme_selection_changed(self) -> None:
         """Apply theme hot-reload immediately upon selection."""
         theme_code = self.theme_combo.currentData() or "light"
         get_theme_manager().set_theme(theme_code, save_preference=True)
 
+    def _on_language_selection_changed(self) -> None:
+        """Apply language hot-reload immediately upon selection and persist."""
+        lang_code = self.language_combo.currentData()
+        if lang_code:
+            get_i18n().set_language(lang_code)
+            save_language_preference(lang_code, config_path=self.config_path)
+
     def get_settings(self) -> dict[str, Any]:
         """Collect current form values into settings dictionary."""
         theme_val = self.theme_combo.currentData() or "light"
+        lang_val = self.language_combo.currentData() or get_i18n().current_language
         existing_paths = dict(self._current_settings.get("paths", {}))
         existing_paths.update({
             "base_dir": self.base_dir_edit.text().strip(),
@@ -489,8 +719,10 @@ class SettingsDialog(QDialog):
             },
             "ui": {
                 "theme": theme_val,
+                "language": lang_val,
             },
             "theme": theme_val,
+            "language": lang_val,
         }
 
     def load_from_file(self) -> None:
@@ -500,11 +732,13 @@ class SettingsDialog(QDialog):
                 with open(self.config_path, "r", encoding="utf-8") as fp:
                     data = json.load(fp)
                 self.load_settings(data)
+                self._auto_sync_sap_preset_with_language()
                 logger.info("Đã nạp cấu hình hệ thống từ: %s", self.config_path)
                 return
             except Exception as exc:
                 logger.warning("Không thể đọc tệp cấu hình %s: %s", self.config_path, exc)
         self.load_settings(DEFAULT_SETTINGS)
+        self._auto_sync_sap_preset_with_language()
 
     def save_and_close(self) -> None:
         """Save settings to config file and emit signal."""
@@ -515,6 +749,11 @@ class SettingsDialog(QDialog):
                 get_theme_manager().set_theme(theme_val, save_preference=True)
             except Exception as theme_err:
                 logger.debug("Theme setting skipped: %s", theme_err)
+            try:
+                lang_val = cfg.get("language") or cfg.get("ui", {}).get("language", "vi")
+                get_i18n().set_language(lang_val)
+            except Exception as lang_err:
+                logger.debug("Language setting skipped: %s", lang_err)
             self.config_path.parent.mkdir(parents=True, exist_ok=True)
             with open(self.config_path, "w", encoding="utf-8") as fp:
                 json.dump(cfg, fp, indent=2, ensure_ascii=False)
@@ -522,18 +761,22 @@ class SettingsDialog(QDialog):
             self._current_settings = cfg
             self.settings_saved.emit(cfg)
             if self.isVisible():
-                QMessageBox.information(self, "Thành công", "Đã lưu cấu hình hệ thống thành công.")
+                QMessageBox.information(self, t("settings.msg.save_title"), t("settings.msg.save_success"))
             self.accept()
         except Exception as exc:
             logger.error("Failed to write config file %s: %s", self.config_path, exc)
-            QMessageBox.critical(self, "Lỗi lưu cấu hình", f"Không thể ghi tệp cấu hình:\n{exc}")
+            QMessageBox.critical(
+                self,
+                t("settings.msg.save_error_title"),
+                t("settings.msg.save_error_body", error=sanitize_error_for_user(exc, "ERR_CFG_SAVE")),
+            )
 
     def reset_to_defaults(self) -> None:
         """Reset form fields to hardcoded defaults."""
         reply = QMessageBox.question(
             self,
-            "Xác nhận",
-            "Bạn có chắc muốn khôi phục tất cả thông số về mặc định?",
+            t("msg.confirm.reset_settings_title"),
+            t("msg.confirm.reset_settings_body"),
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
         )
         if reply == QMessageBox.StandardButton.Yes:
@@ -544,21 +787,31 @@ class SettingsDialog(QDialog):
     # =========================================================================
 
     def _browse_saplogon(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(self, "Chọn saplogon.exe", "", "Executable (*.exe);;All Files (*)")
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            t("settings.sap.browse_saplogon_title"),
+            "",
+            t("settings.sap.filter_exe"),
+        )
         if path:
             self.sap_path_edit.setText(path)
 
     def _browse_fix_serial(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(self, "Chọn FIX_SERIAL_DLTOOL.xls", "", "Excel Files (*.xls *.xlsx);;All Files (*)")
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            t("settings.paths.browse_fs_title"),
+            "",
+            t("common.filter_excel_all"),
+        )
         if path:
             self.fs_path_edit.setText(path)
 
     def _browse_shared_db(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
             self,
-            "Chọn tệp CSDL Nhân sự SQLite (ssbom_master.db)",
+            t("settings.paths.browse_db_title"),
             self.shared_db_edit.text(),
-            "SQLite Database (*.db *.sqlite *.sqlite3);;All Files (*.*)",
+            t("settings.paths.filter_sqlite"),
         )
         if path:
             self.shared_db_edit.setText(path)
@@ -571,22 +824,64 @@ class SettingsDialog(QDialog):
     def _test_tc_connection(self) -> None:
         """Check accessibility of TC14 URL."""
         import urllib.request
+
         url = self.tc_url_edit.text().strip()
         try:
             req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
             with urllib.request.urlopen(req, timeout=5) as response:
                 status_code = response.getcode()
             if status_code in (200, 301, 302):
-                QMessageBox.information(self, "Kết nối TC24", f"Kết nối thành công tới cổng TC24!\nMã phản hồi HTTP: {status_code}")
+                QMessageBox.information(
+                    self,
+                    t("settings.tc14.msg_ok_title"),
+                    t("settings.tc14.msg_ok_body", url=url, code=status_code),
+                )
             else:
-                QMessageBox.warning(self, "Kết nối TC24", f"Cổng TC24 phản hồi với mã: {status_code}")
+                QMessageBox.warning(
+                    self,
+                    t("settings.tc14.msg_ok_title"),
+                    t("settings.tc14.msg_warn_body", code=status_code),
+                )
         except Exception as exc:
-            QMessageBox.critical(self, "Kết nối TC24 Thất bại", f"Không thể kết nối tới {url}:\n{exc}")
+            QMessageBox.critical(
+                self,
+                t("msg.error.tc_connect_failed_title"),
+                t(
+                    "msg.error.tc_connect_failed_body",
+                    url=url,
+                    error=sanitize_error_for_user(exc, "ERR_TC_CONN"),
+                ),
+            )
 
     def _test_sap_connection(self) -> None:
         """Check SAP logon executable existence or COM scripting status."""
-        sap_exe = self.sap_path_edit.text().strip()
+        try:
+            from src.automation.sap.connection import (
+                ensure_sap_scripting_registry_configured,
+                resolve_saplogon_executable,
+            )
+
+            ensure_sap_scripting_registry_configured()
+            sap_exe = resolve_saplogon_executable(self.sap_path_edit.text().strip())
+        except Exception:
+            sap_exe = self.sap_path_edit.text().strip()
+
         if os.path.exists(sap_exe):
-            QMessageBox.information(self, "SAP GUI", f"Đã tìm thấy saplogon.exe tại:\n{sap_exe}")
+            if sap_exe != self.sap_path_edit.text().strip():
+                self.sap_path_edit.setText(sap_exe)
+            QMessageBox.information(
+                self,
+                t("settings.sap.msg_ok_title"),
+                t(
+                    "settings.sap.msg_ok_body",
+                    path=sap_exe,
+                    system_id=self.sap_system_edit.text(),
+                    plant=self.sap_plant_edit.text(),
+                ),
+            )
         else:
-            QMessageBox.warning(self, "SAP GUI", f"Không tìm thấy saplogon.exe tại đường dẫn đã cấu hình:\n{sap_exe}\nVui lòng kiểm tra lại.")
+            QMessageBox.warning(
+                self,
+                t("msg.error.sap_not_found_title"),
+                t("msg.error.sap_not_found_body", path=sap_exe),
+            )

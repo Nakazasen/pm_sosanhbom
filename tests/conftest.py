@@ -536,13 +536,38 @@ def mock_sap_session() -> MagicMock:
     return session
 
 
+_GLOBAL_QAPP: Any = None
+
+
 @pytest.fixture(scope="session")
 def qapp() -> Any:
     """Session-scoped QApplication fixture ensuring headless offscreen execution."""
+    global _GLOBAL_QAPP
     import os
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     from PyQt6.QtWidgets import QApplication
     app = QApplication.instance()
     if app is None:
         app = QApplication([])
+    _GLOBAL_QAPP = app
     return app
+
+
+def pytest_sessionfinish(session: Any, exitstatus: int) -> None:
+    """Ensure all top-level Qt widgets are destroyed while QApplication is still alive."""
+    import gc
+    from PyQt6.QtWidgets import QApplication
+    app = QApplication.instance()
+    if app is not None:
+        try:
+            for w in list(app.topLevelWidgets()):
+                try:
+                    w.close()
+                    w.deleteLater()
+                except Exception:
+                    pass
+            app.processEvents()
+            gc.collect()
+            app.processEvents()
+        except Exception:
+            pass

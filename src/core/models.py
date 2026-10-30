@@ -21,6 +21,7 @@ class MatchMode(str, Enum):
     """Matching strategy for model decomposition rules."""
     FULL_NAME = "Full_name"
     PART_NAME = "Part_name"
+    PART_CODE = "Part_code"
 
 
 class PruneAction(str, Enum):
@@ -226,30 +227,47 @@ class ModelRule(BaseModel):
     """Rule from BolocBom sheet defining decomposition action for a machine model."""
 
     item_name: str | None = Field(default=None, description="Assembly or component name")
-    match_mode: str = Field(default="Full_name", description="'Full_name' or 'Part_name'")
+    match_mode: str = Field(default="Full_name", description="'Full_name', 'Part_name', or 'Part_code'")
     part_code: str | None = Field(default=None, description="Exact Kyocera part code if specified")
     action: str | None = Field(default=None, description="Explicit action override ('prune_node' or 'prune_children')")
     parent_part_code: str | None = Field(default=None, description="Parent assembly part code to target specific branch")
 
     def matches(self, node: BOMNode, parent: BOMNode | None = None) -> bool:
         """Evaluate if the BOMNode matches this rule."""
+        mode = (self.match_mode or "Full_name").strip().lower()
+        has_part_code = bool(self.part_code is not None and self.part_code.strip())
+
         if self.parent_part_code:
             if not parent or not parent.item_id:
                 return False
-            if parent.item_id.strip().lower() != self.parent_part_code.strip().lower():
+            p_id = parent.item_id.strip().lower()
+            target_p_id = self.parent_part_code.strip().lower()
+            if p_id != target_p_id:
+                # When exact part_code is specified on the rule, allow matching across
+                # sibling machine variants where the parent unit's variant code differs
+                # (e.g. 3VC1TPXM20 vs 3VC0LPXM20, 3VC0LM2510 vs 3VC0LM2520, TVC1TZ0030 vs TVC0LZ0020),
+                # unless the parent has the exact same item_id as the child (self-nested cable/cord).
+                if not has_part_code or p_id == (node.item_id or "").strip().lower():
+                    return False
+
+        # 1. Explicit Part_code mode: match by part_code (or item_name fallback if part_code is empty)
+        if mode == "part_code":
+            target_code = (self.part_code or self.item_name or "").strip().lower()
+            if not target_code:
                 return False
+            node_code = (node.item_id or "").strip().lower()
+            return node_code == target_code or target_code in node_code
 
-        # 1. Exact match on part code takes precedence
-        if self.part_code is not None and self.part_code.strip():
-            return node.item_id.strip().lower() == self.part_code.strip().lower()
+        # 2. Exact match on part code takes precedence when part_code is specified
+        if has_part_code:
+            return (node.item_id or "").strip().lower() == self.part_code.strip().lower()
 
-        # 2. Match by item_name
+        # 3. Match by item_name
         if self.item_name is not None and self.item_name.strip():
             target_name = self.item_name.strip().lower()
-            node_name = node.item_name.strip().lower()
+            node_name = (node.item_name or "").strip().lower()
 
-            mode = self.match_mode.strip() if self.match_mode else "Full_name"
-            if mode.lower() == "part_name":
+            if mode == "part_name":
                 return target_name in node_name
             # Default to Full_name (exact match)
             return target_name == node_name

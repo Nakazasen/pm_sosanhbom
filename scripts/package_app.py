@@ -30,7 +30,7 @@ logging.basicConfig(
 logger = logging.getLogger("package_app")
 
 APP_NAME = "SSBOM_Manager"
-APP_VERSION = "1.0.8"
+APP_VERSION = "1.1.4"
 DEFAULT_MIN_APP_VERSION = "1.0.0"
 
 # Verified Inno Setup compiler search locations
@@ -373,6 +373,8 @@ class PackageBuilder:
         if setup_dir_str:
             setup_dir = Path(setup_dir_str).resolve()
             setup_dir.mkdir(parents=True, exist_ok=True)
+            old_dir = setup_dir / "old"
+            old_dir.mkdir(parents=True, exist_ok=True)
             setup_name = f"SSBOM_Manager_Setup_{self.version}.exe"
             local_setup = self.release_artifacts_dir / setup_name
             if local_setup.is_file():
@@ -380,15 +382,33 @@ class PackageBuilder:
                 shutil.copy2(local_setup, setup_dir / setup_name)
                 logger.info("Successfully copied %s to LAN base directory.", setup_name)
 
-            # Copy User Manual files
-            html_guide = self.root_dir / "docs" / "HUONG_DAN_SU_DUNG.html"
-            md_guide = self.root_dir / "docs" / "HUONG_DAN_SU_DUNG.md"
-            if html_guide.is_file():
-                shutil.copy2(html_guide, setup_dir / "HUONG_DAN_SU_DUNG.html")
-                logger.info("Published HUONG_DAN_SU_DUNG.html to LAN.")
-            if md_guide.is_file():
-                shutil.copy2(md_guide, setup_dir / "HUONG_DAN_SU_DUNG.md")
-                logger.info("Published HUONG_DAN_SU_DUNG.md to LAN.")
+            # Move older setup installers and .bak files into setup_dir / "old"
+            for item in setup_dir.iterdir():
+                if not item.is_file():
+                    continue
+                is_old_setup = item.name.startswith("SSBOM_Manager_Setup_") and item.suffix.lower() == ".exe" and item.name != setup_name
+                is_bak_file = ".bak" in item.name.lower()
+                if is_old_setup or is_bak_file:
+                    try:
+                        dest_old = old_dir / item.name
+                        if dest_old.exists():
+                            dest_old.unlink()
+                        shutil.move(str(item), str(dest_old))
+                        logger.info("Archived old file %s -> %s", item.name, dest_old)
+                    except Exception as exc:
+                        logger.warning("Could not archive %s to old/: %s", item.name, exc)
+
+            # Copy User Manual files (VI / JA / ZH / HTML)
+            for guide_name in (
+                "HUONG_DAN_SU_DUNG.html",
+                "HUONG_DAN_SU_DUNG.md",
+                "HUONG_DAN_SU_DUNG_JA.md",
+                "HUONG_DAN_SU_DUNG_ZH.md",
+            ):
+                guide_file = self.root_dir / "docs" / guide_name
+                if guide_file.is_file():
+                    shutil.copy2(guide_file, setup_dir / guide_name)
+                    logger.info("Published %s to LAN.", guide_name)
 
 
 def main() -> None:

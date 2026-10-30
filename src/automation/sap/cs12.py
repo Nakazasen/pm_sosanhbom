@@ -339,26 +339,82 @@ class CS12Service:
             capid_field.Text = params.bom_usage
 
             datuv_field = self.session.findById("wnd[0]/usr/ctxtRC29L-DATUV")
-            datuv_field.Text = params.formatted_date_sap
+            existing_date = getattr(datuv_field, "Text", "")
+            sap_date_str = params.formatted_date_sap
+            if isinstance(existing_date, str) and len(existing_date.strip()) == 10:
+                ed = existing_date.strip()
+                if ed[4:5] == "." and ed[7:8] == ".":
+                    sap_date_str = params.valid_date.strftime("%Y.%m.%d")
+                elif ed[2:3] == "." and ed[5:6] == ".":
+                    sap_date_str = params.valid_date.strftime("%d.%m.%Y")
+                elif ed[2:3] == "/" and ed[5:6] == "/":
+                    sap_date_str = params.valid_date.strftime("%d/%m/%Y")
+            datuv_field.Text = sap_date_str
 
             # 3. Execute query (btn[8] / F8)
             btn_exec = self.session.findById("wnd[0]/tbar[1]/btn[8]")
             btn_exec.press()
             self.wait_ready()
 
-            # 4. Status Bar Fail-Closed Inspection
+            # 4. Status Bar Fail-Closed Inspection (+ Automatic Cross-Plant Fallback)
             sbar = self.session.findById("wnd[0]/sbar")
-            msg_type = getattr(sbar, "MessageType", "")
-            msg_text = getattr(sbar, "Text", "")
+            msg_type = str(getattr(sbar, "MessageType", "") or "")
+            msg_text = str(getattr(sbar, "Text", "") or "")
+            msg_lower = msg_text.strip().lower()
 
-            if msg_type in ("E", "A"):
-                logger.error(f"SAP CS12 fail-closed gate triggered for '{material}': [{msg_type}] {msg_text}")
+            # SAP CS12 often reports errors as MessageType='S' with Text='E: to .../2200/PP01 no BOM is available'
+            is_sbar_error = (
+                msg_type in ("E", "A")
+                or msg_text.strip().upper().startswith("E:")
+                or "no bom is available" in msg_lower
+                or ("material" in msg_lower and "not found" in msg_lower)
+                or "not maintained in plant" in msg_lower
+            )
+
+            if is_sbar_error and ("no bom is available" in msg_lower or "not maintained in plant" in msg_lower):
+                # Automatic cross-plant fallback between Vietnam (2200) and China (2100, 2101)
+                fallback_plants = [p for p in ("2200", "2100", "2101") if p != params.plant]
+                for alt_plant in fallback_plants:
+                    try:
+                        logger.info(
+                            f"Material '{material}' has no BOM in Plant '{params.plant}' ({msg_text}). "
+                            f"Auto-retrying with Plant '{alt_plant}'..."
+                        )
+                        werks_retry = self.session.findById("wnd[0]/usr/ctxtRC29L-WERKS")
+                        werks_retry.Text = alt_plant
+                        btn_exec_retry = self.session.findById("wnd[0]/tbar[1]/btn[8]")
+                        btn_exec_retry.press()
+                        self.wait_ready()
+
+                        sbar = self.session.findById("wnd[0]/sbar")
+                        msg_type = str(getattr(sbar, "MessageType", "") or "")
+                        msg_text = str(getattr(sbar, "Text", "") or "")
+                        msg_lower = msg_text.strip().lower()
+                        is_sbar_error = (
+                            msg_type in ("E", "A")
+                            or msg_text.strip().upper().startswith("E:")
+                            or "no bom is available" in msg_lower
+                            or ("material" in msg_lower and "not found" in msg_lower)
+                            or "not maintained in plant" in msg_lower
+                        )
+                        if not is_sbar_error:
+                            logger.info(
+                                f"Cross-plant fallback succeeded for '{material}' using Plant '{alt_plant}'!"
+                            )
+                            break
+                    except Exception as retry_ex:
+                        logger.debug(f"Cross-plant fallback to '{alt_plant}' failed: {retry_ex}")
+                        break
+
+            if is_sbar_error:
+                eff_code = msg_type if msg_type in ("E", "A") else "E"
+                logger.error(f"SAP CS12 fail-closed gate triggered for '{material}': [{eff_code}] {msg_text}")
                 self.reset_navigation()
                 return ExportResult(
                     success=False,
                     material=material,
-                    error_message=f"SAP Error [{msg_type}]: {msg_text}",
-                    status_code=msg_type,
+                    error_message=f"SAP Error [{eff_code}]: {msg_text}",
+                    status_code=eff_code,
                     execution_time_sec=time.time() - start_time,
                 )
 
@@ -379,7 +435,7 @@ class CS12Service:
                     execution_time_sec=time.time() - start_time,
                 )
 
-            # 6. Select Spreadsheet radio button in SAPLSPO5:0150 dialog
+            # 6. Select Spreadsheet radio button in SAPLSPO5:0150 dialog (unless user saved default format)
             try:
                 radio_spreadsheet = self.session.findById(
                     "wnd[1]/usr/subSUBSCREEN_STEPLOOP:SAPLSPO5:0150/sub:SAPLSPO5:0150/radSPOPLI-SELFLAG[1,0]"
@@ -394,14 +450,23 @@ class CS12Service:
             except Exception as ex:
                 if self._is_rpc_or_session_error(ex):
                     raise
-                self.reset_navigation()
-                return ExportResult(
-                    success=False,
-                    material=material,
-                    error_message=f"Failed during SAPLSPO5:0150 format selection: {ex}",
-                    status_code="E",
-                    execution_time_sec=time.time() - start_time,
-                )
+                # Check if SAP skipped SAPLSPO5:0150 directly to file save dialog (wnd[1]/usr/ctxtDY_PATH)
+                already_at_file_dialog = False
+                try:
+                    if self.session.findById("wnd[1]/usr/ctxtDY_PATH") is not None:
+                        already_at_file_dialog = True
+                except Exception:
+                    already_at_file_dialog = False
+
+                if not already_at_file_dialog:
+                    self.reset_navigation()
+                    return ExportResult(
+                        success=False,
+                        material=material,
+                        error_message=f"Failed during SAPLSPO5:0150 format selection: {ex}",
+                        status_code="E",
+                        execution_time_sec=time.time() - start_time,
+                    )
 
             # 7. File Path & Filename Input in wnd[1]
             try:

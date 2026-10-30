@@ -826,5 +826,129 @@ class TestBOMVisualRuleBuilderDialog:
 
         dlg.close()
 
+    def test_same_name_phantoms_different_part_codes_level3_vs_level4(self, qapp, tmp_path: Path):
+        """Verify same-name phantoms/assemblies with different part codes at Level 3 vs Level 4 are matched strictly by part_code."""
+        from src.core.models import BOMNode, BOMTree
+        from src.core.model_pruner import ModelPruner
 
+        db_path = tmp_path / "test_same_name_phantom.db"
+        mgr = BOMFilterManager(base_dir=tmp_path, remote_db_path=db_path)
 
+        mgr.add_rule(
+            model_name="SpicaSameName",
+            item_name="PHANTOM OF P.W.BOARD ASSY",
+            match_mode="Full_name",
+            part_code="3V2YJPX590",
+            notes="Tạo tự động từ Cây BOM Mô phỏng (Cắt con)",
+        )
+        mgr.add_rule(
+            model_name="SpicaSameName",
+            item_name="PHANTOM OF P.W.BOARD ASSY",
+            match_mode="Part_code",
+            part_code="TVC0LPX020",
+            notes="Tạo tự động từ Cây BOM Mô phỏng (Cắt con)",
+        )
+
+        root_l1 = BOMNode(level=1, item_id="TVC0LZ0020", item_name="PHANTOM 110C0L2US0", has_children=True)
+
+        u1_l2 = BOMNode(level=2, item_id="3V2YJ01090", item_name="PWB SWITCH ASSY", has_children=True)
+        ph_l3 = BOMNode(level=3, item_id="3V2YJPX590", item_name="PHANTOM OF P.W.BOARD ASSY", has_children=True)
+        c_l4 = BOMNode(level=4, item_id="3V2YJ47090", item_name="PWB SWITCH ASSY", has_children=False)
+        ph_l3.children.append(c_l4)
+        u1_l2.children.append(ph_l3)
+
+        u2_l2 = BOMNode(level=2, item_id="3VC0LM1410", item_name="DLP K UNIT", has_children=True)
+        tpc_l3 = BOMNode(level=3, item_id="3V2YJ01150", item_name="PWB TPC ASSY", has_children=True)
+        ph_l4 = BOMNode(level=4, item_id="3V2YJPX650", item_name="PHANTOM OF P.W.BOARD ASSY", has_children=True)
+        c_l5 = BOMNode(level=5, item_id="3V2YJ47150", item_name="PWB TPC ASSY", has_children=False)
+        ph_l4.children.append(c_l5)
+        tpc_l3.children.append(ph_l4)
+        u2_l2.children.append(tpc_l3)
+
+        u3_l2 = BOMNode(level=2, item_id="3VC0LM1910", item_name="LSU", has_children=True)
+        apc_l3 = BOMNode(level=3, item_id="TVC0L01020", item_name="3VC0L01020 PWB APC ASSY", has_children=True)
+        ph_apc_l4 = BOMNode(level=4, item_id="TVC0LPX020", item_name="PHANTOM OF P.W.BOARD ASSY", has_children=True)
+        c_apc_l5 = BOMNode(level=5, item_id="3VC0L47020", item_name="PWB APC ASSY", has_children=False)
+        ph_apc_l4.children.append(c_apc_l5)
+        apc_l3.children.append(ph_apc_l4)
+        u3_l2.children.append(apc_l3)
+
+        root_l1.children.extend([u1_l2, u2_l2, u3_l2])
+        tree = BOMTree(roots=[root_l1])
+
+        dlg = BOMVisualRuleBuilderDialog(filter_manager=mgr, initial_model="SpicaSameName")
+        try:
+            dlg.raw_tree = tree
+            dlg._load_existing_model_rules()
+            dlg._build_tree_widget()
+
+            matched_codes = {info["part_code"] for info in dlg.configured_nodes.values()}
+            assert "3V2YJPX590" in matched_codes
+            assert "TVC0LPX020" in matched_codes
+            assert "3V2YJPX650" not in matched_codes
+
+            pruner = ModelPruner(custom_rules={"SpicaSameName": mgr.get_model_rules_for_pruner("SpicaSameName")})
+            pruned_tree = pruner.prune_tree(tree.clone(), model_name="SpicaSameName")
+            flat_ids = {n.item_id for n in pruned_tree.flatten()}
+            assert "3V2YJPX590" in flat_ids
+            assert "3V2YJ47090" not in flat_ids
+            assert "3V2YJPX650" in flat_ids
+            assert "3V2YJ47150" in flat_ids
+            assert "TVC0LPX020" in flat_ids
+            assert "3VC0L47020" not in flat_ids
+        finally:
+            dlg.close()
+
+    def test_step1_base_dir_change_and_outer_bom_auto_pickup(self, qapp, tmp_path: Path, monkeypatch):
+        """Verify Step 1->Step 2 base_dir change recreates machine folders without CTTT subfolders and auto-picks outer PLM/R3 files."""
+        from src.gui.leader_view import LeaderWorkspaceView
+        from PyQt6.QtWidgets import QMessageBox
+
+        monkeypatch.setattr(QMessageBox, "information", lambda *a, **kw: None)
+        monkeypatch.setattr(QMessageBox, "warning", lambda *a, **kw: None)
+        monkeypatch.setattr(QMessageBox, "question", lambda *a, **kw: QMessageBox.StandardButton.Yes)
+
+        dir1 = tmp_path / "root1"
+        dir2 = tmp_path / "root2"
+        dir1.mkdir()
+        dir2.mkdir()
+
+        view = LeaderWorkspaceView(base_dir=dir1)
+        try:
+            view.model_combo.setCurrentText("TestMachModel")
+            view.step1_widget.machine_table.setRowCount(0)
+            view.step1_widget._add_machine_row(code="1102YJ3NL0", model_name="TestMachModel")
+            view.step1_widget._add_machine_row(code="1102Z03NL0", model_name="TestMachModel")
+            view.step1_widget._set_all_staff_checked(True)
+
+            view.go_next_step()
+            assert view.step_stack.currentIndex() == 1
+            assert (dir1 / "TestMachModel" / "1102YJ3NL0").exists()
+            assert (dir1 / "TestMachModel" / "1102Z03NL0").exists()
+            assert not (dir1 / "TestMachModel" / "CTTT").exists()
+
+            view.go_previous_step()
+            assert view.step_stack.currentIndex() == 0
+            view.step1_widget.edit_base_dir.setText(str(dir2))
+            assert view.state.step1_completed is False
+
+            outer_mod_dir = dir2 / "TestMachModel"
+            outer_mod_dir.mkdir(parents=True, exist_ok=True)
+            outer_plm = outer_mod_dir / "PLM_1102YJ3NL0.xlsx"
+            outer_r3 = outer_mod_dir / "R3_1102YJ3NL0.xlsx"
+            outer_plm.write_bytes(b"dummy_plm")
+            outer_r3.write_bytes(b"dummy_r3")
+
+            view.go_next_step()
+            assert view.step_stack.currentIndex() == 1
+            assert (dir2 / "TestMachModel" / "1102YJ3NL0").exists()
+            assert (dir2 / "TestMachModel" / "1102Z03NL0").exists()
+
+            picked_plm = dir2 / "TestMachModel" / "1102YJ3NL0" / "PLM_1102YJ3NL0.xlsx"
+            picked_r3 = dir2 / "TestMachModel" / "1102YJ3NL0" / "R3_1102YJ3NL0.xlsx"
+            assert picked_plm.exists()
+            assert picked_r3.exists()
+            assert not outer_plm.exists()
+            assert not outer_r3.exists()
+        finally:
+            view.close()

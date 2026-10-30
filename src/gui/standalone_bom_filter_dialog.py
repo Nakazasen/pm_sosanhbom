@@ -57,9 +57,12 @@ from src.core.bom_filter_manager import BOMFilterManager, get_bom_filter_manager
 from src.core.model_pruner import ModelPruner, auto_detect_model_from_path
 from src.gui.styles import (
     apply_smart_dialog_geometry,
+    auto_fit_table_columns,
     ensure_window_fits_screen,
     get_theme_manager,
+    setup_interactive_table,
 )
+from src.ui.i18n import get_i18n, sanitize_error_for_user, t
 
 logger = logging.getLogger(__name__)
 
@@ -99,15 +102,17 @@ class StandalonePruneWorker(QThread):
         error_count = 0
         total_deleted_rows = 0
 
-        self.log_signal.emit(f"🚀 Bắt đầu quá trình lọc cho {total} tệp PLM...")
+        self.log_signal.emit(t("standalone_filter.log_start", total=total))
 
         for idx, (row_idx, file_path, target_model) in enumerate(self.files, start=1):
             if self._is_cancelled:
-                self.log_signal.emit("⏹ Quá trình đã bị người dùng hủy bỏ.")
+                self.log_signal.emit(t("standalone_filter.log_cancelled"))
                 break
 
             self.progress_signal.emit(idx, total, file_path.name)
-            self.log_signal.emit(f"[{idx}/{total}] Đang xử lý: {file_path.name} (Model: {target_model})...")
+            self.log_signal.emit(
+                t("standalone_filter.log_processing", idx=idx, total=total, name=file_path.name, model=target_model)
+            )
 
             out_path: Optional[Path] = None
             if self.output_as_new:
@@ -123,7 +128,7 @@ class StandalonePruneWorker(QThread):
                 )
 
                 if res.get("backup_path"):
-                    self.log_signal.emit(f"   [+] Bản sao lưu: {Path(res['backup_path']).name}")
+                    self.log_signal.emit(t("standalone_filter.log_backup", name=Path(res["backup_path"]).name))
 
                 initial_r = res.get("initial_rows", 0)
                 final_r = res.get("final_rows", 0)
@@ -133,15 +138,22 @@ class StandalonePruneWorker(QThread):
                 success_count += 1
 
                 self.log_signal.emit(
-                    f"   [✓] Hoàn tất ({rules_c} quy tắc): Ban đầu {initial_r:,} dòng -> "
-                    f"Còn lại {final_r:,} dòng (Đã cắt {del_r:,} dòng linh kiện con)."
+                    t(
+                        "standalone_filter.log_file_done",
+                        rules=rules_c,
+                        initial=f"{initial_r:,}",
+                        final=f"{final_r:,}",
+                        deleted=f"{del_r:,}",
+                    )
                 )
                 self.file_finished_signal.emit(row_idx, res)
 
             except Exception as exc:
                 error_count += 1
                 logger.error("Lỗi khi lọc tệp %s: %s", file_path, exc)
-                self.log_signal.emit(f"   [-] LỖI khi xử lý {file_path.name}: {exc}")
+                self.log_signal.emit(
+                    t("standalone_filter.log_file_error", name=file_path.name, error=sanitize_error_for_user(exc))
+                )
                 err_res = {
                     "input_path": str(file_path),
                     "output_path": str(out_path or file_path),
@@ -152,7 +164,7 @@ class StandalonePruneWorker(QThread):
                     "deleted_rows": 0,
                     "rules_count": 0,
                     "success": False,
-                    "error": str(exc),
+                    "error": sanitize_error_for_user(exc),
                 }
                 self.file_finished_signal.emit(row_idx, err_res)
 
@@ -165,9 +177,14 @@ class StandalonePruneWorker(QThread):
             "cancelled": self._is_cancelled,
         }
         self.log_signal.emit(
-            f"🎉 Kết thúc: Đã xử lý {summary['processed']}/{total} tệp "
-            f"({success_count} thành công, {error_count} lỗi). "
-            f"Tổng số dòng đã cắt tỉa: {total_deleted_rows:,} dòng."
+            t(
+                "standalone_filter.log_summary",
+                processed=summary["processed"],
+                total=total,
+                success=success_count,
+                error=error_count,
+                deleted=f"{total_deleted_rows:,}",
+            )
         )
         self.all_finished_signal.emit(summary)
 
@@ -183,17 +200,7 @@ class StandaloneBOMFilterDialog(QDialog):
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
-        self.setWindowTitle("⚡ Áp Dụng Bộ Lọc BOM Cho Tệp Có Sẵn (Standalone BOM Pruner)")
-        self._is_compact = apply_smart_dialog_geometry(
-            self,
-            ideal_w=980,
-            ideal_h=650,
-            min_w=680,
-            min_h=380,
-            max_w_ratio=0.94,
-            max_h_ratio=0.86,
-            margin_bottom=20,
-        )
+        self.setWindowTitle(t("standalone_filter.title"))
 
         self.filter_manager = filter_manager or get_bom_filter_manager()
         self.pruner = ModelPruner(filter_manager=self.filter_manager)
@@ -205,7 +212,18 @@ class StandaloneBOMFilterDialog(QDialog):
 
         self._init_ui()
         self._apply_theme()
+        self._is_compact = apply_smart_dialog_geometry(
+            self,
+            ideal_w=980,
+            ideal_h=650,
+            min_w=680,
+            min_h=380,
+            max_w_ratio=0.94,
+            max_h_ratio=0.86,
+            margin_bottom=20,
+        )
         self._populate_models()
+        get_i18n().subscribe(self.retranslate_ui)
 
         if self.initial_path:
             if self.initial_path.is_file():
@@ -240,16 +258,13 @@ class StandaloneBOMFilterDialog(QDialog):
 
         title_vbox = QVBoxLayout()
         title_vbox.setSpacing(2)
-        lbl_title = QLabel("Cắt Tỉa BOM PLM Trực Tiếp Từ Tệp Có Sẵn")
-        lbl_title.setFont(QFont("Calibri", 12, QFont.Weight.Bold))
-        title_vbox.addWidget(lbl_title)
+        self.lbl_title = QLabel(t("standalone_filter.header_title"))
+        self.lbl_title.setFont(QFont("Calibri", 12, QFont.Weight.Bold))
+        title_vbox.addWidget(self.lbl_title)
 
-        lbl_sub = QLabel(
-            "Chạy lại bộ quy tắc cắt tỉa (BolocBom) cho file Excel PLM trên ổ đĩa. "
-            "Tiết kiệm thời gian mở và đợi Teamcenter."
-        )
-        lbl_sub.setFont(QFont("Calibri", 9))
-        title_vbox.addWidget(lbl_sub)
+        self.lbl_sub = QLabel(t("standalone_filter.header_subtitle"))
+        self.lbl_sub.setFont(QFont("Calibri", 9))
+        title_vbox.addWidget(self.lbl_sub)
         h_layout.addLayout(title_vbox)
         h_layout.addStretch()
 
@@ -266,30 +281,23 @@ class StandaloneBOMFilterDialog(QDialog):
         warn_icon.setFont(QFont("Segoe UI Emoji", 16))
         nb_layout.addWidget(warn_icon)
 
-        notice_text = QLabel(
-            "<b>Lưu ý nghiệp vụ quan trọng khi lọc lại trên file có sẵn:</b><br/>"
-            "• <b>Xóa thêm (lọc sót):</b> Nếu chi tiết cần xóa bổ sung vẫn còn trong file Excel, "
-            "hệ thống sẽ quét và loại bỏ chính xác.<br/>"
-            "• <b>Khôi phục linh kiện con:</b> File sau khi lọc đã bị xóa vĩnh viễn các dòng con. "
-            "Để phục hồi cấu trúc cây gốc, hệ thống cần bản sao lưu (backup) hoặc tải lại từ Teamcenter.<br/>"
-            "• <b>Cơ chế an toàn:</b> Tùy chọn sao lưu tự động (.bak) được bật mặc định bên dưới để bảo vệ dữ liệu."
-        )
-        notice_text.setFont(QFont("Calibri", 9))
-        notice_text.setWordWrap(True)
-        nb_layout.addWidget(notice_text, 1)
+        self.notice_text = QLabel(t("standalone_filter.notice_html"))
+        self.notice_text.setFont(QFont("Calibri", 9))
+        self.notice_text.setWordWrap(True)
+        nb_layout.addWidget(self.notice_text, 1)
 
         main_layout.addWidget(notice_box, 0)
 
         # 3. Source Selection & Options (Horizontal Splitter or Groups)
-        src_group = QGroupBox("1. Chọn Nguồn Tệp PLM")
-        src_layout = QVBoxLayout(src_group)
+        self.src_group = QGroupBox(t("standalone_filter.group_source"))
+        src_layout = QVBoxLayout(self.src_group)
         src_layout.setContentsMargins(8, 8, 8, 8)
         src_layout.setSpacing(6)
 
         # Mode selector radio buttons
         mode_row = QHBoxLayout()
-        self.rb_mode_files = QRadioButton("Chọn một hoặc nhiều tệp Excel (.xlsx, .xlsm)")
-        self.rb_mode_folder = QRadioButton("Quét toàn bộ thư mục chứa các tệp PLM")
+        self.rb_mode_files = QRadioButton(t("standalone_filter.rb_mode_files"))
+        self.rb_mode_folder = QRadioButton(t("standalone_filter.rb_mode_folder"))
         self.rb_mode_folder.setChecked(True)
         self.mode_group = QButtonGroup(self)
         self.mode_group.addButton(self.rb_mode_files)
@@ -304,15 +312,15 @@ class StandaloneBOMFilterDialog(QDialog):
         # Path browse row
         path_row = QHBoxLayout()
         self.txt_source_path = QLineEdit()
-        self.txt_source_path.setPlaceholderText("Đường dẫn thư mục hoặc tệp...")
+        self.txt_source_path.setPlaceholderText(t("standalone_filter.placeholder_source"))
         path_row.addWidget(self.txt_source_path, 1)
 
-        self.btn_browse = QPushButton("📁 Duyệt Tìm...")
+        self.btn_browse = QPushButton(t("standalone_filter.btn_browse"))
         self.btn_browse.setFont(QFont("Calibri", 9, QFont.Weight.Bold))
         self.btn_browse.clicked.connect(self._on_browse)
         path_row.addWidget(self.btn_browse)
 
-        self.btn_rescan = QPushButton("🔄 Quét lại")
+        self.btn_rescan = QPushButton(t("standalone_filter.btn_rescan"))
         self.btn_rescan.setFont(QFont("Calibri", 9))
         self.btn_rescan.clicked.connect(self._on_rescan)
         path_row.addWidget(self.btn_rescan)
@@ -321,12 +329,12 @@ class StandaloneBOMFilterDialog(QDialog):
 
         # Scan filter options
         opts_row = QHBoxLayout()
-        self.chk_recursive = QCheckBox("Quét cả thư mục con (Recursive)")
+        self.chk_recursive = QCheckBox(t("standalone_filter.chk_recursive"))
         self.chk_recursive.setChecked(True)
         self.chk_recursive.stateChanged.connect(self._on_rescan)
         opts_row.addWidget(self.chk_recursive)
 
-        self.chk_prefix_plm_only = QCheckBox("Chỉ nhận diện tệp có tiền tố 'PLM_' (ví dụ: PLM_*.xlsx)")
+        self.chk_prefix_plm_only = QCheckBox(t("standalone_filter.chk_prefix_plm_only"))
         self.chk_prefix_plm_only.setChecked(True)
         self.chk_prefix_plm_only.stateChanged.connect(self._on_rescan)
         opts_row.addWidget(self.chk_prefix_plm_only)
@@ -334,30 +342,31 @@ class StandaloneBOMFilterDialog(QDialog):
         opts_row.addStretch()
         src_layout.addLayout(opts_row)
 
-        main_layout.addWidget(src_group, 0)
+        main_layout.addWidget(self.src_group, 0)
 
         # 4. Target Model & Backup Options
-        cfg_group = QGroupBox("2. Cấu Hình Dòng Máy & Tùy Chọn Sao Lưu")
-        cfg_layout = QHBoxLayout(cfg_group)
+        self.cfg_group = QGroupBox(t("standalone_filter.group_config"))
+        cfg_layout = QHBoxLayout(self.cfg_group)
         cfg_layout.setContentsMargins(8, 8, 8, 8)
         cfg_layout.setSpacing(12)
 
         # Left sub-column: Model selection
         model_vbox = QVBoxLayout()
         m_row = QHBoxLayout()
-        m_row.addWidget(QLabel("Dòng máy (Model):"))
+        self.lbl_model = QLabel(t("standalone_filter.lbl_model"))
+        m_row.addWidget(self.lbl_model)
         self.combo_model = QComboBox()
         self.combo_model.currentIndexChanged.connect(self._on_model_changed)
         m_row.addWidget(self.combo_model, 1)
         model_vbox.addLayout(m_row)
 
-        self.chk_autodetect = QCheckBox("🔍 Tự động nhận diện dòng máy theo tên tệp / thư mục")
+        self.chk_autodetect = QCheckBox(t("standalone_filter.chk_autodetect"))
         self.chk_autodetect.setChecked(True)
-        self.chk_autodetect.setToolTip("Ưu tiên nhận diện model từ tên file/thư mục; nếu không tìm thấy sẽ dùng model đã chọn ở trên")
+        self.chk_autodetect.setToolTip(t("standalone_filter.tooltip_autodetect"))
         self.chk_autodetect.stateChanged.connect(self._refresh_detected_table_models)
         model_vbox.addWidget(self.chk_autodetect)
 
-        self.lbl_rules_info = QLabel("Quy tắc: Đang tải...")
+        self.lbl_rules_info = QLabel(t("standalone_filter.rules_loading"))
         self.lbl_rules_info.setFont(QFont("Calibri", 9, QFont.Weight.Bold))
         self.lbl_rules_info.setStyleSheet("color: #2563EB;")
         model_vbox.addWidget(self.lbl_rules_info)
@@ -365,20 +374,20 @@ class StandaloneBOMFilterDialog(QDialog):
 
         # Right sub-column: Backup & Overwrite options
         backup_vbox = QVBoxLayout()
-        self.chk_backup = QCheckBox("🛡️ Tự động tạo bản sao lưu (.bak) trước khi cắt tỉa (Khuyên dùng)")
+        self.chk_backup = QCheckBox(t("standalone_filter.chk_backup"))
         self.chk_backup.setChecked(True)
         backup_vbox.addWidget(self.chk_backup)
 
         out_mode_row = QHBoxLayout()
-        self.rb_overwrite = QRadioButton("Ghi đè trực tiếp lên tệp gốc (Đã có backup)")
+        self.rb_overwrite = QRadioButton(t("standalone_filter.rb_overwrite"))
         self.rb_overwrite.setChecked(True)
-        self.rb_save_new = QRadioButton("Lưu thành tệp mới (*_filtered.xlsx)")
+        self.rb_save_new = QRadioButton(t("standalone_filter.rb_save_new"))
         out_mode_row.addWidget(self.rb_overwrite)
         out_mode_row.addWidget(self.rb_save_new)
         backup_vbox.addLayout(out_mode_row)
 
         cfg_layout.addLayout(backup_vbox, 1)
-        main_layout.addWidget(cfg_group, 0)
+        main_layout.addWidget(self.cfg_group, 0)
 
         # 5. Middle Splitter: Files Table + Execution Log
         mid_splitter = QSplitter(Qt.Orientation.Vertical)
@@ -390,7 +399,7 @@ class StandaloneBOMFilterDialog(QDialog):
         t_layout.setSpacing(4)
 
         t_header_row = QHBoxLayout()
-        self.lbl_file_count = QLabel("Danh sách tệp phát hiện: 0 tệp")
+        self.lbl_file_count = QLabel(t("standalone_filter.lbl_file_count", count=0))
         self.lbl_file_count.setFont(QFont("Calibri", 9, QFont.Weight.Bold))
         t_header_row.addWidget(self.lbl_file_count)
         t_header_row.addStretch()
@@ -399,14 +408,19 @@ class StandaloneBOMFilterDialog(QDialog):
         self.table_files = QTableWidget()
         self.table_files.setColumnCount(6)
         self.table_files.setHorizontalHeaderLabels([
-            "STT", "Tên Tệp PLM", "Dòng Máy Áp Dụng", "Kích Thước", "Đường Dẫn", "Trạng Thái"
+            t("standalone_filter.col_stt"),
+            t("standalone_filter.col_filename"),
+            t("standalone_filter.col_model"),
+            t("standalone_filter.col_size"),
+            t("standalone_filter.col_path"),
+            t("standalone_filter.col_status"),
         ])
-        self.table_files.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        self.table_files.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
-        self.table_files.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
-        self.table_files.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
-        self.table_files.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
-        self.table_files.horizontalHeader().setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
+        setup_interactive_table(
+            self.table_files,
+            default_widths={0: 48, 1: 180, 2: 120, 3: 90, 4: 240, 5: 120},
+            min_widths={0: 42, 1: 120, 2: 95, 3: 75, 4: 140, 5: 95},
+            stretch_cols=[1, 4],
+        )
         self.table_files.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table_files.setAlternatingRowColors(True)
         t_layout.addWidget(self.table_files)
@@ -418,9 +432,9 @@ class StandaloneBOMFilterDialog(QDialog):
         l_layout.setContentsMargins(0, 0, 0, 0)
         l_layout.setSpacing(4)
 
-        lbl_log = QLabel("Nhật ký thực thi thời gian thực:")
-        lbl_log.setFont(QFont("Calibri", 9, QFont.Weight.Bold))
-        l_layout.addWidget(lbl_log)
+        self.lbl_log = QLabel(t("standalone_filter.lbl_log"))
+        self.lbl_log.setFont(QFont("Calibri", 9, QFont.Weight.Bold))
+        l_layout.addWidget(self.lbl_log)
 
         self.log_view = QPlainTextEdit()
         self.log_view.setReadOnly(True)
@@ -446,20 +460,20 @@ class StandaloneBOMFilterDialog(QDialog):
         self.progress_bar.setTextVisible(True)
         prog_row.addWidget(self.progress_bar, 1)
 
-        self.lbl_progress_status = QLabel("Sẵn sàng")
+        self.lbl_progress_status = QLabel(t("common.ready"))
         self.lbl_progress_status.setFont(QFont("Calibri", 9))
         prog_row.addWidget(self.lbl_progress_status)
         b_layout.addLayout(prog_row)
 
         btn_row = QHBoxLayout()
-        self.btn_open_folder = QPushButton("📂 Mở Thư Mục Chứa Tệp")
+        self.btn_open_folder = QPushButton(t("standalone_filter.btn_open_folder"))
         self.btn_open_folder.setFont(QFont("Calibri", 9))
         self.btn_open_folder.clicked.connect(self._on_open_folder)
         btn_row.addWidget(self.btn_open_folder)
 
         btn_row.addStretch()
 
-        self.btn_start = QPushButton("🚀 Bắt Đầu Lọc BOM")
+        self.btn_start = QPushButton(t("standalone_filter.btn_start"))
         self.btn_start.setFont(QFont("Calibri", 10, QFont.Weight.Bold))
         self.btn_start.setStyleSheet(
             "background-color: #2563EB; color: white; border-radius: 4px; padding: 6px 20px;"
@@ -467,7 +481,7 @@ class StandaloneBOMFilterDialog(QDialog):
         self.btn_start.clicked.connect(self._on_start_pruning)
         btn_row.addWidget(self.btn_start)
 
-        self.btn_stop = QPushButton("⏹ Dừng")
+        self.btn_stop = QPushButton(t("standalone_filter.btn_stop"))
         self.btn_stop.setFont(QFont("Calibri", 9))
         self.btn_stop.setStyleSheet(
             "background-color: #DC2626; color: white; border-radius: 4px; padding: 6px 14px;"
@@ -476,13 +490,49 @@ class StandaloneBOMFilterDialog(QDialog):
         self.btn_stop.clicked.connect(self._on_stop_pruning)
         btn_row.addWidget(self.btn_stop)
 
-        self.btn_close = QPushButton("Đóng")
+        self.btn_close = QPushButton(t("common.close"))
         self.btn_close.setFont(QFont("Calibri", 9))
         self.btn_close.clicked.connect(self.accept)
         btn_row.addWidget(self.btn_close)
 
         b_layout.addLayout(btn_row)
         main_layout.addWidget(bottom_frame, 0)
+
+    def retranslate_ui(self, _lang: str | None = None) -> None:
+        self.setWindowTitle(t("standalone_filter.title"))
+        self.lbl_title.setText(t("standalone_filter.header_title"))
+        self.lbl_sub.setText(t("standalone_filter.header_subtitle"))
+        self.notice_text.setText(t("standalone_filter.notice_html"))
+        self.src_group.setTitle(t("standalone_filter.group_source"))
+        self.rb_mode_files.setText(t("standalone_filter.rb_mode_files"))
+        self.rb_mode_folder.setText(t("standalone_filter.rb_mode_folder"))
+        self.txt_source_path.setPlaceholderText(t("standalone_filter.placeholder_source"))
+        self.btn_browse.setText(t("standalone_filter.btn_browse"))
+        self.btn_rescan.setText(t("standalone_filter.btn_rescan"))
+        self.chk_recursive.setText(t("standalone_filter.chk_recursive"))
+        self.chk_prefix_plm_only.setText(t("standalone_filter.chk_prefix_plm_only"))
+        self.cfg_group.setTitle(t("standalone_filter.group_config"))
+        self.lbl_model.setText(t("standalone_filter.lbl_model"))
+        self.chk_autodetect.setText(t("standalone_filter.chk_autodetect"))
+        self.chk_autodetect.setToolTip(t("standalone_filter.tooltip_autodetect"))
+        self.chk_backup.setText(t("standalone_filter.chk_backup"))
+        self.rb_overwrite.setText(t("standalone_filter.rb_overwrite"))
+        self.rb_save_new.setText(t("standalone_filter.rb_save_new"))
+        self.table_files.setHorizontalHeaderLabels([
+            t("standalone_filter.col_stt"),
+            t("standalone_filter.col_filename"),
+            t("standalone_filter.col_model"),
+            t("standalone_filter.col_size"),
+            t("standalone_filter.col_path"),
+            t("standalone_filter.col_status"),
+        ])
+        self.lbl_log.setText(t("standalone_filter.lbl_log"))
+        self.btn_open_folder.setText(t("standalone_filter.btn_open_folder"))
+        self.btn_start.setText(t("standalone_filter.btn_start"))
+        self.btn_stop.setText(t("standalone_filter.btn_stop"))
+        self.btn_close.setText(t("common.close"))
+        self._on_model_changed()
+        self._populate_table()
 
     def _apply_theme(self) -> None:
         """Apply dark or light styling consistent with Kyocera theme tokens."""
@@ -524,6 +574,13 @@ class StandaloneBOMFilterDialog(QDialog):
                 color: {fg_col};
                 border: 1px solid {border_col};
                 gridline-color: {border_col};
+            }}
+            QLineEdit, QComboBox {{
+                background-color: {'#151D2A' if is_dark else '#FFFFFF'};
+                color: {fg_col};
+                border: 1px solid {border_col};
+                border-radius: 4px;
+                padding: 4px 8px;
             }}
             QPlainTextEdit {{
                 background-color: {'#05080E' if is_dark else '#F8FAFC'};
@@ -571,11 +628,13 @@ class StandaloneBOMFilterDialog(QDialog):
         """Update rule count indicator for selected model."""
         selected_model = self.combo_model.currentText().strip()
         if not selected_model:
-            self.lbl_rules_info.setText("Quy tắc: Chưa chọn dòng máy")
+            self.lbl_rules_info.setText(t("standalone_filter.rules_none_selected"))
             return
 
         rules = self.pruner.get_rules_for_model(selected_model)
-        self.lbl_rules_info.setText(f"Bộ quy tắc: Có {len(rules)} quy tắc đang áp dụng cho [{selected_model}]")
+        self.lbl_rules_info.setText(
+            t("standalone_filter.rules_active_count", count=len(rules), model=selected_model)
+        )
         self._refresh_detected_table_models()
 
     def _on_mode_changed(self) -> None:
@@ -590,16 +649,16 @@ class StandaloneBOMFilterDialog(QDialog):
         """Browse file or folder based on selected mode."""
         if self.rb_mode_folder.isChecked():
             start_dir = self.txt_source_path.text().strip() or str(Path.cwd())
-            folder = QFileDialog.getExistingDirectory(self, "Chọn Thư Mục Chứa Tệp PLM", start_dir)
+            folder = QFileDialog.getExistingDirectory(self, t("standalone_filter.browse_folder_title"), start_dir)
             if folder:
                 self.txt_source_path.setText(folder)
                 self._scan_folder_files()
         else:
             files, _ = QFileDialog.getOpenFileNames(
                 self,
-                "Chọn Các Tệp PLM Excel",
+                t("standalone_filter.browse_files_title"),
                 str(Path.cwd()),
-                "Excel Files (*.xlsx *.xlsm);;All Files (*.*)",
+                t("common.file_filter_excel"),
             )
             if files:
                 paths = [Path(f) for f in files]
@@ -625,7 +684,11 @@ class StandaloneBOMFilterDialog(QDialog):
             return
         d_p = Path(dir_str)
         if not d_p.is_dir():
-            QMessageBox.warning(self, "Lỗi đường dẫn", f"Thư mục không tồn tại: {d_p}")
+            QMessageBox.warning(
+                self,
+                t("msg.error.invalid_path_title"),
+                t("msg.error.folder_not_exist_body", path=d_p),
+            )
             return
 
         pattern = "PLM_*.xls*" if self.chk_prefix_plm_only.isChecked() else "*.xls*"
@@ -663,7 +726,7 @@ class StandaloneBOMFilterDialog(QDialog):
     def _populate_table(self) -> None:
         """Populate QTableWidget with detected files."""
         self.table_files.setRowCount(0)
-        self.lbl_file_count.setText(f"Danh sách tệp phát hiện: {len(self.detected_files)} tệp")
+        self.lbl_file_count.setText(t("standalone_filter.lbl_file_count", count=len(self.detected_files)))
 
         for r_idx, f in enumerate(self.detected_files):
             self.table_files.insertRow(r_idx)
@@ -699,10 +762,11 @@ class StandaloneBOMFilterDialog(QDialog):
             self.table_files.setItem(r_idx, 4, path_item)
 
             # Trạng thái
-            status_item = QTableWidgetItem("Sẵn sàng")
+            status_item = QTableWidgetItem(t("common.ready"))
             status_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
             self.table_files.setItem(r_idx, 5, status_item)
 
+        auto_fit_table_columns(self.table_files)
         self.btn_start.setEnabled(len(self.detected_files) > 0)
 
     def _refresh_detected_table_models(self) -> None:
@@ -718,7 +782,7 @@ class StandaloneBOMFilterDialog(QDialog):
     def _on_start_pruning(self) -> None:
         """Start the background pruning operation."""
         if not self.detected_files:
-            QMessageBox.information(self, "Thông báo", "Chưa có tệp nào được chọn để lọc.")
+            QMessageBox.information(self, t("common.info"), t("standalone_filter.msg_no_files"))
             return
 
         # Prepare worker file payload
@@ -733,10 +797,8 @@ class StandaloneBOMFilterDialog(QDialog):
         if unknown_count > 0:
             reply = QMessageBox.question(
                 self,
-                "Xác nhận dòng máy",
-                f"Có {unknown_count}/{len(worker_files)} tệp chưa xác định được dòng máy (Model: Unknown).\n"
-                "Các tệp này sẽ không được áp dụng quy tắc cắt tỉa nào.\n\n"
-                "Bạn có muốn tiếp tục xử lý không?",
+                t("msg.confirm.unknown_model_title"),
+                t("msg.confirm.unknown_model_body", unknown=unknown_count, total=len(worker_files)),
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No,
             )
@@ -747,7 +809,7 @@ class StandaloneBOMFilterDialog(QDialog):
         self.log_view.clear()
         self.progress_bar.setValue(0)
         self.progress_bar.setMaximum(len(worker_files))
-        self.lbl_progress_status.setText(f"Đang xử lý (0/{len(worker_files)})...")
+        self.lbl_progress_status.setText(t("standalone_filter.status_processing_init", total=len(worker_files)))
 
         # Disable controls during run
         self.btn_start.setEnabled(False)
@@ -772,13 +834,15 @@ class StandaloneBOMFilterDialog(QDialog):
     def _on_stop_pruning(self) -> None:
         """Request worker thread to cancel."""
         if self.worker and self.worker.isRunning():
-            self.lbl_progress_status.setText("Đang yêu cầu dừng...")
+            self.lbl_progress_status.setText(t("standalone_filter.status_stopping"))
             self.worker.cancel()
 
     @pyqtSlot(int, int, str)
     def _on_worker_progress(self, current: int, total: int, filename: str) -> None:
         self.progress_bar.setValue(current)
-        self.lbl_progress_status.setText(f"Xử lý {current}/{total}: {filename}")
+        self.lbl_progress_status.setText(
+            t("standalone_filter.status_processing_step", current=current, total=total, name=filename)
+        )
 
     @pyqtSlot(str)
     def _on_worker_log(self, message: str) -> None:
@@ -797,12 +861,12 @@ class StandaloneBOMFilterDialog(QDialog):
 
         if res.get("success"):
             del_r = res.get("deleted_rows", 0)
-            status_item.setText(f"✓ Đã cắt {del_r} dòng")
+            status_item.setText(t("standalone_filter.row_status_done", count=del_r))
             status_item.setForeground(QColor("#10B981"))
         else:
-            status_item.setText("✕ Lỗi")
+            status_item.setText(t("standalone_filter.row_status_error"))
             status_item.setForeground(QColor("#EF4444"))
-            status_item.setToolTip(str(res.get("error", "Lỗi không xác định")))
+            status_item.setToolTip(str(res.get("error", t("common.unknown_error"))))
 
     @pyqtSlot(dict)
     def _on_worker_all_finished(self, summary: dict) -> None:
@@ -818,25 +882,29 @@ class StandaloneBOMFilterDialog(QDialog):
         tot_del = summary.get("total_deleted_rows", 0)
         cancelled = summary.get("cancelled", False)
 
-        status_text = "Đã dừng bởi người dùng" if cancelled else "Hoàn thành lọc BOM!"
-        self.lbl_progress_status.setText(f"{status_text} ({succ} thành công, {err} lỗi)")
+        status_text = (
+            t("standalone_filter.status_stopped_by_user")
+            if cancelled
+            else t("standalone_filter.status_completed")
+        )
+        self.lbl_progress_status.setText(
+            t("standalone_filter.status_summary", status=status_text, success=succ, error=err)
+        )
 
-        msg = (
-            f"<h3>{status_text}</h3>"
-            f"<p><b>Kết quả xử lý:</b></p>"
-            f"<ul>"
-            f"<li>Số tệp thành công: <b>{succ}</b></li>"
-            f"<li>Số tệp lỗi: <b>{err}</b></li>"
-            f"<li>Tổng số dòng linh kiện đã cắt: <b>{tot_del:,} dòng</b></li>"
-            f"</ul>"
+        msg = t(
+            "standalone_filter.msg_summary_html",
+            status=status_text,
+            success=succ,
+            error=err,
+            deleted=f"{tot_del:,}",
         )
         if self.chk_backup.isChecked():
-            msg += "<p>📁 <i>Các bản sao lưu gốc được lưu an toàn trong thư mục <b>backup_before_filter/</b>.</i></p>"
+            msg += t("standalone_filter.msg_backup_note_html")
 
         if err == 0:
-            QMessageBox.information(self, "Hoàn Tất Lọc BOM", msg)
+            QMessageBox.information(self, t("standalone_filter.msg_done_title"), msg)
         else:
-            QMessageBox.warning(self, "Hoàn Tất Với Cảnh Báo", msg)
+            QMessageBox.warning(self, t("standalone_filter.msg_done_warn_title"), msg)
 
     def _on_open_folder(self) -> None:
         """Open the target directory or first file's folder in file explorer."""
@@ -863,8 +931,8 @@ class StandaloneBOMFilterDialog(QDialog):
         if self.worker and self.worker.isRunning():
             reply = QMessageBox.question(
                 self,
-                "Tiến trình đang chạy",
-                "Quá trình lọc BOM đang được thực hiện. Bạn có muốn hủy bỏ và đóng không?",
+                t("msg.confirm.worker_running_title"),
+                t("msg.confirm.worker_running_body"),
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No,
             )
@@ -879,8 +947,8 @@ class StandaloneBOMFilterDialog(QDialog):
         if self.worker and self.worker.isRunning():
             reply = QMessageBox.question(
                 self,
-                "Tiến trình đang chạy",
-                "Quá trình lọc BOM đang được thực hiện. Bạn có muốn hủy bỏ và đóng không?",
+                t("msg.confirm.worker_running_title"),
+                t("msg.confirm.worker_running_body"),
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No,
             )

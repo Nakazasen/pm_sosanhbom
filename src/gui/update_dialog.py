@@ -25,9 +25,14 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from src.gui.styles import get_theme_manager
+from src.gui.styles import (
+    apply_smart_dialog_geometry,
+    ensure_window_fits_screen,
+    get_theme_manager,
+)
 from src.services.app_updates import AppUpdateManager
 from src.services.update_delivery import UpdateCandidate, UpdateDeliveryService
+from src.ui.i18n import format_number, get_i18n, sanitize_error_for_user, t
 
 logger = logging.getLogger("update_dialog")
 
@@ -52,7 +57,7 @@ class UpdateWorker(QThread):
 
     def run(self) -> None:
         try:
-            self.status_signal.emit("Đang tải gói cập nhật từ mạng LAN...")
+            self.status_signal.emit(t("update_dialog.status_downloading"))
 
             def on_progress(copied: int, total: int) -> None:
                 self.progress_signal.emit(copied, total)
@@ -61,19 +66,19 @@ class UpdateWorker(QThread):
                 self.candidate, progress_callback=on_progress
             )
 
-            self.status_signal.emit("Đang giải nén an toàn & kiểm tra toàn vẹn SHA-256...")
+            self.status_signal.emit(t("update_dialog.status_verifying"))
             self.update_manager.install_update_package(cached_pkg)
 
-            self.status_signal.emit("Cập nhật thành công!")
+            self.status_signal.emit(t("update_dialog.status_success"))
             self.finished_signal.emit(
                 True,
-                f"Đã cập nhật thành công lên phiên bản {self.candidate.version}.\n"
-                f"Vui lòng khởi động lại ứng dụng để áp dụng.",
+                t("update_dialog.msg_updated_success", version=self.candidate.version),
             )
         except Exception as exc:
             logger.error("Update process failed in worker: %s", exc)
-            self.status_signal.emit(f"Lỗi: {exc}")
-            self.finished_signal.emit(False, str(exc))
+            safe_msg = sanitize_error_for_user(exc)
+            self.status_signal.emit(t("update_dialog.status_error", error=safe_msg))
+            self.finished_signal.emit(False, safe_msg)
 
 
 class UpdateDialog(QDialog):
@@ -93,13 +98,27 @@ class UpdateDialog(QDialog):
         self.delivery_service = delivery_service
         self.update_manager = update_manager
         self.worker: Optional[UpdateWorker] = None
+        self._state: str = "idle"  # idle | success | error
 
-        self.setWindowTitle("Cập Nhật Phần Mềm SSBOM Manager")
-        self.setMinimumWidth(540)
-        self.setMinimumHeight(420)
+        self.setWindowTitle(t("update_dialog.title"))
         self.setModal(True)
 
         self._init_ui()
+        apply_smart_dialog_geometry(
+            self,
+            ideal_w=580,
+            ideal_h=460,
+            min_w=480,
+            min_h=380,
+            max_w_ratio=0.92,
+            max_h_ratio=0.86,
+            margin_bottom=20,
+        )
+        get_i18n().subscribe(self.retranslate_ui)
+
+    def showEvent(self, event: object) -> None:
+        super().showEvent(event)  # type: ignore[arg-type]
+        ensure_window_fits_screen(self, margin_bottom=20)
 
     @staticmethod
     def _palette(is_dark: bool) -> dict[str, str]:
@@ -136,36 +155,43 @@ class UpdateDialog(QDialog):
         card_layout.setContentsMargins(14, 12, 14, 12)
         card_layout.setSpacing(6)
 
-        title_lbl = QLabel("Có Phiên Bản Mới Sẵn Sàng!")
+        self.title_lbl = QLabel(t("update_dialog.header_ready"))
         title_font = QFont()
         title_font.setPointSize(12)
         title_font.setBold(True)
-        title_lbl.setFont(title_font)
-        title_lbl.setStyleSheet(f"color: {c['title']};")
-        card_layout.addWidget(title_lbl)
+        self.title_lbl.setFont(title_font)
+        self.title_lbl.setStyleSheet(f"color: {c['title']};")
+        card_layout.addWidget(self.title_lbl)
 
-        version_info = QLabel(
-            f"<b>Phiên bản hiện tại:</b> <span style='color: {c['muted']};'>v{self.current_version}</span> "
-            f"➔ <b>Phiên bản mới:</b> <span style='color: {c['new']};'>v{self.candidate.version}</span>"
+        self.version_info = QLabel(
+            t(
+                "update_dialog.version_compare",
+                muted_color=c["muted"],
+                current_version=self.current_version,
+                new_color=c["new"],
+                new_version=self.candidate.version,
+            )
         )
-        version_info.setTextFormat(Qt.TextFormat.RichText)
-        card_layout.addWidget(version_info)
+        self.version_info.setTextFormat(Qt.TextFormat.RichText)
+        card_layout.addWidget(self.version_info)
 
         size_mb = self.candidate.package_size / (1024 * 1024)
-        meta_info = QLabel(f"Dung lượng gói: {size_mb:.2f} MB | Chính sách: HASH_ONLY_LAN")
-        meta_info.setStyleSheet(f"color: {c['muted']}; font-size: 11px;")
-        card_layout.addWidget(meta_info)
+        self.meta_info = QLabel(
+            t("update_dialog.meta_info", size_mb=format_number(size_mb, decimals=2))
+        )
+        self.meta_info.setStyleSheet(f"color: {c['muted']}; font-size: 11px;")
+        card_layout.addWidget(self.meta_info)
 
         layout.addWidget(header_card)
 
         # Notes section
-        notes_lbl = QLabel("Nội dung thay đổi & ghi chú phát hành:")
-        notes_lbl.setStyleSheet(f"font-weight: bold; color: {c['text']};")
-        layout.addWidget(notes_lbl)
+        self.notes_lbl = QLabel(t("update_dialog.notes_label"))
+        self.notes_lbl.setStyleSheet(f"font-weight: bold; color: {c['text']};")
+        layout.addWidget(self.notes_lbl)
 
         self.notes_edit = QTextEdit()
         self.notes_edit.setReadOnly(True)
-        self.notes_edit.setPlainText(self.candidate.release_notes or "Không có ghi chú bổ sung.")
+        self.notes_edit.setPlainText(self.candidate.release_notes or t("update_dialog.no_notes"))
         self.notes_edit.setStyleSheet(
             f"QTextEdit {{ background-color: {c['edit_bg']}; color: {c['text']}; "
             f"border: 1px solid {c['border']}; border-radius: 4px; padding: 6px; }}"
@@ -181,7 +207,7 @@ class UpdateDialog(QDialog):
         layout.addWidget(self.progress_bar)
 
         # Status text
-        self.status_lbl = QLabel("Sẵn sàng tải xuống từ mạng nội bộ công ty.")
+        self.status_lbl = QLabel(t("update_dialog.status_ready_lan"))
         self.status_lbl.setStyleSheet(f"color: {c['muted']}; font-style: italic;")
         layout.addWidget(self.status_lbl)
 
@@ -189,12 +215,12 @@ class UpdateDialog(QDialog):
         btn_layout = QHBoxLayout()
         btn_layout.addStretch()
 
-        self.btn_cancel = QPushButton("Để sau")
+        self.btn_cancel = QPushButton(t("update_dialog.btn_later"))
         self.btn_cancel.setIcon(theme_mgr.get_styled_icon("x-circle"))
         self.btn_cancel.clicked.connect(self.reject)
         btn_layout.addWidget(self.btn_cancel)
 
-        self.btn_action = QPushButton("Tải & Cập Nhật Ngay")
+        self.btn_action = QPushButton(t("update_dialog.btn_update_now"))
         self.btn_action.setIcon(theme_mgr.get_styled_icon("download", color="#FFFFFF"))
         self.btn_action.setStyleSheet(
             "background-color: #0d6efd; color: white; font-weight: bold; padding: 6px 16px; border-radius: 4px;"
@@ -203,6 +229,37 @@ class UpdateDialog(QDialog):
         btn_layout.addWidget(self.btn_action)
 
         layout.addLayout(btn_layout)
+
+    def retranslate_ui(self, *_args: object) -> None:
+        """Refresh UI strings on runtime language change."""
+        c = self._colors
+        self.setWindowTitle(t("update_dialog.title"))
+        self.title_lbl.setText(t("update_dialog.header_ready"))
+        self.version_info.setText(
+            t(
+                "update_dialog.version_compare",
+                muted_color=c["muted"],
+                current_version=self.current_version,
+                new_color=c["new"],
+                new_version=self.candidate.version,
+            )
+        )
+        size_mb = self.candidate.package_size / (1024 * 1024)
+        self.meta_info.setText(
+            t("update_dialog.meta_info", size_mb=format_number(size_mb, decimals=2))
+        )
+        self.notes_lbl.setText(t("update_dialog.notes_label"))
+        if not self.candidate.release_notes:
+            self.notes_edit.setPlainText(t("update_dialog.no_notes"))
+        self.btn_cancel.setText(t("update_dialog.btn_later"))
+        if self._state == "success":
+            self.btn_action.setText(t("update_dialog.btn_restart_now"))
+        elif self._state == "error":
+            self.btn_action.setText(t("common.retry"))
+        else:
+            self.btn_action.setText(t("update_dialog.btn_update_now"))
+            if not self.progress_bar.isVisible():
+                self.status_lbl.setText(t("update_dialog.status_ready_lan"))
 
     def _start_update(self) -> None:
         """Start downloading and updating."""
@@ -236,10 +293,11 @@ class UpdateDialog(QDialog):
         self.btn_cancel.setEnabled(True)
         theme_mgr = get_theme_manager()
         if success:
+            self._state = "success"
             self.progress_bar.setValue(100)
             self.status_lbl.setText("✓ " + message)
             self.status_lbl.setStyleSheet(f"color: {self._colors['ok']}; font-weight: bold;")
-            self.btn_action.setText("Khởi Động Lại Ngay")
+            self.btn_action.setText(t("update_dialog.btn_restart_now"))
             self.btn_action.setIcon(theme_mgr.get_styled_icon("refresh", color="#FFFFFF"))
             self.btn_action.setEnabled(True)
             self.btn_action.setStyleSheet(
@@ -248,9 +306,10 @@ class UpdateDialog(QDialog):
             self.btn_action.clicked.disconnect()
             self.btn_action.clicked.connect(self._restart_app)
         else:
+            self._state = "error"
             self.status_lbl.setText("✗ " + message)
             self.status_lbl.setStyleSheet(f"color: {self._colors['err']}; font-weight: bold;")
-            self.btn_action.setText("Thử lại")
+            self.btn_action.setText(t("common.retry"))
             self.btn_action.setIcon(theme_mgr.get_styled_icon("rotate-ccw", color="#FFFFFF"))
             self.btn_action.setEnabled(True)
             self.btn_action.clicked.disconnect()
@@ -258,7 +317,7 @@ class UpdateDialog(QDialog):
 
     def _restart_app(self) -> None:
         """Trigger application restart via SSBOM_Launcher."""
-        logger.info("Đang khởi động lại ứng dụng SSBOM sau cập nhật...")
+        logger.info("Restarting SSBOM application after update...")
         install_root = self.update_manager.install_root
 
         # Check for SSBOM_Launcher.exe or SSBOM_Launcher.bat

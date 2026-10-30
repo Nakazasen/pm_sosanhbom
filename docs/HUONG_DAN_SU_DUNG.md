@@ -1,8 +1,41 @@
-# Hướng dẫn sử dụng SSBOM Manager (v1.0.7)
+# Hướng dẫn sử dụng SSBOM Manager (v1.1.4)
 
-Tài liệu này mô tả phần mềm theo một lần chạy thật cho mã máy **110C3M3AK0** (Model Virgo). Ảnh chụp được lấy trực tiếp từ phần mềm trong lần chạy đó. Ảnh chụp trên v1.0.6 có thanh trạng thái ghi v1.0.6; thao tác và giao diện của các bước này không đổi ở v1.0.7.
+Tài liệu này mô tả phần mềm theo một lần chạy thật cho mã máy **110C3M3AK0** (Model Virgo). Ảnh chụp được lấy trực tiếp từ phần mềm trong lần chạy đó. Ảnh chụp trên v1.0.6 có thanh trạng thái ghi v1.0.6; thao tác nghiệp vụ của các bước này giữ nguyên ở v1.1.0 (từ v1.1.0 bổ sung chuyển đổi ngôn ngữ tức thì Tiếng Việt / 日本語 / 中文 cho toàn bộ giao diện).
 
 Tài liệu có 3 ngôn ngữ (Tiếng Việt / 日本語 / 中文). Trong file HTML, dùng nút chuyển ngôn ngữ ở đầu trang và **menu bên trái** để nhảy tới từng mục.
+
+## Điểm mới trong phiên bản v1.1.4 (và v1.1.3 / v1.1.2 / v1.1.0)
+
+- **Lưu Trạng Thái & Tiếp Tục Dự Án BOM Đang Làm Dở (`Project Resume & Disk-Truth Recovery` - v1.1.4 - Mới):**
+  - **Tự động lưu trạng thái dự án trên ổ đĩa (`.ssbom_project.json`):** Tự động ghi nhận tiến độ của từng mã máy (ví dụ `110C103NL0`), trạng thái nguồn BOM (`PLM`, `SAP R3`), số lượng file phụ trách hoàn thành (`CTTT!Q2 = OK`), dữ liệu đã tổng hợp (`phutrach/`) và bước đang làm dở (`Bước 1..4`).
+  - **Thanh thông báo thông minh (`Auto-Resume Banner`) tại Bước 1.1:** Khi mở lại phần mềm vào ngày hôm sau, hệ thống tự động nhận diện dự án đang làm dở trên ổ đĩa và hiển thị thanh thông báo màu xanh kèm nút **`Tiếp tục tại Bước 3: Theo dõi & Tổng hợp CTTT ➔`** để nhảy thẳng tới Bước 3 chỉ với 1 cú nhấp chuột mà không cần làm lại Bước 1 và Bước 2.
+  - **Hộp thoại `📂 Mở Dự Án Đang Làm Dở...`:** Cho phép tìm kiếm, xem bảng tổng hợp tiến độ tất cả các dự án mã máy đã khởi tạo trên ổ đĩa (kể cả trong các thư mục phân cấp `<Model>\<Giai_đoạn>\<YYYY.MM>\<Mã_máy>`) hoặc duyệt chọn thư mục bất kỳ để mở thẳng vào Bước 2, Bước 3 hoặc Bước 4.
+  - **Bảo vệ an toàn dữ liệu thành viên (`Fail-Safe Overwrite Guard`):** Tự động mở khóa thanh điều hướng `3. Theo dõi tổng hợp file của phụ trách`, nút tắt `Kiểm tra tiến độ CTTT`, và ngăn chặn việc tạo lại / ghi đè nhầm file `.xlsm` của thành viên khi bấm `Tiếp tục sang Bước tiếp theo` đối với dự án đã tồn tại trên ổ đĩa.
+
+- **Nâng cấp UX/UI toàn diện, Bảng tương tác thông minh & Tự động đồng bộ Phân công (v1.1.3 - Mới):**
+  - **Kéo giãn tự do & Tự động căn vừa khít độ rộng cột (`Smart Auto-Fit`):** Toàn bộ 14 bảng và cây dữ liệu trong chương trình đều cho phép kéo giãn tự do mọi cột (`Interactive`), đúp chuột vào vạch chia cột trên thanh tiêu đề như Excel để tự căn vừa khít nội dung dài nhất, hoặc bấm chuột phải vào tiêu đề bảng để căn vừa khít 1 cột / tất cả các cột.
+  - **Tự động nhận diện `Loại Máy` & lọc `Phụ trách công đoạn` theo Mã máy:** Khi gõ hoặc dán Mã Máy tại Bảng 1.2, phần mềm tự động tra cứu Loại Máy, đồng bộ ô `1.1 Model máy` và lọc lại Bảng 1.3 theo đúng kỹ sư phụ trách dòng máy đó (hỗ trợ cả dự án 1 dòng máy và nhiều dòng máy cùng lúc); bổ sung nút `Tải lại phụ trách` trên thanh công cụ Bảng 1.3.
+  - **Tái cấu trúc bố cục chống khuất nút / đè nút trên màn hình nhỏ (1366×768) và DPI cao (125%–150%):** Khắc phục triệt để lỗi đè nút `"Chọn tệp"` trong hộp thoại Cập nhật Master BOM, lỗi đè nút trong hộp thoại Quản lý Model & Mã máy, và tách các thanh công cụ nhiều nút ở Bước 1, Bước 2, Bước 4, màn hình Thành viên, Tải BOM PLM/SAP thành bố cục 2–3 hàng rõ ràng.
+  - **Đồng bộ Giao diện Tối (`Dark Mode - Ctrl+T`) & biểu tượng Vector SVG:** Đồng bộ màu nền và độ tương phản chữ của chế độ Tối trên tất cả các hộp thoại và khung xem trước email; loại bỏ emoji trùng lặp trên các nút đã có icon SVG và tối ưu hóa quản lý bộ nhớ đa ngôn ngữ (`WeakMethod`).
+- **Kết nối SAP R3 Liên Xưởng (VN / CN / JP) & Gửi Nhật ký Chẩn đoán Lỗi Tập trung (v1.1.2):**
+  - Tự động tải SAP R3 (CS12) cho cả xưởng Việt Nam (`KDTVN - Plant 2200`) và Trung Quốc (`KDTCN - Plant 2100`), tự động kết nối trực tiếp vào Message Server P1J và chuyển đổi dự phòng mã nhà máy (`2200 ↔ 2100 ↔ 2101`).
+  - Chuẩn hóa đường dẫn mạng LAN xuyên quốc gia (`\\fstvn01.kdtvn.local\...`) và tích hợp nút **Gửi nhật ký lỗi** (`error_logs`) lên máy chủ LAN chỉ với 1 cú nhấp chuột.
+
+- **Phủ Đa ngôn ngữ toàn diện (Tiếng Việt / 日本語 / 中文) & Chuyển đổi tức thì tại Runtime (v1.1.0 - Mới):**
+  - Toàn bộ giao diện phần mềm (1.363 khóa dịch đồng bộ 1-1 giữa `locales/vi.json`, `locales/ja.json`, `locales/zh.json`) hỗ trợ chuyển đổi tức thì giữa **Tiếng Việt (`vi`)**, **Tiếng Nhật (`日本語 - ja`)** và **Tiếng Trung Giản thể (`中文 - zh`)** ngay khi đang mở mà không cần khởi động lại ứng dụng.
+  - Có thể đổi ngôn ngữ nhanh từ **menu chọn ngôn ngữ trên thanh công cụ**, menu **Ngôn ngữ (Language)** trên thanh menu chính, hoặc trong **Cấu hình hệ thống → Giao diện (UI Theme)**. Lựa chọn ngôn ngữ được tự động lưu vào `config/settings.json` cho các lần mở tiếp theo.
+  - Dịch đầy đủ tất cả màn hình Trưởng nhóm (Wizard 4 bước), Thành viên công đoạn, các hộp thoại Tải BOM PLM/SAP, Quản lý Bộ lọc BOM, Cập nhật BOM mới, Quản lý Nhân sự, Kế hoạch PCD, tiêu đề bảng và toàn bộ hộp thoại thông báo/xác nhận (`QMessageBox`) cùng các nút chuẩn (`OK`/`Cancel`/`Yes`/`No`/`Retry`).
+  - Tự động hiển thị định dạng ngày tháng và số thập phân theo chuẩn ngôn ngữ đang chọn (`dd/MM/yyyy` cho Tiếng Việt; `yyyy年MM月dd日` cho Tiếng Nhật và Tiếng Trung) ở lớp hiển thị mà không làm thay đổi định dạng dữ liệu trao đổi với SAP/Teamcenter/Excel.
+  - Chuẩn hóa thông báo lỗi an toàn cho người dùng cuối (ẩn stacktrace kỹ thuật vào file log, chỉ hiển thị thông điệp đã dịch kèm mã lỗi `[Mã lỗi: ...]`).
+
+- **Tối ưu hóa & sửa lỗi tải PLM Teamcenter (TC24):**
+  - **v1.0.9 (Mới):** Khắc phục triệt để lỗi thất bại khi tải hàng loạt các mã BOM siêu nặng (trên 6,000 dòng như dòng máy Iris2024 `110C2MTTW0`, `110C2M4US0`): mỗi mã máy được chạy trong một phiên trình duyệt Edge cô lập để tránh tràn bộ nhớ Chromium và nghẽn DOM; chặn lỗi định tuyến nhầm vào tab `KDC` thay vì tab `Content` trên TC24; chống lỗi `StaleElementReferenceException` khi Angular render động; đóng sạch bảng lệnh Export và giải phóng triệt để kết nối COM của SAP R3 sau khi tải.
+  - **v1.0.8:** Bỏ thao tác `Select All` (Bước 7 trên bảng ảo TC24) gây lỗi crash JavaScript (`Cannot read properties of null (reading type)`) và đơ giao diện. Phần mềm xuất trực tiếp từ nút gốc cây BOM (Root Assembly), xuất toàn bộ cấu trúc linh kiện (ví dụ 1,715 dòng chỉ trong khoảng 88 giây).
+- **Hỗ trợ mã máy Prototype / DMT / PMT & đồng bộ Model Leo:**
+  - Nâng cấp bộ nhận diện mã máy và mã linh kiện (regex) để hỗ trợ các mã thử nghiệm như `T10C172US0`, `P10...`.
+  - Tự động đồng bộ danh mục dòng máy **Leo** (dải mã `0C17..0C2F`) từ file từ điển trên mạng LAN, giúp tự động nhận diện dòng máy và áp dụng đúng bộ lọc `BolocBom`.
+- **Bảo toàn Macro & Công thức khi cập nhật BOM:** Giữ nguyên toàn bộ VBA macro (`vbaProject.bin`), công thức và cấu trúc file `.xlsm` khi chạy chức năng Cập nhật BOM mới (PLM & R3).
+- **Hoàn thiện giao diện & độ ổn định:** Cải thiện độ tương phản chữ của Giao diện Tối (Dark Theme) trên các bước và hộp thoại; sửa phím tắt mở Cấu hình hệ thống (`Ctrl+,`); bổ sung cơ chế bắt lỗi tự động (Crash Handler) và tự động căn chỉnh kích thước cửa sổ theo độ phân giải màn hình.
 
 ## 1. Cài đặt và cập nhật phần mềm
 
@@ -11,10 +44,10 @@ Tài liệu có 3 ngôn ngữ (Tiếng Việt / 日本語 / 中文). Trong file 
 Chạy file cài đặt tại:
 
 ```
-\\fstvn01.kdtvn.local\Data\00_KDTVN Common(KDTVN共通)\⑤Production Engineering(製造技術)\Hang muc can luu\Vinh\Pm_sosanhBOM\SSBOM_Manager_Setup_1.0.8.exe
+\\fstvn01.kdtvn.local\Data\00_KDTVN Common(KDTVN共通)\⑤Production Engineering(製造技術)\Hang muc can luu\Vinh\Pm_sosanhBOM\SSBOM_Manager_Setup_1.1.4.exe
 ```
 
-Cài xong, mở phần mềm. Số phiên bản hiển thị ở góc dưới bên phải (v1.0.8).
+Cài xong, mở phần mềm. Số phiên bản hiển thị ở góc dưới bên phải (v1.1.4).
 
 ### 1.2 Cập nhật phiên bản mới qua mạng LAN
 
@@ -46,9 +79,14 @@ Cửa sổ chính có thanh công cụ phía trên và 2 màn hình: "Trưởng 
 
 Các nút trên thanh công cụ: "Tải BOM (PLM/SAP)", "Quản lý Bộ lọc BOM PLM", "Áp dụng bộ lọc cho file có sẵn", "Cập nhật BOM mới (PLM & R3)", "Quản lý Trưởng nhóm", "Nhập liệu Thành viên", "Giao diện: Sáng [Ctrl+T]".
 
-### 3.1 Giao diện Sáng và Tối
+### 3.1 Giao diện Sáng/Tối và Chuyển đổi Ngôn ngữ (Tiếng Việt / 日本語 / 中文)
 
-Bấm nút "Giao diện" trên thanh công cụ hoặc `Ctrl+T` để đổi giữa Sáng và Tối. Cũng có thể chọn trong "Cấu hình hệ thống", tab "Giao diện (UI Theme)". Đổi có hiệu lực ngay, không cần mở lại phần mềm.
+- **Đổi Giao diện Sáng / Tối:** Bấm nút "Giao diện" trên thanh công cụ hoặc `Ctrl+T` để đổi giữa Sáng và Tối. Cũng có thể chọn trong "Cấu hình hệ thống", tab "Giao diện (UI Theme)".
+- **Đổi Ngôn ngữ hiển thị (`Tiếng Việt` / `日本語` / `中文`):** Chọn ngôn ngữ trực tiếp tại ô chọn ngôn ngữ trên thanh công cụ góc phải, hoặc vào menu **Ngôn ngữ (Language)**, hoặc trong **Cấu hình hệ thống → Giao diện (UI Theme)**. Toàn bộ cửa sổ chính, các tab, bảng dữ liệu và các hộp thoại đang mở sẽ cập nhật ngôn ngữ ngay lập tức mà không cần khởi động lại phần mềm.
+
+![Giao diện Tiếng Nhật (日本語)](images/g28_i18n_ja.png)
+
+![Giao diện Tiếng Trung Giản thể (中文)](images/g29_i18n_zh.png)
 
 ![Giao diện Tối, màn hình Lập Dự Án](images/g25_dark_step1.png)
 
@@ -101,6 +139,11 @@ Phần mềm báo:
 
 Kết quả trong thư mục `Virgo\110C3M3AK0\`: 9 file `<tài khoản>.xlsm` (Chien_mecha1.2, Duong_mecha1.2, Hung_mecha1.1, Ly_mecha1.2, Nhung_mecha1.2, Thai_mecha1.2, Thuong_mecha1.2, Tu_mecha1.2, VietE_mecha1.2). Các file này được sao từ `formnguoidung.xlsm`.
 
+**Tiếp tục dự án đang làm dở vào ngày hôm sau (v1.1.4):** Khi dừng công việc giữa chừng (ví dụ ở Bước 3 chờ phụ trách nộp file cho mã `110C103NL0`) và mở lại phần mềm vào hôm sau, Trưởng nhóm có thể tiếp tục ngay mà không phải làm lại Bước 1 & Bước 2 bằng 1 trong 3 cách:
+- Bấm nút **`Tiếp tục tại Bước 3: Theo dõi & Tổng hợp CTTT ➔`** trên thanh thông báo màu xanh tại mục 1.1.
+- Bấm nút **`📂 Mở Dự Án Đang Làm Dở...`** tại mục 1.1 để chọn dự án bất kỳ trên ổ đĩa và nhảy thẳng tới bước mong muốn.
+- Hoặc bấm trực tiếp vào tab **`3. Theo dõi tổng hợp file của phụ trách`** / nút **`Kiểm tra tiến độ CTTT`** ở góc trên bên phải.
+
 ### 4.2 Quản lý Model và Mã máy
 
 Bấm "Quản lý Model & Mã máy..." ở mục 1.1. Hộp thoại gồm 3 phần: chọn Model và giai đoạn sản xuất; danh sách mã máy 4 ký tự đã đăng ký của Model (ví dụ Virgo có 10 mã); nhóm email phụ trách các phòng ban (To, CC1, CC2...). Các nút: "Tạo Model Mới", "Tải lại Excel", "+ Bổ sung mã vào Model", "Lưu Nhóm Mail Vào Từ Điển", "Đưa Danh Sách Mã Này Vào Bảng 1.2", "Chọn Model Này".
@@ -149,10 +192,10 @@ Bấm "Tải BOM Tự Động (PLM TC24 / SAP R3)" ở Bước 2, hoặc nút "T
 
 Các thành phần:
 
-- "Dòng máy / Model": mặc định "Tự động nhận diện theo mã BOM".
+- "Dòng máy / Model": mặc định "Tự động nhận diện theo mã BOM" (từ v1.0.8 hỗ trợ cả các mã máy Prototype / DMT / PMT như `T10C172US0`, `P10...` và tự động nhận diện dòng máy Leo cho dải mã `0C17..0C2F`).
 - Ô chọn "Tự động áp dụng Bộ lọc BOM (BolocBom) theo từng loại máy ngay sau khi tải".
 - "Quét Nạp mã...", "Dán từ Clipboard", "Xóa hết": nhập danh sách mã. Khi thư mục máy đã có mã, phần mềm gợi ý "Tìm thấy 1 mã BOM trong thư mục Virgo" kèm nút "Nạp tất cả (1)" và "Chi tiết...".
-- Tab "Siemens Teamcenter (TC24)": tài khoản tải TC24 và "Tự động chuẩn hóa 14 cột tiêu chuẩn" cho PLM.
+- Tab "Siemens Teamcenter (TC24)": tài khoản tải TC24 và "Tự động chuẩn hóa 14 cột tiêu chuẩn" cho PLM. Ở v1.0.9, quy trình tải TC24 xuất trực tiếp từ nút gốc cây BOM (Root Assembly), bỏ thao tác `Select All` gây đơ bảng ảo, và tự động cô lập phiên trình duyệt Edge cho từng mã khi tải hàng loạt các BOM nặng (>6,000 dòng).
 - Tab "SAP R3": "Mã nhà máy (Plant)", "BOM Usage", "Alternative (Alt)", "Ngày hiệu lực".
 - Thanh dưới: "Tải đồng thời cả PLM & SAP R3", "Chỉ tải BOM PLM (TC24)", "Chỉ tải BOM SAP R3", "Đóng".
 
@@ -361,5 +404,5 @@ Tab 4 mục "4.2 Quản lý Danh Mục Master List JIG & Đánh Giá 4M (KTSX)" 
 ## 6. Ghi chú
 
 - Màn hình Thành Viên: sau Self-Check, cột "Kết Quả So Sánh" có thể hiện NG ở những dòng số lượng PLM và R3 bằng nhau. Chưa xác định nguyên nhân; nếu gặp, báo lại cho người phụ trách phần mềm.
-- Giao diện Tối: các tab bước chưa chọn trong màn hình Trưởng Nhóm hiện nền sáng, chữ xám. Vẫn đọc được nhưng khác với phần còn lại của giao diện Tối.
+- Giao diện Tối: ở v1.0.8 đã cải thiện độ tương phản và độ rõ của chữ trên các bước và hộp thoại; riêng các tab bước chưa chọn trong màn hình Trưởng Nhóm trong ảnh chụp trước đó hiện nền sáng, chữ xám.
 - Với "Chế độ Thử nghiệm" bật, thư gửi đi bị chuyển tới người kiểm thử. Kiểm tra trong "Cấu hình hệ thống" → tab "Email Mẫu Form" trước khi dùng chính thức.

@@ -323,12 +323,13 @@ class TestThemeTogglePersistence:
         assert updated_data["tc14"]["username"] == "test_pe"
         assert updated_data["sap"]["plant"] == "2200"
 
-    def test_hot_reload_applies_stylesheet(self, qapp: QApplication) -> None:
+    def test_hot_reload_applies_stylesheet(self, qapp: QApplication, tmp_path: Path) -> None:
         """Verify set_theme with apply_stylesheet=True sets QApplication stylesheet."""
-        tm = ThemeManager(apply_stylesheet=False)
-        tm.set_theme("dark", apply_stylesheet=True)
+        tm = ThemeManager(config_path=tmp_path / "settings.json", apply_stylesheet=False)
+        tm.set_theme("dark", save_preference=False, apply_stylesheet=True)
         assert len(qapp.styleSheet()) > 0
         assert "Industrial Dark Mode" in qapp.styleSheet()
+        tm.set_theme("light", save_preference=False, apply_stylesheet=True)
 
     def test_system_theme_mocking(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Verify detect_system_theme accurately responds to Windows registry states."""

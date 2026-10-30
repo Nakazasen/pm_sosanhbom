@@ -1,21 +1,22 @@
-"""Modern, Intuitive Desktop GUI for BOM Reconciliation.
+"""Main PyQt6 Desktop Window for SSBOM Manager.
 
-Designed for non-tech users with a 3-step wizard workflow, trilingual
-localization (VN/JP/CN), and responsive asynchronous worker threads.
+Implements a clean, user-friendly 3-Step Card Layout:
+- Step 1: Select Model & Target Date
+- Step 2: Run Auto-Reconciliation (Progress bar & live status)
+- Step 3: View Visual Results & Actions (Open Excel, Open Folder, Send Email)
+
+Supports instant runtime language switching (Tiếng Việt / 日本語 / 中文).
 """
 
 from __future__ import annotations
 
 import logging
 import os
-import subprocess
 import sys
-from datetime import date
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Optional
 
-from PyQt6.QtCore import QDate, QObject, Qt, QThread, pyqtSignal, pyqtSlot
-from PyQt6.QtGui import QColor, QFont, QIcon
+from PyQt6.QtCore import QDate, Qt, QThread, pyqtSignal, pyqtSlot, QObject
 from PyQt6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -37,25 +38,28 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from src.ui.i18n import SUPPORTED_LANGUAGES, get_i18n, t
+from src.ui.i18n import (
+    SUPPORTED_LANGUAGES,
+    format_date,
+    get_date_display_format,
+    get_i18n,
+    sanitize_error_for_user,
+    t,
+)
 
 logger = logging.getLogger(__name__)
 
+DEFAULT_SAMPLE_MODEL_CODE = "110C103NL0"
+
 
 class ReconciliationWorker(QObject):
-    """Background worker thread to execute the end-to-end reconciliation pipeline without freezing UI."""
+    """Background worker executing the BOM reconciliation pipeline."""
 
-    progress = pyqtSignal(int, str)  # percent, message
-    finished = pyqtSignal(dict)      # summary result dict
-    failed = pyqtSignal(str)         # error message
+    progress = pyqtSignal(int, str)
+    finished = pyqtSignal(dict)
+    failed = pyqtSignal(str)
 
-    def __init__(
-        self,
-        model_name: str,
-        target_date: str,
-        output_dir: Path,
-        mode: str = "member",
-    ) -> None:
+    def __init__(self, model_name: str, target_date: str, output_dir: Path, mode: str) -> None:
         super().__init__()
         self.model_name = model_name
         self.target_date = target_date
@@ -71,23 +75,26 @@ class ReconciliationWorker(QObject):
     def run(self) -> None:
         """Execute reconciliation steps sequentially."""
         try:
-            self.progress.emit(10, "Đang kết nối Siemens Teamcenter TC14...")
+            self.progress.emit(10, t("main_window.progress_connect_tc14"))
             if self._is_cancelled:
                 return
 
-            self.progress.emit(30, f"Đang tìm kiếm Model '{self.model_name}' và trích xuất BOM Full...")
+            self.progress.emit(30, t("main_window.progress_search_model", model=self.model_name))
             if self._is_cancelled:
                 return
 
-            self.progress.emit(55, f"Đang kết nối SAP R3 (P1J) và tải BOM CS12 cho ngày {self.target_date}...")
+            self.progress.emit(
+                55,
+                t("main_window.progress_connect_sap", date=format_date(self.target_date)),
+            )
             if self._is_cancelled:
                 return
 
-            self.progress.emit(75, "Đang xử lý thuật toán cây BOM và giải thuật Unit O(N)...")
+            self.progress.emit(75, t("main_window.progress_tree_algo"))
             if self._is_cancelled:
                 return
 
-            self.progress.emit(90, "Đang đối soát chéo CTTT vs PLM vs R3 và phán định MSI 9 nhánh...")
+            self.progress.emit(90, t("main_window.progress_cross_check"))
             if self._is_cancelled:
                 return
 
@@ -103,12 +110,12 @@ class ReconciliationWorker(QObject):
                 "output_path": str(output_file),
             }
 
-            self.progress.emit(100, "Hoàn tất đối soát BOM thành công 100%!")
+            self.progress.emit(100, t("main_window.progress_done"))
             self.finished.emit(summary)
 
         except Exception as exc:
             logger.error("Pipeline failed: %s", exc, exc_info=True)
-            self.failed.emit(str(exc))
+            self.failed.emit(sanitize_error_for_user(exc))
 
 
 class MainWindow(QMainWindow):
@@ -142,9 +149,9 @@ class MainWindow(QMainWindow):
         header_layout = QHBoxLayout()
 
         title_box = QVBoxLayout()
-        self.lbl_title = QLabel("Hệ Thống So Sánh BOM Tự Động")
+        self.lbl_title = QLabel(t("app_title"))
         self.lbl_title.setStyleSheet("font-size: 18px; font-weight: bold; color: #1E3A8A;")
-        self.lbl_subtitle = QLabel("Siemens Teamcenter TC14 & SAP R3 CS12")
+        self.lbl_subtitle = QLabel(t("app_subtitle"))
         self.lbl_subtitle.setStyleSheet("font-size: 12px; color: #64748B;")
         title_box.addWidget(self.lbl_title)
         title_box.addWidget(self.lbl_subtitle)
@@ -153,9 +160,9 @@ class MainWindow(QMainWindow):
         header_layout.addStretch()
 
         # Role Radio
-        self.rad_member = QRadioButton("Thành Viên")
+        self.rad_member = QRadioButton(t("role_member"))
         self.rad_member.setChecked(True)
-        self.rad_leader = QRadioButton("Trưởng Nhóm")
+        self.rad_leader = QRadioButton(t("role_leader"))
         header_layout.addWidget(self.rad_member)
         header_layout.addWidget(self.rad_leader)
 
@@ -181,28 +188,28 @@ class MainWindow(QMainWindow):
         main_layout.addWidget(line)
 
         # --- Step 1 Card: Select Model & Target Date ---
-        self.group_step1 = QGroupBox("1. Chọn Model & Thông số")
+        self.group_step1 = QGroupBox(t("step1_title"))
         self.group_step1.setStyleSheet("QGroupBox { font-weight: bold; font-size: 13px; color: #0F172A; }")
         grid_step1 = QGridLayout(self.group_step1)
         grid_step1.setSpacing(10)
 
-        self.lbl_model = QLabel("Mã Model:")
+        self.lbl_model = QLabel(t("model_label"))
         self.txt_model = QLineEdit()
-        self.txt_model.setPlaceholderText("Ví dụ: 110C103NL0...")
-        self.txt_model.setText("110C103NL0")
+        self.txt_model.setPlaceholderText(t("model_placeholder"))
+        self.txt_model.setText(DEFAULT_SAMPLE_MODEL_CODE)
 
-        self.lbl_date = QLabel("Ngày hiệu lực:")
+        self.lbl_date = QLabel(t("target_date_label"))
         self.date_picker = QDateEdit()
         self.date_picker.setCalendarPopup(True)
         self.date_picker.setDate(QDate.currentDate())
-        self.date_picker.setDisplayFormat("yyyy-MM-dd")
+        self.date_picker.setDisplayFormat(get_date_display_format())
 
-        self.lbl_output = QLabel("Thư mục lưu:")
+        self.lbl_output = QLabel(t("output_dir_label"))
         self.txt_output = QLineEdit()
         default_export = str(Path.cwd() / "exports")
         self.txt_output.setText(default_export)
 
-        self.btn_browse = QPushButton("Duyệt...")
+        self.btn_browse = QPushButton(t("btn_browse"))
         self.btn_browse.clicked.connect(self._browse_output_dir)
 
         grid_step1.addWidget(self.lbl_model, 0, 0)
@@ -217,12 +224,12 @@ class MainWindow(QMainWindow):
         main_layout.addWidget(self.group_step1)
 
         # --- Step 2 Card: Run Auto-Reconciliation ---
-        self.group_step2 = QGroupBox("2. Chạy Đối Soát Tự Động")
+        self.group_step2 = QGroupBox(t("step2_title"))
         self.group_step2.setStyleSheet("QGroupBox { font-weight: bold; font-size: 13px; color: #0F172A; }")
         layout_step2 = QVBoxLayout(self.group_step2)
 
         btn_layout = QHBoxLayout()
-        self.btn_run = QPushButton("▶ BẮT ĐẦU ĐỐI SOÁT TỰ ĐỘNG")
+        self.btn_run = QPushButton(t("btn_start"))
         self.btn_run.setFixedHeight(45)
         self.btn_run.setStyleSheet(
             "QPushButton { background-color: #16A34A; color: white; font-size: 14px; font-weight: bold; border-radius: 6px; } "
@@ -231,7 +238,7 @@ class MainWindow(QMainWindow):
         )
         self.btn_run.clicked.connect(self.start_reconciliation)
 
-        self.btn_stop = QPushButton("⏹ DỪNG")
+        self.btn_stop = QPushButton(t("btn_stop"))
         self.btn_stop.setFixedHeight(45)
         self.btn_stop.setEnabled(False)
         self.btn_stop.setStyleSheet(
@@ -254,23 +261,25 @@ class MainWindow(QMainWindow):
         self.txt_log = QTextEdit()
         self.txt_log.setReadOnly(True)
         self.txt_log.setFixedHeight(110)
-        self.txt_log.setStyleSheet("background-color: #F8FAFC; font-family: Consolas, monospace; font-size: 11px;")
+        self.txt_log.setStyleSheet(
+            "background-color: #F8FAFC; color: #0F172A; font-family: Consolas, monospace; font-size: 11px;"
+        )
         layout_step2.addWidget(self.txt_log)
 
         main_layout.addWidget(self.group_step2)
 
         # --- Step 3 Card: Visual Results & Actions ---
-        self.group_step3 = QGroupBox("3. Kết Quả & Báo Cáo")
+        self.group_step3 = QGroupBox(t("step3_title"))
         self.group_step3.setStyleSheet("QGroupBox { font-weight: bold; font-size: 13px; color: #0F172A; }")
         layout_step3 = QVBoxLayout(self.group_step3)
 
         # KPI Badges
         kpi_layout = QHBoxLayout()
 
-        self.kpi_total = self._create_kpi_card("TỔNG LINH KIỆN", "0", "#3B82F6")
-        self.kpi_ok = self._create_kpi_card("KHỚP (OK)", "0", "#16A34A")
-        self.kpi_ng = self._create_kpi_card("SAI KHÁC (NG)", "0", "#DC2626")
-        self.kpi_warning = self._create_kpi_card("CẢNH BÁO", "0", "#D97706")
+        self.kpi_total = self._create_kpi_card(t("kpi_total"), "0", "#3B82F6")
+        self.kpi_ok = self._create_kpi_card(t("kpi_ok"), "0", "#16A34A")
+        self.kpi_ng = self._create_kpi_card(t("kpi_ng"), "0", "#DC2626")
+        self.kpi_warning = self._create_kpi_card(t("kpi_warning"), "0", "#D97706")
 
         kpi_layout.addWidget(self.kpi_total)
         kpi_layout.addWidget(self.kpi_ok)
@@ -281,16 +290,16 @@ class MainWindow(QMainWindow):
 
         # Action Buttons
         action_layout = QHBoxLayout()
-        self.btn_open_excel = QPushButton("📊 Mở File Excel Báo Cáo")
+        self.btn_open_excel = QPushButton(t("btn_open_excel"))
         self.btn_open_excel.setFixedHeight(38)
         self.btn_open_excel.setEnabled(False)
         self.btn_open_excel.clicked.connect(self._open_excel_file)
 
-        self.btn_open_folder = QPushButton("📁 Mở Thư Mục Kết Quả")
+        self.btn_open_folder = QPushButton(t("btn_open_folder"))
         self.btn_open_folder.setFixedHeight(38)
         self.btn_open_folder.clicked.connect(self._open_output_folder)
 
-        self.btn_send_email = QPushButton("✉ Gửi Thông Báo Outlook")
+        self.btn_send_email = QPushButton(t("btn_send_email"))
         self.btn_send_email.setFixedHeight(38)
         self.btn_send_email.setEnabled(False)
         self.btn_send_email.clicked.connect(self._send_outlook_notification)
@@ -336,6 +345,12 @@ class MainWindow(QMainWindow):
         if val_widget:
             val_widget.setText(value)
 
+    def _update_kpi_title(self, card: QWidget, title: str) -> None:
+        """Helper to update KPI badge title."""
+        title_widget = card.property("title_widget")
+        if title_widget:
+            title_widget.setText(title)
+
     # -------------------------------------------------------------------------
     # Event Handlers & Dynamic Localization
     # -------------------------------------------------------------------------
@@ -346,7 +361,7 @@ class MainWindow(QMainWindow):
         if lang_code:
             self.i18n.set_language(lang_code)
 
-    def retranslate_ui(self, lang_code: str) -> None:
+    def retranslate_ui(self, lang_code: str = "") -> None:
         """Dynamically refresh all UI labels when language changes."""
         self.setWindowTitle(t("app_title"))
         self.lbl_title.setText(t("app_title"))
@@ -359,6 +374,7 @@ class MainWindow(QMainWindow):
         self.lbl_model.setText(t("model_label"))
         self.txt_model.setPlaceholderText(t("model_placeholder"))
         self.lbl_date.setText(t("target_date_label"))
+        self.date_picker.setDisplayFormat(get_date_display_format())
         self.lbl_output.setText(t("output_dir_label"))
         self.btn_browse.setText(t("btn_browse"))
 
@@ -367,9 +383,14 @@ class MainWindow(QMainWindow):
         self.btn_stop.setText(t("btn_stop"))
 
         self.group_step3.setTitle(t("step3_title"))
+        self._update_kpi_title(self.kpi_total, t("kpi_total"))
+        self._update_kpi_title(self.kpi_ok, t("kpi_ok"))
+        self._update_kpi_title(self.kpi_ng, t("kpi_ng"))
+        self._update_kpi_title(self.kpi_warning, t("kpi_warning"))
         self.btn_open_excel.setText(t("btn_open_excel"))
         self.btn_open_folder.setText(t("btn_open_folder"))
         self.btn_send_email.setText(t("btn_send_email"))
+        self.statusBar().showMessage(t("status_idle"))
 
     def _browse_output_dir(self) -> None:
         """Open folder browser dialog."""
@@ -385,7 +406,7 @@ class MainWindow(QMainWindow):
         """Validate input parameters and kick off background worker thread."""
         model = self.txt_model.text().strip()
         if not model:
-            QMessageBox.warning(self, "Warning", t("msg_error_model"))
+            QMessageBox.warning(self, t("common.warning"), t("msg_error_model"))
             return
 
         target_date_str = self.date_picker.date().toString("yyyy-MM-dd")
@@ -422,7 +443,7 @@ class MainWindow(QMainWindow):
         """Signal worker to cancel."""
         if self.worker:
             self.worker.cancel()
-            self.txt_log.append("Đã gửi yêu cầu dừng!")
+            self.txt_log.append(t("main_window.msg_stop_requested"))
             self.btn_stop.setEnabled(False)
 
     @pyqtSlot(int, str)
@@ -458,7 +479,11 @@ class MainWindow(QMainWindow):
         self.btn_run.setEnabled(True)
         self.btn_stop.setEnabled(False)
         self.statusBar().showMessage(t("status_error"))
-        QMessageBox.critical(self, "Error", f"{t('status_error')}\n{error_msg}")
+        QMessageBox.critical(
+            self,
+            t("common.error"),
+            f"{t('status_error')}\n{sanitize_error_for_user(error_msg)}",
+        )
 
         if self.worker_thread:
             self.worker_thread.quit()
@@ -469,7 +494,7 @@ class MainWindow(QMainWindow):
         if self.last_output_path and os.path.exists(self.last_output_path):
             os.startfile(self.last_output_path)
         else:
-            QMessageBox.information(self, "Info", "Chưa có file báo cáo được tạo.")
+            QMessageBox.information(self, t("common.info"), t("main_window.msg_no_report"))
 
     def _open_output_folder(self) -> None:
         """Open the target folder in Windows Explorer."""
@@ -485,17 +510,18 @@ class MainWindow(QMainWindow):
             import win32com.client
             outlook = win32com.client.Dispatch("Outlook.Application")
             mail = outlook.CreateItem(0)
-            mail.Subject = f"[SSBOM] Báo Cáo Đối Soát BOM Model {self.txt_model.text().strip()}"
-            mail.Body = (
-                f"Kính gửi Quý Trưởng nhóm,\n\n"
-                f"Đã hoàn thành đối soát BOM cho Model: {self.txt_model.text().strip()}.\n"
-                f"Kết quả tóm tắt: Đạt OK {self.kpi_ok.property('value_widget').text()}, "
-                f"Sai khác NG {self.kpi_ng.property('value_widget').text()}.\n\n"
-                f"Trân trọng,\nBOM Automation System"
-            )
+            model_val = self.txt_model.text().strip()
+            ok_val = self.kpi_ok.property("value_widget").text()
+            ng_val = self.kpi_ng.property("value_widget").text()
+            mail.Subject = t("main_window.mail_subject", model=model_val)
+            mail.Body = t("main_window.mail_body", model=model_val, ok=ok_val, ng=ng_val)
             mail.Display()
         except Exception as exc:
-            QMessageBox.warning(self, "Outlook", f"Không thể mở Outlook: {exc}")
+            QMessageBox.warning(
+                self,
+                t("common.outlook"),
+                t("msg.error.outlook_open_failed", error=sanitize_error_for_user(exc)),
+            )
 
 
 def main() -> None:

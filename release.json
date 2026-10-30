@@ -1,9 +1,9 @@
 {
   "schema": 1,
   "id": "SSBOM_Manager",
-  "version": "1.0.8",
+  "version": "1.1.4",
   "channel": "stable",
   "database_schema": 1,
   "policy": "HASH_ONLY_LAN",
-  "notes": "SSBOM v1.0.8\n\nTối ưu hóa & Sửa lỗi tải PLM Teamcenter 2412:\n• Tối ưu hóa tải BOM theo tài liệu hướng dẫn kỹ thuật (Slide 4): Bỏ thao tác 'Select All' (Bước 7) gây lỗi crash JavaScript 'Cannot read properties of null (reading type)' và đơ lag giao diện bảng ảo. Xuất trực tiếp từ nút gốc cây BOM (Root Assembly), xuất tức thì toàn bộ 100% cấu trúc linh kiện (1,715 dòng) chỉ trong 88 giây.\n• Hỗ trợ tải các mã máy Prototype / DMT / PMT (ví dụ T10C172US0, P10...): Nâng cấp bộ nhận diện regex mã máy và linh kiện để tự động nhận dạng chính xác.\n• Tự động đồng bộ danh mục dòng máy 'Leo' (cho dải mã 0C17..0C2F) từ file tổng hợp mạng LAN, đảm bảo bộ lọc BolocBom hoạt động chính xác.\n• Sửa phím tắt và hoàn thiện giao diện cài đặt (SettingsDialog)."
+  "notes": "SSBOM v1.1.4\n\nLưu Trạng Thái & Tiếp Tục Dự Án BOM Đang Làm Dở (Project Resume & Disk-Truth Recovery) + Nâng cấp UX/UI toàn diện:\n• Tự động lưu và khôi phục trạng thái dự án trên ổ đĩa (.ssbom_project.json): ghi nhận tiến độ từng mã máy (PLM, SAP R3, số file phụ trách CTTT!Q2 = OK, dữ liệu tổng hợp phutrach/ và bước đang làm dở).\n• Thanh thông báo thông minh (Auto-Resume Banner) tại Bước 1.1: tự động nhận diện dự án đang làm dở khi mở lại phần mềm và cho phép nhảy thẳng tới Bước 3 (Theo dõi & Tổng hợp CTTT) chỉ với 1 cú nhấp chuột mà không cần làm lại Bước 1 & 2.\n• Hộp thoại 'Mở Dự Án Đang Làm Dở...': liệt kê toàn bộ các dự án mã máy đã khởi tạo trên ổ đĩa (kể cả trong cấu trúc phân cấp Giai đoạn/Tháng) hoặc duyệt thư mục bất kỳ để mở thẳng vào Bước 2, Bước 3 hoặc Bước 4.\n• Bảo vệ an toàn dữ liệu thành viên (Fail-Safe Overwrite Guard): tự động mở khóa điều hướng Bước 3, nút tắt 'Kiểm tra tiến độ CTTT', và chặn việc tạo lại/ghi đè nhầm file .xlsm của thành viên khi dự án đã tồn tại trên ổ đĩa.\n• Kéo giãn tự do (Interactive) & Tự động căn vừa khít độ rộng cột (Smart Auto-Fit) trên toàn bộ 14 bảng và cây dữ liệu; hỗ trợ kết nối SAP R3 liên xưởng (VN 2200 / CN 2100 / JP) và chuyển đổi tức thì 3 ngôn ngữ (Việt / Nhật / Trung)."
 }

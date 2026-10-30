@@ -4,6 +4,11 @@
   "sources": [
     {
       "type": "folder",
+      "location": "\\\\fstvn01.kdtvn.local\\Data\\00_KDTVN Common(KDTVN共通)\\⑤Production Engineering(製造技術)\\Hang muc can luu\\Vinh\\Pm_sosanhBOM\\release_update",
+      "enabled": true
+    },
+    {
+      "type": "folder",
       "location": "\\\\fstvn01\\Data\\00_KDTVN Common(KDTVN共通)\\⑤Production Engineering(製造技術)\\Hang muc can luu\\Vinh\\Pm_sosanhBOM\\release_update",
       "enabled": true
     }

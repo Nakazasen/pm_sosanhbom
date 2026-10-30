@@ -208,8 +208,16 @@ class UpdateDeliveryService:
         if src_type == "folder":
             folder_path = Path(location)
             if not safe_exists(folder_path):
-                logger.debug("LAN source folder does not exist: %s", folder_path)
-                return None
+                loc_norm = location.replace("/", "\\")
+                if loc_norm.lower().startswith(r"\\fstvn01\data"):
+                    alt_loc = r"\\fstvn01.kdtvn.local" + loc_norm[len(r"\\fstvn01") :]
+                    alt_path = Path(alt_loc)
+                    if safe_exists(alt_path):
+                        folder_path = alt_path
+                        location = alt_loc
+                if not safe_exists(folder_path):
+                    logger.debug("LAN source folder does not exist: %s", folder_path)
+                    return None
 
             latest_file = folder_path / "latest.json"
             if not safe_is_file(latest_file):

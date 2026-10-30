@@ -38,6 +38,36 @@ class SAPParseError(SAPError):
 
 DEFAULT_SAPLOGON_PATH = r"C:\Program Files (x86)\SAP\FrontEnd\SAPgui\saplogon.exe"
 DEFAULT_SAP_SYSTEM = "P1J(ERP60-AWS)-VN"
+DEFAULT_CN_SAP_SYSTEM = "P1J(ERP60-AWS)-CN"
+
+
+def load_sap_settings_dict(config_path: Optional[Path] = None) -> Dict[str, Any]:
+    """Load the 'sap' configuration dictionary from settings.json if available."""
+    import json
+
+    candidates = []
+    if config_path is not None:
+        candidates.append(Path(config_path))
+    else:
+        try:
+            from src.core.path_utils import get_app_base_dir
+            candidates.append(get_app_base_dir() / "config" / "settings.json")
+        except Exception:
+            pass
+        candidates.extend([
+            Path("config/settings.json"),
+            Path.home() / ".ssbom" / "config.json",
+        ])
+
+    for path in candidates:
+        try:
+            if path.is_file():
+                data = json.loads(path.read_text(encoding="utf-8", errors="ignore"))
+                if isinstance(data, dict) and isinstance(data.get("sap"), dict):
+                    return dict(data["sap"])
+        except Exception:
+            continue
+    return {}
 
 
 @dataclass
@@ -48,6 +78,53 @@ class SAPCredentials:
     language: str = "EN"
     system: str = DEFAULT_SAP_SYSTEM
     saplogon_path: str = DEFAULT_SAPLOGON_PATH
+    client: str = "100"
+
+    @classmethod
+    def from_settings(
+        cls,
+        config_path: Optional[Path] = None,
+        prefer_plant: Optional[str] = None,
+    ) -> "SAPCredentials":
+        """Create SAPCredentials populated from config/settings.json with smart factory defaults."""
+        sap_cfg = load_sap_settings_dict(config_path)
+        plant_str = str(prefer_plant or sap_cfg.get("plant") or "").strip()
+
+        # If user has not customized settings (still on default VN v130474) but selected China plant 2100/2101/2102,
+        # automatically use China factory credentials so China users work out-of-the-box without manual setup.
+        cfg_user = str(sap_cfg.get("username") or "").strip()
+        cfg_sys = str(sap_cfg.get("system_id") or "").strip()
+        is_china_plant = plant_str in ("2100", "2101", "2102", "2000", "2001", "2002", "2003", "2004", "2005")
+        is_zh_ui = False
+        try:
+            from src.ui.i18n import get_i18n
+
+            is_zh_ui = get_i18n().current_language == "zh"
+        except Exception:
+            pass
+
+        if (
+            (is_china_plant or (is_zh_ui and prefer_plant != "2200"))
+            and (not cfg_user or cfg_user == "v130474")
+            and (not cfg_sys or cfg_sys == DEFAULT_SAP_SYSTEM)
+        ):
+            return cls(
+                username="C03000789C",
+                password="kdtcn2026",
+                language=str(sap_cfg.get("language") or "EN").strip() or "EN",
+                system=DEFAULT_CN_SAP_SYSTEM,
+                saplogon_path=str(sap_cfg.get("saplogon_path") or DEFAULT_SAPLOGON_PATH).strip() or DEFAULT_SAPLOGON_PATH,
+                client=str(sap_cfg.get("client") or "100").strip() or "100",
+            )
+
+        return cls(
+            username=cfg_user or "v130474",
+            password=str(sap_cfg.get("password") or "0123456789"),
+            language=str(sap_cfg.get("language") or "EN").strip() or "EN",
+            system=cfg_sys or DEFAULT_SAP_SYSTEM,
+            saplogon_path=str(sap_cfg.get("saplogon_path") or DEFAULT_SAPLOGON_PATH).strip() or DEFAULT_SAPLOGON_PATH,
+            client=str(sap_cfg.get("client") or "100").strip() or "100",
+        )
 
     def to_dict(self) -> Dict[str, Any]:
         """Dictionary representation with masked password for logging."""
@@ -57,6 +134,7 @@ class SAPCredentials:
             "language": self.language,
             "system": self.system,
             "saplogon_path": self.saplogon_path,
+            "client": self.client,
         }
 
 

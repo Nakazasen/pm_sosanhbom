@@ -6,7 +6,7 @@ Provides:
   * Member Input Workspace (MemberView)
 - Status bar with connection indicators and environment status.
 - Real-time logging console dock capturing system events.
-- Menu bar, toolbar, settings dialog launcher, and non-tech error dialogs.
+- Menu bar, toolbar, language switcher, settings dialog launcher, and non-tech error dialogs.
 """
 
 from __future__ import annotations
@@ -14,12 +14,13 @@ from __future__ import annotations
 import logging
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 from PyQt6.QtCore import QObject, QThread, Qt, QTimer, pyqtSignal, pyqtSlot
 from PyQt6.QtGui import QAction, QFont
 from PyQt6.QtWidgets import (
     QApplication,
+    QComboBox,
     QDockWidget,
     QLabel,
     QMainWindow,
@@ -44,6 +45,14 @@ from src.gui.styles import (
 from src.gui.update_dialog import UpdateDialog
 from src.services.app_updates import AppUpdateManager, get_build_release_notes, get_build_version
 from src.services.update_delivery import UpdateDeliveryService
+from src.ui.i18n import (
+    SUPPORTED_LANGUAGES,
+    get_i18n,
+    load_language_preference,
+    sanitize_error_for_user,
+    save_language_preference,
+    t,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -93,23 +102,23 @@ class SilentUpdateCheckWorker(QThread):
             if build_ver and build_ver != "unknown":
                 current_ver = build_ver
 
-            logger.info("Kiểm tra cập nhật ngầm: phiên bản đang chạy v%s...", current_ver)
+            logger.info("Silent update check: running version v%s...", current_ver)
             delivery_worker = UpdateDeliveryService(base_dir=self.base_dir, current_version=current_ver)
             cfg = delivery_worker.load_sources_configuration()
             if not cfg.get("startup_check", True):
-                logger.info("Tính năng kiểm tra cập nhật tự động đã bị tắt trong cấu hình.")
+                logger.info("Automatic startup update check is disabled in config.")
                 return
 
             candidate = delivery_worker.check_for_updates()
             if candidate:
                 logger.info(
-                    "Đã tìm thấy bản cập nhật mới v%s (gói %s). Chuẩn bị hiển thị gợi ý cập nhật.",
+                    "Found new update v%s (package %s). Preparing update prompt.",
                     candidate.version,
                     candidate.package_name,
                 )
                 self.candidate_found.emit(candidate, current_ver, delivery_worker, update_mgr)
             else:
-                logger.info("Kiểm tra cập nhật ngầm: hệ thống đang ở phiên bản mới nhất (v%s).", current_ver)
+                logger.info("Silent update check: system is on latest version (v%s).", current_ver)
         except Exception as exc:
             logger.warning("Silent background update check failed: %s", exc)
 
@@ -172,24 +181,16 @@ class SSBOMMainWindow(QMainWindow):
         self._active_update_dialog: UpdateDialog | None = None
         self._periodic_update_timer: QTimer | None = None
 
+        # Load saved language preference when config_path is provided or in normal runtime
+        if self.config_path is not None or "pytest" not in sys.modules:
+            saved_lang = load_language_preference(self.config_path)
+            get_i18n().set_language(saved_lang)
+
         # Initialize global crash protection and diagnostic logging
         from src.core.crash_handler import setup_crash_protection
         setup_crash_protection(base_dir=self.base_dir)
 
-        self.setWindowTitle("Kyocera SSBOM - Chương Trình So Sánh BOM Tự Động")
-        x, y, w, h, is_compact = compute_smart_geometry(
-            widget_or_parent=self,
-            ideal_w=1280,
-            ideal_h=800,
-            min_w=880,
-            min_h=480,
-            max_w_ratio=0.96,
-            max_h_ratio=0.92,
-            margin_bottom=20,
-        )
-        self.setMinimumSize(min(880, w), min(480, h))
-        self.setGeometry(x, y, w, h)
-
+        self.setWindowTitle(t("app.window_title"))
         self.theme_mgr = get_theme_manager()
         self.theme_mgr.apply_theme_to_app()
         app_icon_path = get_asset_path("icon.png", self.base_dir)
@@ -203,8 +204,22 @@ class SSBOMMainWindow(QMainWindow):
         self._setup_logging_dock()
         self._setup_menus_and_toolbars()
         self._setup_status_bar()
+
+        x, y, w, h, is_compact = compute_smart_geometry(
+            widget_or_parent=self,
+            ideal_w=1280,
+            ideal_h=800,
+            min_w=880,
+            min_h=480,
+            max_w_ratio=0.96,
+            max_h_ratio=0.92,
+            margin_bottom=20,
+        )
+        self.setMinimumSize(min(880, w), min(480, h))
+        self.setGeometry(x, y, w, h)
+        get_i18n().subscribe(self.retranslate_ui)
+
         # Schedule background update check if enabled in sources config (skipped during unit testing)
-        import sys
         if "pytest" not in sys.modules:
             self._attach_update_log()
             QTimer.singleShot(1500, self._show_whats_new_once)
@@ -216,7 +231,7 @@ class SSBOMMainWindow(QMainWindow):
             self._periodic_update_timer.timeout.connect(self._check_updates_silent)
             self._periodic_update_timer.start()
 
-        logger.info("Hệ thống So Sánh BOM (SSBOM) đã khởi tạo thành công.")
+        logger.info("SSBOM system initialized successfully.")
 
     def showEvent(self, event: Any) -> None:
         """Ensure main window never clips beneath the Windows taskbar on initial show."""
@@ -236,11 +251,11 @@ class SSBOMMainWindow(QMainWindow):
 
         # View 1: Leader Workspace
         self.leader_view = LeaderWorkspaceView(parent=self, base_dir=self.base_dir)
-        self.tabs.addTab(self.leader_view, self.theme_mgr.get_styled_icon("users"), "Trưởng Nhóm")
+        self.tabs.addTab(self.leader_view, self.theme_mgr.get_styled_icon("users"), t("app.tab.leader"))
 
         # View 2: Member Workspace
         self.member_view = MemberWorkspaceView(parent=self, base_dir=self.base_dir)
-        self.tabs.addTab(self.member_view, self.theme_mgr.get_styled_icon("user-check"), "Thành Viên Công Đoạn")
+        self.tabs.addTab(self.member_view, self.theme_mgr.get_styled_icon("user-check"), t("app.tab.member"))
 
         # Ensure Leader Workspace is active by default
         self.tabs.setCurrentIndex(0)
@@ -256,99 +271,115 @@ class SSBOMMainWindow(QMainWindow):
         menu_bar = self.menuBar()
 
         # Menu: Hệ thống (File)
-        file_menu = menu_bar.addMenu("Hệ thống")
+        self.file_menu = menu_bar.addMenu(t("app.menu.system"))
 
         # Action: Tải BOM từ Teamcenter PLM / SAP R3
-        self.action_download_plm = QAction(" Tải BOM (PLM/SAP)", self)
+        self.action_download_plm = QAction(t("app.action.download_plm"), self)
         self.action_download_plm.setIcon(self.theme_mgr.get_styled_icon("download"))
         self.action_download_plm.setShortcut("Ctrl+D")
-        self.action_download_plm.setToolTip("Tải BOM tự động từ PLM Teamcenter TC24 và SAP R3 [Ctrl+D]")
+        self.action_download_plm.setToolTip(t("app.action.download_plm_tooltip"))
         self.action_download_plm.triggered.connect(self.leader_view._open_plm_download_dialog)
-        file_menu.addAction(self.action_download_plm)
+        self.file_menu.addAction(self.action_download_plm)
 
-        self.action_settings = QAction(" Cấu hình hệ thống", self)
+        self.action_settings = QAction(t("app.action.settings"), self)
         self.action_settings.setIcon(self.theme_mgr.get_styled_icon("settings"))
         self.action_settings.setShortcut("Ctrl+,")
-        self.action_settings.setToolTip("Cấu hình tài khoản, thư mục và giao diện [Ctrl+,]")
+        self.action_settings.setToolTip(t("app.action.settings_tooltip"))
         self.action_settings.triggered.connect(self.open_settings_dialog)
-        file_menu.addAction(self.action_settings)
+        self.file_menu.addAction(self.action_settings)
 
-        self.action_bom_filter = QAction(" Quản lý Bộ lọc BOM PLM", self)
+        self.action_bom_filter = QAction(t("app.action.bom_filter"), self)
         self.action_bom_filter.setIcon(self.theme_mgr.get_styled_icon("filter"))
         self.action_bom_filter.setShortcut("Ctrl+B")
-        self.action_bom_filter.setToolTip("Quản lý và cấu hình các quy tắc lọc BOM PLM (Sheet BolocBom) [Ctrl+B]")
+        self.action_bom_filter.setToolTip(t("app.action.bom_filter_tooltip"))
         self.action_bom_filter.triggered.connect(self.open_bom_filter_dialog)
-        file_menu.addAction(self.action_bom_filter)
+        self.file_menu.addAction(self.action_bom_filter)
 
-        self.action_standalone_filter = QAction(" Áp dụng bộ lọc cho file có sẵn...", self)
+        self.action_standalone_filter = QAction(t("app.action.standalone_filter"), self)
         self.action_standalone_filter.setIcon(self.theme_mgr.get_styled_icon("filter"))
         self.action_standalone_filter.setShortcut("Ctrl+Shift+B")
-        self.action_standalone_filter.setToolTip("Lọc lại file Excel PLM trên máy tính theo bộ quy tắc mà không cần tải lại từ Teamcenter [Ctrl+Shift+B]")
+        self.action_standalone_filter.setToolTip(t("app.action.standalone_filter_tooltip"))
         self.action_standalone_filter.triggered.connect(self.open_standalone_bom_filter_dialog)
-        file_menu.addAction(self.action_standalone_filter)
+        self.file_menu.addAction(self.action_standalone_filter)
 
-        self.action_bom_update = QAction(" Cập nhật BOM mới (PLM & R3)...", self)
+        self.action_bom_update = QAction(t("app.action.bom_update"), self)
         self.action_bom_update.setIcon(self.theme_mgr.get_styled_icon("refresh"))
         self.action_bom_update.setShortcut("Ctrl+U")
-        self.action_bom_update.setToolTip("Cập nhật file PLM hoặc SAP R3 mới vào workbook BOM (tương đương Nút 7 & 8 VBA) [Ctrl+U]")
+        self.action_bom_update.setToolTip(t("app.action.bom_update_tooltip"))
         self.action_bom_update.triggered.connect(lambda: self.open_bom_update_dialog())
-        file_menu.addAction(self.action_bom_update)
+        self.file_menu.addAction(self.action_bom_update)
 
-        self.action_theme = QAction(" Đổi Giao Diện Sáng/Tối", self)
+        self.action_theme = QAction(t("app.action.toggle_theme"), self)
         self.action_theme.setShortcut("Ctrl+T")
         self.action_theme.triggered.connect(self._toggle_theme)
         self._update_theme_action(self.theme_mgr.current_theme)
-        file_menu.addAction(self.action_theme)
+        self.file_menu.addAction(self.action_theme)
 
-        self.action_toggle_log = QAction(" Nhật ký hoạt động", self)
+        self.action_toggle_log = QAction(t("app.action.toggle_log"), self)
         self.action_toggle_log.setIcon(self.theme_mgr.get_styled_icon("clipboard"))
         self.action_toggle_log.setShortcut("Ctrl+L")
         self.action_toggle_log.setCheckable(True)
         self.action_toggle_log.setChecked(False)
-        self.action_toggle_log.setToolTip("Ẩn / Hiện cửa sổ Nhật ký hoạt động [Ctrl+L]")
+        self.action_toggle_log.setToolTip(t("app.action.toggle_log_tooltip"))
         self.action_toggle_log.triggered.connect(self._toggle_logging_dock)
         self.log_dock.visibilityChanged.connect(self._on_log_dock_visibility_changed)
-        file_menu.addAction(self.action_toggle_log)
+        self.file_menu.addAction(self.action_toggle_log)
 
-        file_menu.addSeparator()
-        action_exit = QAction("Đóng ứng dụng", self)
-        action_exit.setShortcut("Alt+F4")
-        action_exit.triggered.connect(self.close)
-        file_menu.addAction(action_exit)
+        self.file_menu.addSeparator()
+        self.action_exit = QAction(t("app.action.exit"), self)
+        self.action_exit.setShortcut("Alt+F4")
+        self.action_exit.triggered.connect(self.close)
+        self.file_menu.addAction(self.action_exit)
 
         # Menu: Không gian làm việc (Workspaces)
-        mode_menu = menu_bar.addMenu("Không gian làm việc")
-        self.action_goto_leader = QAction(" Quản lý Trưởng nhóm", self)
+        self.mode_menu = menu_bar.addMenu(t("app.menu.workspace"))
+        self.action_goto_leader = QAction(t("app.action.goto_leader"), self)
         self.action_goto_leader.setIcon(self.theme_mgr.get_styled_icon("users"))
         self.action_goto_leader.triggered.connect(lambda: self.switch_view(0))
-        mode_menu.addAction(self.action_goto_leader)
+        self.mode_menu.addAction(self.action_goto_leader)
 
-        self.action_goto_member = QAction(" Nhập liệu Thành viên", self)
+        self.action_goto_member = QAction(t("app.action.goto_member"), self)
         self.action_goto_member.setIcon(self.theme_mgr.get_styled_icon("user-check"))
         self.action_goto_member.triggered.connect(lambda: self.switch_view(1))
-        mode_menu.addAction(self.action_goto_member)
+        self.mode_menu.addAction(self.action_goto_member)
+
+        # Menu: Ngôn ngữ (Language)
+        self.lang_menu = menu_bar.addMenu(t("app.menu.language"))
+        self.lang_actions: dict[str, QAction] = {}
+        for code, name in SUPPORTED_LANGUAGES.items():
+            act = QAction(f"{name} ({code.upper()})", self)
+            act.setCheckable(True)
+            act.setChecked(code == get_i18n().current_language)
+            act.triggered.connect(lambda _checked=False, c=code: self.change_language(c))
+            self.lang_menu.addAction(act)
+            self.lang_actions[code] = act
 
         # Menu: Trợ giúp (Help)
-        help_menu = menu_bar.addMenu("Trợ giúp")
-        self.action_check_updates = QAction(" Kiểm tra cập nhật...", self)
+        self.help_menu = menu_bar.addMenu(t("app.menu.help"))
+        self.action_check_updates = QAction(t("app.action.check_updates"), self)
         self.action_check_updates.setIcon(self.theme_mgr.get_styled_icon("refresh"))
         self.action_check_updates.triggered.connect(lambda: self.check_for_updates(interactive=True))
-        help_menu.addAction(self.action_check_updates)
+        self.help_menu.addAction(self.action_check_updates)
 
-        self.action_open_logs = QAction(" Mở thư mục nhật ký lỗi (Crash Logs)...", self)
+        self.action_open_logs = QAction(t("app.action.open_logs"), self)
         self.action_open_logs.setIcon(self.theme_mgr.get_styled_icon("folder"))
-        self.action_open_logs.setToolTip("Mở thư mục chứa các tệp nhật ký sự cố và hoạt động hệ thống")
+        self.action_open_logs.setToolTip(t("app.action.open_logs_tooltip"))
         self.action_open_logs.triggered.connect(self._open_logs_folder)
-        help_menu.addAction(self.action_open_logs)
+        self.help_menu.addAction(self.action_open_logs)
 
-        help_menu.addSeparator()
-        self.action_about = QAction(" Về chương trình...", self)
+        self.action_send_error_log = QAction(self._get_send_error_log_label(), self)
+        self.action_send_error_log.setIcon(self.theme_mgr.get_styled_icon("clipboard"))
+        self.action_send_error_log.triggered.connect(self._send_diagnostic_log_to_lan)
+        self.help_menu.addAction(self.action_send_error_log)
+
+        self.help_menu.addSeparator()
+        self.action_about = QAction(t("app.action.about"), self)
         self.action_about.setIcon(self.theme_mgr.get_styled_icon("info"))
         self.action_about.triggered.connect(self._show_about_dialog)
-        help_menu.addAction(self.action_about)
+        self.help_menu.addAction(self.action_about)
 
         # Toolbar with high contrast icons and visible text labels
-        self.toolbar = QToolBar("Thanh công cụ")
+        self.toolbar = QToolBar(t("app.toolbar.title"))
         self.toolbar.setMovable(False)
         self.toolbar.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         self.addToolBar(self.toolbar)
@@ -363,63 +394,155 @@ class SSBOMMainWindow(QMainWindow):
         self.toolbar.addSeparator()
         self.toolbar.addAction(self.action_theme)
         self.toolbar.addAction(self.action_settings)
+        self.toolbar.addSeparator()
+
+        # Language selector on Toolbar
+        self.lang_combo = QComboBox(self.toolbar)
+        self.lang_combo.setMinimumWidth(110)
+        self.lang_combo.setToolTip(t("app.toolbar.language_tooltip"))
+        for code, name in SUPPORTED_LANGUAGES.items():
+            self.lang_combo.addItem(name, code)
+        curr_idx = self.lang_combo.findData(get_i18n().current_language)
+        if curr_idx >= 0:
+            self.lang_combo.setCurrentIndex(curr_idx)
+        self.lang_combo.currentIndexChanged.connect(self._on_toolbar_lang_changed)
+        self.toolbar.addWidget(self.lang_combo)
 
         # Listen to theme changed signal to re-render all icons dynamically
         self.theme_mgr.theme_changed.connect(self._on_theme_changed)
 
+    def _on_toolbar_lang_changed(self, index: int) -> None:
+        lang_code = self.lang_combo.itemData(index)
+        if lang_code:
+            self.change_language(str(lang_code))
+
+    def change_language(self, lang_code: str) -> None:
+        """Switch active language at runtime and persist to configuration."""
+        if get_i18n().set_language(lang_code):
+            save_language_preference(lang_code, config_path=self.config_path)
+
     def _setup_status_bar(self) -> None:
         """Create informative status bar with author credit and connection pills."""
         self.status_bar = QStatusBar()
+        self.status_bar.setMinimumHeight(28)
+        self.status_bar.setContentsMargins(6, 2, 6, 2)
         self.setStatusBar(self.status_bar)
 
-        self.lbl_status_msg = QLabel("Sẵn sàng làm việc")
-        self.lbl_status_msg.setStyleSheet("padding-left: 8px; font-weight: 500;")
+        self.lbl_status_msg = QLabel(t("app.status.ready"))
+        self.lbl_status_msg.setStyleSheet("padding-left: 6px; font-weight: 500;")
         self.status_bar.addWidget(self.lbl_status_msg, 1)
 
-        self.btn_toggle_log = QPushButton("📋 Nhật ký (Ctrl+L)")
-        self.btn_toggle_log.setToolTip("Bật / Tắt cửa sổ Nhật ký hoạt động [Ctrl+L]")
+        self.btn_toggle_log = QPushButton(t("app.status.btn_log"))
+        self.btn_toggle_log.setIcon(self.theme_mgr.get_styled_icon("clipboard"))
+        self.btn_toggle_log.setToolTip(t("app.status.btn_log_tooltip"))
+        self.btn_toggle_log.setFixedHeight(22)
         self.btn_toggle_log.setStyleSheet(
-            "QPushButton { padding: 2px 8px; font-size: 11px; font-weight: 600; border-radius: 3px; }"
+            "QPushButton { min-height: 0px; max-height: 22px; padding: 1px 8px; font-size: 11px; font-weight: 600; border-radius: 3px; }"
         )
         self.btn_toggle_log.clicked.connect(self._toggle_logging_dock)
         self.status_bar.addWidget(self.btn_toggle_log)
 
         # Author Credit
-        self.lbl_author = QLabel("Người viết: Bùi Đức Vinh - Phòng PTHT Chế Tạo")
+        self.lbl_author = QLabel(t("app.status.author"))
         self.lbl_author.setStyleSheet("font-weight: bold; margin-right: 16px;")
         self.status_bar.addPermanentWidget(self.lbl_author)
 
         # Connection indicators
-        self.lbl_tc_indicator = QLabel("● TC24: Kết nối Web")
+        self.lbl_tc_indicator = QLabel(t("app.status.tc_connected"))
         self.lbl_tc_indicator.setStyleSheet("color: #10B981; font-weight: bold; margin-right: 10px;")
         self.status_bar.addPermanentWidget(self.lbl_tc_indicator)
 
-        self.lbl_sap_indicator = QLabel("● SAP R3: Sẵn sàng")
+        self.lbl_sap_indicator = QLabel(t("app.status.sap_ready"))
         self.lbl_sap_indicator.setStyleSheet("color: #10B981; font-weight: bold; margin-right: 10px;")
         self.status_bar.addPermanentWidget(self.lbl_sap_indicator)
 
         try:
-            active_ver = AppUpdateManager(self.base_dir).get_active_version()
+            self._active_ver = AppUpdateManager(self.base_dir).get_active_version()
         except Exception:
-            active_ver = "unknown"
-        build_ver = get_build_version()
+            self._active_ver = "unknown"
+        self._build_ver = get_build_version()
 
-        self.lbl_version = QLabel(f"v{build_ver}")
+        self.lbl_version = QLabel(f"v{self._build_ver}")
+        self._refresh_version_label()
+        self.status_bar.addPermanentWidget(self.lbl_version)
+
+    def _refresh_version_label(self) -> None:
+        build_ver = getattr(self, "_build_ver", get_build_version())
+        active_ver = getattr(self, "_active_ver", "unknown")
         if build_ver != active_ver and build_ver != "unknown":
             self.lbl_version.setText(f"v{build_ver} ⚠")
             self.lbl_version.setToolTip(
-                f"Đang chạy bản v{build_ver} nhưng thư mục cài đặt trỏ tới v{active_ver}.\n"
-                "Hãy mở chương trình bằng SSBOM_Launcher hoặc shortcut Start Menu."
+                t("app.status.version_mismatch_tooltip", build_ver=build_ver, active_ver=active_ver)
             )
             self.lbl_version.setStyleSheet("margin-right: 8px; font-weight: bold; color: #F59E0B;")
         else:
-            self.lbl_version.setToolTip(f"Phiên bản đang chạy: v{build_ver}")
+            self.lbl_version.setText(f"v{build_ver}")
+            self.lbl_version.setToolTip(t("app.status.version_running_tooltip", build_ver=build_ver))
             self.lbl_version.setStyleSheet("margin-right: 8px; font-weight: bold;")
-        self.status_bar.addPermanentWidget(self.lbl_version)
+
+    def retranslate_ui(self, *_args: object) -> None:
+        """Dynamically refresh all main window menus, toolbars, tabs, and status bar on language change."""
+        self.setWindowTitle(t("app.window_title"))
+
+        if hasattr(self, "tabs") and self.tabs.count() >= 2:
+            self.tabs.setTabText(0, t("app.tab.leader"))
+            self.tabs.setTabText(1, t("app.tab.member"))
+
+        self.file_menu.setTitle(t("app.menu.system"))
+        self.action_download_plm.setText(t("app.action.download_plm"))
+        self.action_download_plm.setToolTip(t("app.action.download_plm_tooltip"))
+        self.action_settings.setText(t("app.action.settings"))
+        self.action_settings.setToolTip(t("app.action.settings_tooltip"))
+        self.action_bom_filter.setText(t("app.action.bom_filter"))
+        self.action_bom_filter.setToolTip(t("app.action.bom_filter_tooltip"))
+        self.action_standalone_filter.setText(t("app.action.standalone_filter"))
+        self.action_standalone_filter.setToolTip(t("app.action.standalone_filter_tooltip"))
+        self.action_bom_update.setText(t("app.action.bom_update"))
+        self.action_bom_update.setToolTip(t("app.action.bom_update_tooltip"))
+        self._update_theme_action(self.theme_mgr.current_theme)
+        self.action_toggle_log.setText(t("app.action.toggle_log"))
+        self.action_toggle_log.setToolTip(t("app.action.toggle_log_tooltip"))
+        self.action_exit.setText(t("app.action.exit"))
+
+        self.mode_menu.setTitle(t("app.menu.workspace"))
+        self.action_goto_leader.setText(t("app.action.goto_leader"))
+        self.action_goto_member.setText(t("app.action.goto_member"))
+
+        self.lang_menu.setTitle(t("app.menu.language"))
+        curr_lang = get_i18n().current_language
+        for code, act in self.lang_actions.items():
+            act.setChecked(code == curr_lang)
+
+        if hasattr(self, "lang_combo"):
+            self.lang_combo.setToolTip(t("app.toolbar.language_tooltip"))
+            idx = self.lang_combo.findData(curr_lang)
+            if idx >= 0 and self.lang_combo.currentIndex() != idx:
+                self.lang_combo.blockSignals(True)
+                self.lang_combo.setCurrentIndex(idx)
+                self.lang_combo.blockSignals(False)
+
+        self.help_menu.setTitle(t("app.menu.help"))
+        self.action_check_updates.setText(t("app.action.check_updates"))
+        self.action_open_logs.setText(t("app.action.open_logs"))
+        self.action_open_logs.setToolTip(t("app.action.open_logs_tooltip"))
+        if hasattr(self, "action_send_error_log"):
+            self.action_send_error_log.setText(self._get_send_error_log_label())
+        self.action_about.setText(t("app.action.about"))
+
+        self.toolbar.setWindowTitle(t("app.toolbar.title"))
+        self.log_dock.setWindowTitle(t("app.log_dock.title"))
+
+        self.lbl_status_msg.setText(t("app.status.ready"))
+        self.btn_toggle_log.setText(t("app.status.btn_log"))
+        self.btn_toggle_log.setToolTip(t("app.status.btn_log_tooltip"))
+        self.lbl_author.setText(t("app.status.author"))
+        self.lbl_tc_indicator.setText(t("app.status.tc_connected"))
+        self.lbl_sap_indicator.setText(t("app.status.sap_ready"))
+        self._refresh_version_label()
 
     def _setup_logging_dock(self) -> None:
         """Setup dockable real-time logging console at bottom."""
-        self.log_dock = QDockWidget("Nhật ký hoạt động", self)
+        self.log_dock = QDockWidget(t("app.log_dock.title"), self)
         self.log_dock.setAllowedAreas(Qt.DockWidgetArea.BottomDockWidgetArea | Qt.DockWidgetArea.TopDockWidgetArea)
 
         dock_content = QWidget()
@@ -506,8 +629,54 @@ class SSBOMMainWindow(QMainWindow):
         if not open_logs_folder():
             QMessageBox.information(
                 self,
-                "Nhật ký lỗi",
-                f"Thư mục nhật ký nằm tại:\n{self.base_dir / 'logs'}",
+                t("app.msg.crash_logs_title"),
+                t("app.msg.crash_logs_body", path=self.base_dir / "logs"),
+            )
+
+    def _get_send_error_log_label(self) -> str:
+        return t("app.action.send_error_log")
+
+    def _send_diagnostic_log_to_lan(self) -> None:
+        """Collect and upload diagnostic log to shared LAN server from main Help menu."""
+        try:
+            from src.core.error_telemetry import upload_diagnostic_report
+
+            dock_log = ""
+            if hasattr(self, "log_text_edit"):
+                try:
+                    dock_log = self.log_text_edit.toPlainText()
+                except Exception:
+                    pass
+
+            res = upload_diagnostic_report(
+                source="main_menu_help",
+                summary=self.lbl_status_msg.text() if hasattr(self, "lbl_status_msg") else "Main menu diagnostic upload",
+                worker_log_text=dock_log,
+            )
+            inc_id = res.get("incident_id", "")
+            remote_path = res.get("remote_txt_path") or res.get("local_txt_path") or ""
+            if res.get("uploaded"):
+                QMessageBox.information(
+                    self,
+                    t("plm_download.msg_log_uploaded_title"),
+                    t("plm_download.msg_log_uploaded_body", inc_id=inc_id, path=remote_path),
+                )
+            else:
+                QMessageBox.warning(
+                    self,
+                    t("plm_download.msg_log_saved_local_title"),
+                    t(
+                        "plm_download.msg_log_saved_local_body",
+                        error=res.get("upload_error"),
+                        inc_id=inc_id,
+                        path=remote_path,
+                    ),
+                )
+        except Exception as exc:
+            QMessageBox.warning(
+                self,
+                t("plm_download.msg_log_error_title"),
+                t("plm_download.msg_log_error_body", error=exc),
             )
 
     def _refresh_theme_icons(self) -> None:
@@ -532,8 +701,12 @@ class SSBOMMainWindow(QMainWindow):
             self.action_toggle_log.setIcon(self.theme_mgr.get_styled_icon("clipboard"))
         if hasattr(self, "action_check_updates"):
             self.action_check_updates.setIcon(self.theme_mgr.get_styled_icon("refresh"))
+        if hasattr(self, "action_send_error_log"):
+            self.action_send_error_log.setIcon(self.theme_mgr.get_styled_icon("clipboard"))
         if hasattr(self, "action_about"):
             self.action_about.setIcon(self.theme_mgr.get_styled_icon("info"))
+        if hasattr(self, "btn_toggle_log"):
+            self.btn_toggle_log.setIcon(self.theme_mgr.get_styled_icon("clipboard", size=14))
         if hasattr(self, "tabs") and self.tabs.count() >= 2:
             self.tabs.setTabIcon(0, self.theme_mgr.get_styled_icon("users"))
             self.tabs.setTabIcon(1, self.theme_mgr.get_styled_icon("user-check"))
@@ -554,35 +727,39 @@ class SSBOMMainWindow(QMainWindow):
         effective = getattr(self.theme_mgr, "effective_theme", theme)
         if effective == "dark":
             self.action_theme.setIcon(self.theme_mgr.get_styled_icon("sun"))
-            self.action_theme.setText(" Giao diện: Tối [Ctrl+T]")
-            self.action_theme.setToolTip("Đang ở giao diện Tối. Bấm để chuyển sang Giao diện Sáng (Light) [Ctrl+T]")
+            self.action_theme.setText(t("app.action.theme_dark"))
+            self.action_theme.setToolTip(t("app.action.theme_dark_tooltip"))
         else:
             self.action_theme.setIcon(self.theme_mgr.get_styled_icon("moon"))
-            self.action_theme.setText(" Giao diện: Sáng [Ctrl+T]")
-            self.action_theme.setToolTip("Đang ở giao diện Sáng. Bấm để chuyển sang Giao diện Tối (Dark) [Ctrl+T]")
+            self.action_theme.setText(t("app.action.theme_light"))
+            self.action_theme.setToolTip(t("app.action.theme_light_tooltip"))
 
     def _toggle_theme(self) -> None:
         """Toggle between Light (Slate Industrial) and Dark (Industrial Dark Mode)."""
         new_theme = "dark" if self.theme_mgr.current_theme == "light" else "light"
         self.theme_mgr.set_theme(new_theme)
-        theme_vn = "Sáng" if new_theme == "light" else "Tối"
-        self.lbl_status_msg.setText(f"Đã chuyển sang giao diện: {theme_vn.upper()}")
-        logger.info("Đã chuyển sang giao diện: %s", theme_vn)
+        theme_label = t("common.theme_light") if new_theme == "light" else t("common.theme_dark")
+        self.lbl_status_msg.setText(t("app.status.theme_switched", theme=theme_label.upper()))
+        logger.info("Switched theme to: %s", new_theme)
 
     def _on_member_submitted(self, info: dict[str, Any]) -> None:
         """Handle event when a member submits their CTTT data."""
         unit = info.get("sub_unit", "")
         author = info.get("author", "")
         count = info.get("item_count", 0)
-        self.lbl_status_msg.setText(f"Đã nhận file CTTT từ công đoạn '{unit}' ({author}, {count} linh kiện)")
-        logger.info("Thành viên công đoạn đã hoàn tất cập nhật file CTTT: %s (Công đoạn: %s, %d linh kiện)", author, unit, count)
+        self.lbl_status_msg.setText(
+            t("app.status.member_submitted", unit=unit, author=author, count=count)
+        )
+        logger.info("Member completed CTTT submission: %s (Unit: %s, %d items)", author, unit, count)
 
         # Refresh leader's submission board
         self.leader_view.scan_member_submissions()
 
     def _on_batch_finished(self, result: Any) -> None:
         """Handle event when leader finishes batch reconciliation."""
-        self.lbl_status_msg.setText(f"Đối soát hàng loạt hoàn thành! Trạng thái: {result.overall_status}")
+        self.lbl_status_msg.setText(
+            t("app.status.batch_finished", status=result.overall_status)
+        )
 
     def check_for_updates(self, interactive: bool = True) -> None:
         """Check for updates from LAN sources and present dialog if available."""
@@ -600,16 +777,19 @@ class SSBOMMainWindow(QMainWindow):
             elif interactive:
                 QMessageBox.information(
                     self,
-                    "Cập nhật phần mềm",
-                    f"Phiên bản hiện tại v{current_ver} đã là phiên bản mới nhất trên hệ thống mạng!",
+                    t("app.msg.update_up_to_date_title"),
+                    t("app.msg.update_up_to_date_body", version=current_ver),
                 )
         except Exception as exc:
             logger.error("Error during update check: %s", exc)
             if interactive:
                 QMessageBox.warning(
                     self,
-                    "Kiểm tra cập nhật",
-                    f"Không thể kiểm tra bản cập nhật từ mạng LAN:\n{exc}",
+                    t("app.msg.update_check_failed_title"),
+                    t(
+                        "app.msg.update_check_failed_body",
+                        error=sanitize_error_for_user(exc, "ERR_UPDATE_CHECK"),
+                    ),
                 )
 
     def _show_update_candidate(self, candidate: Any, current_ver: str, delivery: Any, update_mgr: Any) -> None:
@@ -674,7 +854,7 @@ class SSBOMMainWindow(QMainWindow):
                 lg.setLevel(logging.INFO)
                 lg.addHandler(handler)
             logging.getLogger(__name__).info(
-                "Khởi động SSBOM build v%s (base_dir=%s)", get_build_version(), self.base_dir
+                "Starting SSBOM build v%s (base_dir=%s)", get_build_version(), self.base_dir
             )
         except Exception as exc:
             logger.warning("Cannot attach update log: %s", exc)
@@ -693,7 +873,7 @@ class SSBOMMainWindow(QMainWindow):
             marker.write_text(build_ver, encoding="utf-8")
         except Exception as exc:
             logger.warning("Cannot persist last seen version: %s", exc)
-        QMessageBox.information(self, f"Có gì mới trong SSBOM v{build_ver}", notes)
+        QMessageBox.information(self, t("app.msg.whats_new_title", version=build_ver), notes)
 
     def _show_about_dialog(self) -> None:
         """Show about software information."""
@@ -701,14 +881,8 @@ class SSBOMMainWindow(QMainWindow):
 
         QMessageBox.about(
             self,
-            "Giới thiệu Phần mềm",
-            f"<h3>Hệ Thống Đối Soát BOM Tự Động (SSBOM v{active_ver})</h3>"
-            "<p>Hiện đại hóa toàn diện quy trình so sánh BOM CTTT vs PLM vs R3.</p>"
-            "<ul>"
-            "<li><strong>Người viết:</strong> Bùi Đức Vinh - Phòng PTHT Chế Tạo</li>"
-            "<li><strong>Đơn vị:</strong> Kyocera Document Solutions Vietnam</li>"
-            "</ul>"
-            "<p>Bản quyền © 2026 Kyocera Document Solutions Vietnam Co., Ltd.</p>",
+            t("app.msg.about_title"),
+            t("app.msg.about_body", version=active_ver),
         )
 
 

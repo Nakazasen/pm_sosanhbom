@@ -18,6 +18,12 @@ from src.gui.styles.screen_utils import (
     get_screen_metrics,
     get_target_screen,
 )
+from src.gui.styles.table_utils import (
+    TableColumnResizer,
+    auto_fit_table_columns,
+    compute_optimal_column_width,
+    setup_interactive_table,
+)
 from src.gui.styles.tokens import (
     BORDER_RADIUS,
     BORDER_WIDTH,
@@ -197,4 +203,8 @@ __all__ = [
     "compute_smart_geometry",
     "apply_smart_dialog_geometry",
     "ensure_window_fits_screen",
+    "TableColumnResizer",
+    "setup_interactive_table",
+    "auto_fit_table_columns",
+    "compute_optimal_column_width",
 ]

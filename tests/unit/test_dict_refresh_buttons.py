@@ -16,14 +16,6 @@ from src.gui.pcd_plan_dialog import PCDPlanScanDialog
 from src.services.machine_dict_service import MachineDictService
 
 
-@pytest.fixture(scope="session")
-def qapp():
-    app = QApplication.instance()
-    if app is None:
-        app = QApplication([])
-    return app
-
-
 @pytest.fixture
 def mock_excel_file(tmp_path: Path) -> Path:
     f = tmp_path / "mock_dict.xlsx"
@@ -81,6 +73,15 @@ def test_model_machine_manager_dialog_reload_buttons(qapp, tmp_path: Path, mock_
     with patch("PyQt6.QtWidgets.QMessageBox.information") as mock_info:
         dlg._on_refresh_dict_clicked()
         assert mock_info.called
+
+    dlg.show()
+    qapp.processEvents()
+    # Regression guard: email table must never overlap the email action buttons on initial show
+    table_bottom = dlg.table_emails.geometry().bottom()
+    for btn_name in ("btn_add_email", "btn_del_email", "btn_save_email", "btn_open_excel", "btn_refresh_dict"):
+        btn = getattr(dlg, btn_name)
+        assert btn.geometry().top() > table_bottom, f"{btn_name} overlaps table_emails!"
+        assert btn.width() >= btn.sizeHint().width(), f"{btn_name} width ({btn.width()}) < sizeHint ({btn.sizeHint().width()})!"
 
     dlg.close()
 

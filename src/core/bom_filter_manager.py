@@ -510,6 +510,16 @@ class BOMFilterManager:
             return [r.to_model_rule() for r in records]
         return []
 
+    @staticmethod
+    def _normalize_match_mode(match_mode: str | None) -> str:
+        """Normalize match_mode to 'Full_name', 'Part_name', or 'Part_code'."""
+        m_low = (match_mode or "Full_name").strip().lower()
+        if "code" in m_low or "mã" in m_low:
+            return "Part_code"
+        if "part" in m_low or "một phần" in m_low or "chứa" in m_low:
+            return "Part_name"
+        return "Full_name"
+
     def add_rule(
         self,
         model_name: str,
@@ -522,7 +532,7 @@ class BOMFilterManager:
         clean_model = model_name.strip()
         clean_item = item_name.strip() if item_name else None
         clean_code = part_code.strip() if part_code else None
-        clean_mode = "Part_name" if match_mode == "Part_name" else "Full_name"
+        clean_mode = self._normalize_match_mode(match_mode)
         now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
         def _do_add(conn: sqlite3.Connection):
@@ -549,7 +559,7 @@ class BOMFilterManager:
         """Update an existing BOM filtering rule via fast dual-write micro-transaction."""
         clean_item = item_name.strip() if item_name else None
         clean_code = part_code.strip() if part_code else None
-        clean_mode = "Part_name" if match_mode == "Part_name" else "Full_name"
+        clean_mode = self._normalize_match_mode(match_mode)
         now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
         def _do_update(conn: sqlite3.Connection):
@@ -687,7 +697,7 @@ class BOMFilterManager:
                 if not model or (not item_name and not part_code):
                     continue
 
-                clean_mode = "Part_name" if "part" in match_mode.lower() else "Full_name"
+                clean_mode = self._normalize_match_mode(match_mode)
                 records_to_insert.append(
                     (model, item_name, clean_mode, part_code, notes, 1, now, now)
                 )

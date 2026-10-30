@@ -206,6 +206,17 @@ def _write_crash_report(
     except Exception as write_err:
         print(f"[CRASH_HANDLER ERROR] Could not write report to {report_path}: {write_err}", file=sys.stderr)
 
+    # Also push crash report asynchronously to shared LAN error_logs folder
+    try:
+        from src.core.error_telemetry import upload_diagnostic_report_async
+        upload_diagnostic_report_async(
+            context_title=f"CRASH_{error_type}",
+            error_summary=f"{exc_type.__name__}: {exc_value}",
+            exception=exc_value,
+        )
+    except Exception:
+        pass
+
     return report_path
 
 

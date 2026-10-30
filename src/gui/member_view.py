@@ -55,8 +55,9 @@ from src.core.reconciliation import (
     _to_float,
 )
 from src.gui.leader_view import ROSTER_MECHA_1, ROSTER_MECHA_2, ROSTER_MECHA_3
-from src.gui.styles import get_theme_manager, tokens
+from src.gui.styles import auto_fit_table_columns, get_theme_manager, setup_interactive_table, tokens
 from src.services.machine_dict_service import MachineDictService, get_machine_dict_service
+from src.ui.i18n import get_i18n, sanitize_error_for_user, t
 from src.gui.styles.tokens import (
     COLOR_DARK_STATUS_DIFF_BG,
     COLOR_DARK_STATUS_DIFF_TEXT,
@@ -127,36 +128,29 @@ class MemberWorkflowStepper(QFrame):
     step_changed = pyqtSignal(int)
 
     STEPS = [
-        ("Bước 1: Chọn Model && BOM", "folder"),
-        ("Bước 2: Kiểm Tra && Đối Chiếu BOM", "search"),
-        ("Bước 3: Xác Nhận && Hoàn Thành File CTTT", "file-spreadsheet"),
+        ("member.stepper.step1", "folder"),
+        ("member.stepper.step2", "search"),
+        ("member.stepper.step3", "file-spreadsheet"),
     ]
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("workflow_stepper")
         self.setFrameShape(QFrame.Shape.StyledPanel)
-        self.setStyleSheet(
-            "QFrame#workflow_stepper {"
-            "  background-color: #FFFFFF;"
-            "  border: 1px solid #CBD5E1;"
-            "  border-radius: 6px;"
-            "  padding: 4px;"
-            "}"
-        )
         self.current_step = 0
         self.step_completed_flags = [False, False, False]
         self._step_widgets: list[QWidget] = []
         self._step_labels: list[QLabel] = []
         self._icon_labels: list[QLabel] = []
         self._init_ui()
+        get_i18n().subscribe(self.retranslate_ui)
 
     def _init_ui(self) -> None:
         layout = QHBoxLayout(self)
         layout.setContentsMargins(8, 4, 8, 4)
         layout.setSpacing(12)
 
-        for idx, (title, default_icon) in enumerate(self.STEPS):
+        for idx, (title_key, default_icon) in enumerate(self.STEPS):
             step_w = QWidget(self)
             w_layout = QHBoxLayout(step_w)
             w_layout.setContentsMargins(8, 6, 8, 6)
@@ -167,7 +161,7 @@ class MemberWorkflowStepper(QFrame):
             icon_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
             w_layout.addWidget(icon_lbl)
 
-            text_lbl = QLabel(title, step_w)
+            text_lbl = QLabel(t(title_key), step_w)
             text_lbl.setFont(QFont("Segoe UI", 9, QFont.Weight.Medium))
             w_layout.addWidget(text_lbl)
 
@@ -184,6 +178,12 @@ class MemberWorkflowStepper(QFrame):
 
         self._refresh_step_styles()
 
+    def retranslate_ui(self) -> None:
+        for idx, (title_key, _) in enumerate(self.STEPS):
+            if idx < len(self._step_labels):
+                self._step_labels[idx].setText(t(title_key))
+        self._refresh_step_styles()
+
     def set_current_step(self, step_idx: int) -> None:
         if 0 <= step_idx < len(self.STEPS):
             self.current_step = step_idx
@@ -196,6 +196,17 @@ class MemberWorkflowStepper(QFrame):
 
     def _refresh_step_styles(self) -> None:
         theme_mgr = get_theme_manager()
+        is_dark = theme_mgr.is_dark()
+        frame_bg = "#1E293B" if is_dark else "#FFFFFF"
+        frame_bd = "#334155" if is_dark else "#CBD5E1"
+        self.setStyleSheet(
+            f"QFrame#workflow_stepper {{"
+            f"  background-color: {frame_bg};"
+            f"  border: 1px solid {frame_bd};"
+            f"  border-radius: 6px;"
+            f"  padding: 4px;"
+            f"}}"
+        )
         for idx in range(len(self.STEPS)):
             step_w = self._step_widgets[idx]
             icon_lbl = self._icon_labels[idx]
@@ -203,25 +214,32 @@ class MemberWorkflowStepper(QFrame):
             _, def_icon = self.STEPS[idx]
 
             if self.step_completed_flags[idx]:
-                # Completed: Green check SVG (WCAG AAA >= 7.0:1)
-                icon_lbl.setPixmap(theme_mgr.get_styled_icon("check-circle", color="#064E3B").pixmap(18, 18))
-                text_lbl.setStyleSheet("color: #064E3B; font-weight: 600;")
+                done_fg = "#6EE7B7" if is_dark else "#064E3B"
+                done_bg = "#064E3B" if is_dark else "#DCFCE7"
+                done_bd = "#059669" if is_dark else "#86EFAC"
+                icon_lbl.setPixmap(theme_mgr.get_styled_icon("check-circle", color=done_fg).pixmap(18, 18))
+                text_lbl.setStyleSheet(f"color: {done_fg}; font-weight: 600;")
                 step_w.setStyleSheet(
-                    "background-color: #DCFCE7; border: 1px solid #86EFAC; border-radius: 4px;"
+                    f"background-color: {done_bg}; border: 1px solid {done_bd}; border-radius: 4px;"
                 )
             elif idx == self.current_step:
-                # Active: Blue
-                icon_lbl.setPixmap(theme_mgr.get_styled_icon(def_icon, color="#2563EB").pixmap(18, 18))
-                text_lbl.setStyleSheet("color: #1E40AF; font-weight: bold;")
+                act_fg = "#93C5FD" if is_dark else "#1E40AF"
+                act_icon = "#60A5FA" if is_dark else "#2563EB"
+                act_bg = "#1E3A8A" if is_dark else "#EFF6FF"
+                act_bd = "#3B82F6" if is_dark else "#93C5FD"
+                icon_lbl.setPixmap(theme_mgr.get_styled_icon(def_icon, color=act_icon).pixmap(18, 18))
+                text_lbl.setStyleSheet(f"color: {act_fg}; font-weight: bold;")
                 step_w.setStyleSheet(
-                    "background-color: #EFF6FF; border: 1px solid #93C5FD; border-radius: 4px;"
+                    f"background-color: {act_bg}; border: 1px solid {act_bd}; border-radius: 4px;"
                 )
             else:
-                # Pending: Slate
+                pend_fg = "#94A3B8" if is_dark else "#64748B"
+                pend_bg = "#0F172A" if is_dark else "#F8FAFC"
+                pend_bd = "#334155" if is_dark else "#E2E8F0"
                 icon_lbl.setPixmap(theme_mgr.get_styled_icon("alert-triangle", color="#94A3B8").pixmap(16, 16))
-                text_lbl.setStyleSheet("color: #64748B; font-weight: normal;")
+                text_lbl.setStyleSheet(f"color: {pend_fg}; font-weight: normal;")
                 step_w.setStyleSheet(
-                    "background-color: #F8FAFC; border: 1px solid #E2E8F0; border-radius: 4px;"
+                    f"background-color: {pend_bg}; border: 1px solid {pend_bd}; border-radius: 4px;"
                 )
 
 
@@ -234,6 +252,23 @@ class MemberWorkspaceView(QWidget):
         """Propagate theme changes to MemberWorkflowStepper and styled icons."""
         if hasattr(self, "workflow_stepper"):
             self.workflow_stepper._refresh_step_styles()
+        is_dark = effective_theme == "dark"
+        if hasattr(self, "lbl_msi_badge"):
+            bg = "#1E293B" if is_dark else "#e9ecef"
+            fg = "#E2E8F0" if is_dark else "#334155"
+            self.lbl_msi_badge.setStyleSheet(
+                f"background-color: {bg}; color: {fg}; font-weight: bold; border-radius: 4px; padding: 4px;"
+            )
+        if hasattr(self, "lbl_submission_seal"):
+            if getattr(self, "is_submitted_ok", False):
+                bg = "#064E3B" if is_dark else "#C6EFCE"
+                fg = "#6EE7B7" if is_dark else "#006100"
+            else:
+                bg = "#451A03" if is_dark else "#FFF3CD"
+                fg = "#FCD34D" if is_dark else "#856404"
+            self.lbl_submission_seal.setStyleSheet(
+                f"background-color: {bg}; color: {fg}; font-weight: bold; border-radius: 4px; padding: 4px 8px;"
+            )
 
     def __init__(
         self,
@@ -249,10 +284,18 @@ class MemberWorkspaceView(QWidget):
         # Assignment state
         self.current_assignment_file: Path | None = None
         self.current_machine_dir: Path | None = None
-        self.engineer_name: str = "Chưa chọn file phân công (Bấm Mở file hoặc gõ bên dưới)"
+        self._engineer_unassigned: bool = True
+        self.engineer_name: str = t("member.engineer_unselected")
         self.machine_code: str = ""
-        self.department: str = "Phòng Kỹ Thuật Cơ"
+        self._dept_key: str = "member.dept.default"
+        self.department: str = t(self._dept_key)
         self.is_submitted_ok: bool = False
+        self._ref_status_mode: str = "unloaded"
+        self._ref_status_kwargs: dict[str, Any] = {}
+        self._check_summary_mode: str = "untested"
+        self._check_summary_kwargs: dict[str, Any] = {}
+        self._msi_badge_mode: str = "untested"
+        self._msi_badge_branch: str = ""
 
         # Cached reference data for self-check
         self.plm_data: pd.DataFrame | None = None
@@ -260,6 +303,7 @@ class MemberWorkspaceView(QWidget):
 
         self._init_ui()
         self._populate_canonical_msi_table()
+        get_i18n().subscribe(self.retranslate_ui)
 
     # =========================================================================
     # UI Layout Construction
@@ -276,9 +320,9 @@ class MemberWorkspaceView(QWidget):
         scroll_area.setFrameShape(QFrame.Shape.NoFrame)
         scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         scroll_area.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
-        scroll_area.setStyleSheet("QScrollArea { background: transparent; border: none; }")
 
         content_widget = QWidget()
+        content_widget.setObjectName("scroll_content")
         main_layout = QVBoxLayout(content_widget)
         main_layout.setContentsMargins(10, 10, 10, 10)
         main_layout.setSpacing(8)
@@ -293,68 +337,78 @@ class MemberWorkspaceView(QWidget):
         # ---------------------------------------------------------------------
         # Zone 1: Auto-loading Banner & Assignment Information
         # ---------------------------------------------------------------------
-        banner_group = QGroupBox("1. Thông tin Phân công")
-        banner_layout = QVBoxLayout(banner_group)
+        self.banner_group = QGroupBox(t("member.group_assignment"))
+        banner_layout = QVBoxLayout(self.banner_group)
         banner_layout.setSpacing(8)
 
-        # Row A: Action buttons & file path
-        row_a = QHBoxLayout()
-        self.btn_open_assignment = QPushButton("Mở file phân công...")
+        # Row A1 & A2: Action buttons & file path (2 responsive rows to prevent horizontal clipping)
+        row_a1 = QHBoxLayout()
+        row_a1.setSpacing(8)
+        self.btn_open_assignment = QPushButton(t("member.btn_open_assignment"))
         self.btn_open_assignment.setIcon(get_theme_manager().get_styled_icon("folder"))
         self.btn_open_assignment.setStyleSheet("font-weight: bold; padding: 4px 10px;")
         self.btn_open_assignment.clicked.connect(lambda: self.open_assignment_package())
-        row_a.addWidget(self.btn_open_assignment)
+        row_a1.addWidget(self.btn_open_assignment)
 
-        self.btn_select_machine_dir = QPushButton("Chọn thư mục máy...")
+        self.btn_select_machine_dir = QPushButton(t("member.btn_select_machine_dir"))
         self.btn_select_machine_dir.setIcon(get_theme_manager().get_styled_icon("folder"))
+        self.btn_select_machine_dir.setStyleSheet("padding: 4px 10px;")
         self.btn_select_machine_dir.clicked.connect(lambda: self.load_machine_directory())
-        row_a.addWidget(self.btn_select_machine_dir)
+        row_a1.addWidget(self.btn_select_machine_dir)
 
-        row_a.addWidget(QLabel("File phân công:"))
-        self.lbl_assignment_path = QLabel("Chưa chọn file phân công")
-        self.lbl_assignment_path.setStyleSheet("color: #495057; font-style: italic;")
-        row_a.addWidget(self.lbl_assignment_path)
-        row_a.addStretch()
+        self.lbl_assignment_file_caption = QLabel(t("member.lbl_assignment_file"))
+        row_a1.addWidget(self.lbl_assignment_file_caption)
+        self.lbl_assignment_path = QLabel(t("member.lbl_assignment_unselected"))
+        self.lbl_assignment_path.setStyleSheet("color: #64748B; font-style: italic;")
+        row_a1.addWidget(self.lbl_assignment_path, 1)
+        banner_layout.addLayout(row_a1)
 
-        self.btn_load_refs = QPushButton("Nạp PLM & R3 đối chiếu...")
+        row_a2 = QHBoxLayout()
+        row_a2.setSpacing(8)
+        self.btn_load_refs = QPushButton(t("member.btn_load_refs"))
         self.btn_load_refs.setIcon(get_theme_manager().get_styled_icon("download"))
+        self.btn_load_refs.setStyleSheet("padding: 4px 10px;")
         self.btn_load_refs.clicked.connect(self._select_reference_files)
-        row_a.addWidget(self.btn_load_refs)
+        row_a2.addWidget(self.btn_load_refs)
 
-        self.lbl_ref_status = QLabel("Chưa nạp BOM đối chiếu")
-        self.lbl_ref_status.setStyleSheet("color: #6c757d; font-style: italic;")
-        row_a.addWidget(self.lbl_ref_status)
+        self.lbl_ref_status = QLabel(t("member.ref_status_unloaded"))
+        self.lbl_ref_status.setStyleSheet("color: #64748B; font-style: italic;")
+        row_a2.addWidget(self.lbl_ref_status, 1)
 
-        self.btn_update_bom = QPushButton("🔄 Cập nhật BOM (PLM/R3)...")
-        self.btn_update_bom.setIcon(get_theme_manager().get_styled_icon("refresh"))
-        self.btn_update_bom.setStyleSheet("background-color: #2563EB; color: white; font-weight: bold; padding: 4px 10px; border-radius: 4px;")
-        self.btn_update_bom.setToolTip("Cập nhật file PLM hoặc SAP R3 mới vào workbook BOM (tương đương Nút 7 & 8 VBA)")
+        self.btn_update_bom = QPushButton(t("member.btn_update_bom"))
+        self.btn_update_bom.setIcon(get_theme_manager().get_styled_icon("refresh", color="#FFFFFF"))
+        self.btn_update_bom.setStyleSheet("background-color: #2563EB; color: white; font-weight: bold; padding: 4px 12px; border-radius: 4px;")
+        self.btn_update_bom.setToolTip(t("member.btn_update_bom_tooltip"))
         self.btn_update_bom.clicked.connect(self._open_bom_update_dialog)
-        row_a.addWidget(self.btn_update_bom)
-        banner_layout.addLayout(row_a)
+        row_a2.addWidget(self.btn_update_bom)
+        banner_layout.addLayout(row_a2)
 
         # Row B: Auto-detected badges & status
         row_b = QHBoxLayout()
-        row_b.addWidget(QLabel("Phụ trách công đoạn:"))
+        self.lbl_engineer_caption = QLabel(t("member.lbl_engineer"))
+        row_b.addWidget(self.lbl_engineer_caption)
         self.lbl_engineer_name = QLabel(self.engineer_name)
         self.lbl_engineer_name.setStyleSheet("font-weight: bold; color: #0d6efd;")
         row_b.addWidget(self.lbl_engineer_name)
 
         row_b.addSpacing(16)
-        row_b.addWidget(QLabel("Mã máy:"))
+        self.lbl_machine_code_caption = QLabel(t("member.lbl_machine_code"))
+        row_b.addWidget(self.lbl_machine_code_caption)
         self.lbl_machine_code = QLabel("-")
         self.lbl_machine_code.setStyleSheet("font-weight: bold; color: #6610f2;")
         row_b.addWidget(self.lbl_machine_code)
 
         row_b.addSpacing(16)
-        row_b.addWidget(QLabel("Phòng ban:"))
+        self.lbl_department_caption = QLabel(t("member.lbl_department"))
+        row_b.addWidget(self.lbl_department_caption)
         self.lbl_department = QLabel(self.department)
         self.lbl_department.setStyleSheet("font-weight: bold; color: #198754;")
         row_b.addWidget(self.lbl_department)
 
         row_b.addSpacing(16)
-        row_b.addWidget(QLabel("Trạng thái hoàn thành:"))
-        self.lbl_submission_seal = QLabel("⏳ CHƯA HOÀN THÀNH (Q2 TRỐNG)")
+        self.lbl_completion_caption = QLabel(t("member.lbl_completion_status"))
+        row_b.addWidget(self.lbl_completion_caption)
+        self.lbl_submission_seal = QLabel(t("member.seal_pending"))
         self.lbl_submission_seal.setStyleSheet(
             "background-color: #FFF3CD; color: #856404; font-weight: bold; border-radius: 4px; padding: 4px 8px;"
         )
@@ -364,15 +418,17 @@ class MemberWorkspaceView(QWidget):
 
         # Row C: Compatibility controls for legacy test suite
         row_c = QHBoxLayout()
-        row_c.addWidget(QLabel("Công đoạn (Sub-Unit):"))
+        self.lbl_subunit_caption = QLabel(t("member.lbl_subunit"))
+        row_c.addWidget(self.lbl_subunit_caption)
         self.sub_unit_combo = QComboBox()
         self.sub_unit_combo.addItems(STANDARD_SUB_UNITS)
         self.sub_unit_combo.currentTextChanged.connect(self._on_sub_unit_changed)
         row_c.addWidget(self.sub_unit_combo)
 
-        row_c.addWidget(QLabel("Người phụ trách:"))
+        self.lbl_author_caption = QLabel(t("member.lbl_author"))
+        row_c.addWidget(self.lbl_author_caption)
         self.author_edit = QLineEdit()
-        self.author_edit.setPlaceholderText("Gõ tên người phụ trách (VD: Son_mecha1, Duy_mecha1...)")
+        self.author_edit.setPlaceholderText(t("member.author_placeholder"))
         author_names: list[str] = []
         try:
             from src.core.member_database import get_member_database_manager
@@ -388,7 +444,8 @@ class MemberWorkspaceView(QWidget):
         self.author_edit.textChanged.connect(self._on_author_text_changed)
         row_c.addWidget(self.author_edit)
 
-        row_c.addWidget(QLabel("Mã Model:"))
+        self.lbl_model_caption = QLabel(t("member.lbl_model"))
+        row_c.addWidget(self.lbl_model_caption)
         self.dict_service = get_machine_dict_service()
         self.model_combo = QComboBox()
         self.model_combo.setEditable(True)
@@ -404,14 +461,14 @@ class MemberWorkspaceView(QWidget):
 
         self.btn_reload_models = QPushButton()
         self.btn_reload_models.setIcon(get_theme_manager().get_styled_icon("refresh"))
-        self.btn_reload_models.setToolTip("Tải lại danh sách Model từ file Excel từ điển (file_loaimay_nhommail.xlsx) [F5]")
+        self.btn_reload_models.setToolTip(t("member.btn_reload_models_tooltip"))
         self.btn_reload_models.clicked.connect(self._reload_models_from_excel)
         row_c.addWidget(self.btn_reload_models)
 
         row_c.addStretch()
         banner_layout.addLayout(row_c)
 
-        main_layout.addWidget(banner_group)
+        main_layout.addWidget(self.banner_group)
 
         # ---------------------------------------------------------------------
         # Zone 2: 3 Input Tables conforming to formnguoidung.xlsm
@@ -424,32 +481,32 @@ class MemberWorkspaceView(QWidget):
         cttt_layout.setContentsMargins(4, 4, 4, 4)
 
         cttt_bar = QHBoxLayout()
-        cttt_title = QLabel("2. Danh sách Linh kiện Chỉ thị thao tác (CTTT - Cols A:N & Q)")
-        cttt_title.setFont(QFont("Calibri", 11, QFont.Weight.Bold))
-        cttt_bar.addWidget(cttt_title)
+        self.lbl_cttt_title = QLabel(t("member.cttt_title"))
+        self.lbl_cttt_title.setFont(QFont("Calibri", 11, QFont.Weight.Bold))
+        cttt_bar.addWidget(self.lbl_cttt_title)
         cttt_bar.addStretch()
 
-        self.btn_add_row = QPushButton("Thêm dòng")
+        self.btn_add_row = QPushButton(t("member.btn_add_row"))
         self.btn_add_row.setIcon(get_theme_manager().get_styled_icon("folder"))
         self.btn_add_row.clicked.connect(lambda: self.add_cttt_row())
         cttt_bar.addWidget(self.btn_add_row)
 
-        self.btn_remove_row = QPushButton("Xóa dòng")
+        self.btn_remove_row = QPushButton(t("member.btn_remove_row"))
         self.btn_remove_row.setIcon(get_theme_manager().get_styled_icon("x-circle"))
         self.btn_remove_row.clicked.connect(self.remove_selected_cttt_row)
         cttt_bar.addWidget(self.btn_remove_row)
 
-        self.btn_import_excel = QPushButton("Nhập từ Excel/CSV...")
+        self.btn_import_excel = QPushButton(t("member.btn_import_excel"))
         self.btn_import_excel.setIcon(get_theme_manager().get_styled_icon("download"))
         self.btn_import_excel.clicked.connect(self.import_cttt_from_file)
         cttt_bar.addWidget(self.btn_import_excel)
 
-        self.btn_paste_clipboard = QPushButton("Dán Clipboard")
+        self.btn_paste_clipboard = QPushButton(t("member.btn_paste_clipboard"))
         self.btn_paste_clipboard.setIcon(get_theme_manager().get_styled_icon("file-spreadsheet"))
         self.btn_paste_clipboard.clicked.connect(self.paste_cttt_from_clipboard)
         cttt_bar.addWidget(self.btn_paste_clipboard)
 
-        self.btn_clear_table = QPushButton("Xóa hết")
+        self.btn_clear_table = QPushButton(t("member.btn_clear_table"))
         self.btn_clear_table.setIcon(get_theme_manager().get_styled_icon("refresh"))
         self.btn_clear_table.clicked.connect(self.clear_cttt_table)
         cttt_bar.addWidget(self.btn_clear_table)
@@ -458,23 +515,7 @@ class MemberWorkspaceView(QWidget):
 
         self.cttt_table = QTableWidget(0, 15)
         self.cttt_table.setMinimumHeight(280)
-        self.cttt_table.setHorizontalHeaderLabels([
-            "Trang CTTT",
-            "Mã Linh Kiện",
-            "Tên Linh Kiện",
-            "Số Lượng",
-            "SL PLM (Tham chiếu)",
-            "SL R3 (Tham chiếu)",
-            "Giải Thích Sai Khác",
-            "Kết Quả So Sánh",
-            "Unit / Công đoạn",
-            "Người Phụ Trách",
-            "So Sánh CTTT vs PLM",
-            "Rev PLM",
-            "So Sánh CTTT vs R3",
-            "Rev R3",
-            "So Sánh Rev PLM vs R3",
-        ])
+        self._update_cttt_table_headers()
         self.cttt_table.verticalHeader().setDefaultSectionSize(32)
         self.cttt_table.verticalHeader().setMinimumSectionSize(28)
         self.cttt_table.setShowGrid(True)
@@ -496,10 +537,19 @@ class MemberWorkspaceView(QWidget):
         self.cttt_table.setColumnWidth(12, 135) # So Sánh CTTT vs R3
         self.cttt_table.setColumnWidth(13, 75)  # Rev R3
         self.cttt_table.setColumnWidth(14, 150) # So Sánh Rev PLM vs R3
+        setup_interactive_table(
+            self.cttt_table,
+            min_section_size=55,
+            default_widths={
+                0: 85, 1: 125, 2: 200, 3: 80, 4: 130, 5: 130, 6: 170,
+                7: 120, 8: 120, 9: 120, 10: 140, 11: 80, 12: 135, 13: 80, 14: 150,
+            },
+            stretch_cols=[2, 6],
+        )
         self.cttt_table.setAlternatingRowColors(True)
         cttt_layout.addWidget(self.cttt_table)
 
-        self.main_tab_widget.addTab(cttt_widget, "1. Linh kiện CTTT (A:N)")
+        self.main_tab_widget.addTab(cttt_widget, t("member.tab_cttt"))
         self.main_tab_widget.setTabIcon(0, get_theme_manager().get_styled_icon("file-spreadsheet"))
 
         # Tab 2: MSI Table (35 Canonical Rows x 12 Columns)
@@ -508,12 +558,12 @@ class MemberWorkspaceView(QWidget):
         msi_layout.setContentsMargins(4, 4, 4, 4)
 
         msi_bar = QHBoxLayout()
-        msi_title = QLabel("Quản lý Barcode & 3 Ký tự Cố định MSI (35 Cụm Unit & Thân máy HONTAI)")
-        msi_title.setFont(QFont("Calibri", 11, QFont.Weight.Bold))
-        msi_bar.addWidget(msi_title)
+        self.lbl_msi_title = QLabel(t("member.msi_title"))
+        self.lbl_msi_title.setFont(QFont("Calibri", 11, QFont.Weight.Bold))
+        msi_bar.addWidget(self.lbl_msi_title)
         msi_bar.addStretch()
 
-        self.btn_clear_msi = QPushButton("Đặt lại 35 Unit")
+        self.btn_clear_msi = QPushButton(t("member.btn_reset_msi"))
         self.btn_clear_msi.setIcon(get_theme_manager().get_styled_icon("refresh"))
         self.btn_clear_msi.clicked.connect(self._populate_canonical_msi_table)
         msi_bar.addWidget(self.btn_clear_msi)
@@ -521,76 +571,78 @@ class MemberWorkspaceView(QWidget):
 
         self.msi_table = QTableWidget(0, 12)
         self.msi_table.setMinimumHeight(240)
-        self.msi_table.setHorizontalHeaderLabels([
-            "Mã LK Barcode",
-            "Mã UNIT/Bản mạch",
-            "Tên UNIT",
-            "3 Ký tự MSI",
-            "SEVICE",
-            "ABS",
-            "Trang CTTT",
-            "Điện áp",
-            "Loại Label",
-            "Tên phụ trách",
-            "Kết quả so sánh",
-            "Ghi chú",
-        ])
+        self._update_msi_table_headers()
         self.msi_table.verticalHeader().setDefaultSectionSize(32)
         self.msi_table.verticalHeader().setMinimumSectionSize(28)
         self.msi_table.setShowGrid(True)
         m_header = self.msi_table.horizontalHeader()
         m_header.setDefaultSectionSize(110)
         self.msi_table.setColumnWidth(2, 190)
+        setup_interactive_table(
+            self.msi_table,
+            min_section_size=60,
+            default_widths={2: 190},
+            stretch_cols=[2, 11],
+        )
         self.msi_table.setAlternatingRowColors(True)
         self.msi_table.cellClicked.connect(self._on_msi_table_row_selected)
         msi_layout.addWidget(self.msi_table)
 
         # MSI Quick Edit Panel
-        msi_edit_box = QGroupBox("Chỉnh sửa nhanh dòng MSI được chọn (Quick-Edit Panel)")
-        msi_edit_layout = QHBoxLayout(msi_edit_box)
+        self.msi_edit_box = QGroupBox(t("member.group_msi_quick_edit"))
+        msi_edit_layout = QHBoxLayout(self.msi_edit_box)
 
         col1_layout = QVBoxLayout()
-        col1_layout.addWidget(QLabel("Mã LK Barcode:"))
+        self.lbl_msi_barcode = QLabel(t("member.lbl_msi_barcode"))
+        col1_layout.addWidget(self.lbl_msi_barcode)
         self.msi_barcode_edit = QLineEdit()
-        self.msi_barcode_edit.setPlaceholderText("VD: 302FP93010")
+        self.msi_barcode_edit.setPlaceholderText(t("member.msi_barcode_placeholder"))
         col1_layout.addWidget(self.msi_barcode_edit)
-        col1_layout.addWidget(QLabel("Mã UNIT / Bản mạch:"))
+        self.lbl_msi_unit_code = QLabel(t("member.lbl_msi_unit_code"))
+        col1_layout.addWidget(self.lbl_msi_unit_code)
         self.msi_unit_code_edit = QLineEdit()
-        self.msi_unit_code_edit.setPlaceholderText("VD: 302FP93010")
+        self.msi_unit_code_edit.setPlaceholderText(t("member.msi_unit_code_placeholder"))
         col1_layout.addWidget(self.msi_unit_code_edit)
-        col1_layout.addWidget(QLabel("Tên UNIT:"))
+        self.lbl_msi_unit_name = QLabel(t("member.lbl_msi_unit_name"))
+        col1_layout.addWidget(self.lbl_msi_unit_name)
         self.msi_unit_name_edit = QLineEdit()
-        self.msi_unit_name_edit.setPlaceholderText("VD: LSU UNIT")
+        self.msi_unit_name_edit.setPlaceholderText(t("member.msi_unit_name_placeholder"))
         col1_layout.addWidget(self.msi_unit_name_edit)
         msi_edit_layout.addLayout(col1_layout)
 
         col2_layout = QVBoxLayout()
-        col2_layout.addWidget(QLabel("3 ký tự cố định MSI:"))
+        self.lbl_msi_code = QLabel(t("member.lbl_msi_code"))
+        col2_layout.addWidget(self.lbl_msi_code)
         self.msi_code_edit = QLineEdit()
-        self.msi_code_edit.setPlaceholderText("VD: 1HN")
+        self.msi_code_edit.setPlaceholderText(t("member.msi_code_placeholder"))
         col2_layout.addWidget(self.msi_code_edit)
-        col2_layout.addWidget(QLabel("SEVICE Comment (nếu có):"))
+        self.lbl_msi_service = QLabel(t("member.lbl_msi_service"))
+        col2_layout.addWidget(self.lbl_msi_service)
         self.msi_service_edit = QLineEdit()
-        self.msi_service_edit.setPlaceholderText("VD: -")
+        self.msi_service_edit.setPlaceholderText(t("member.msi_service_placeholder"))
         col2_layout.addWidget(self.msi_service_edit)
-        col2_layout.addWidget(QLabel("ABS (Phán định chất lượng):"))
+        self.lbl_msi_abs = QLabel(t("member.lbl_msi_abs"))
+        col2_layout.addWidget(self.lbl_msi_abs)
         self.msi_abs_combo = QComboBox()
         self.msi_abs_combo.addItems(["OK", "NG", "N/A", "-"])
         col2_layout.addWidget(self.msi_abs_combo)
         msi_edit_layout.addLayout(col2_layout)
 
         col3_layout = QVBoxLayout()
-        col3_layout.addWidget(QLabel("Điện áp (Voltage):"))
+        self.lbl_msi_volt = QLabel(t("member.lbl_msi_volt"))
+        col3_layout.addWidget(self.lbl_msi_volt)
         self.msi_volt_combo = QComboBox()
         self.msi_volt_combo.addItems(["220V", "110V", "100V", "DC24V", "DC5V", "-"])
         col3_layout.addWidget(self.msi_volt_combo)
-        col3_layout.addWidget(QLabel("Loại nhãn (Label Type):"))
+        self.lbl_msi_label_type = QLabel(t("member.lbl_msi_label_type"))
+        col3_layout.addWidget(self.lbl_msi_label_type)
         self.msi_label_type_combo = QComboBox()
         self.msi_label_type_combo.addItems(["BARCODE", "QR", "SERIAL", "CAUTION"])
         col3_layout.addWidget(self.msi_label_type_combo)
 
-        col3_layout.addWidget(QLabel("Phán định MSI:"))
-        self.lbl_msi_badge = QLabel("Chưa kiểm tra")
+        self.lbl_msi_verdict = QLabel(t("member.lbl_msi_verdict"))
+        col3_layout.addWidget(self.lbl_msi_verdict)
+        self.lbl_msi_badge = QLabel(t("member.msi_badge_untested"))
         self.lbl_msi_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.lbl_msi_badge.setStyleSheet(
             "background-color: #e9ecef; font-weight: bold; border-radius: 4px; padding: 4px;"
@@ -598,14 +650,14 @@ class MemberWorkspaceView(QWidget):
         col3_layout.addWidget(self.lbl_msi_badge)
         msi_edit_layout.addLayout(col3_layout)
 
-        self.btn_apply_msi_edit = QPushButton("Cập nhật\nvào bảng MSI")
+        self.btn_apply_msi_edit = QPushButton(t("member.btn_apply_msi_edit"))
         self.btn_apply_msi_edit.setIcon(get_theme_manager().get_styled_icon("check-circle", color="#FFFFFF"))
         self.btn_apply_msi_edit.setStyleSheet("font-weight: bold; padding: 8px 16px; background-color: #0d6efd; color: white;")
         self.btn_apply_msi_edit.clicked.connect(self._apply_msi_quick_edit)
         msi_edit_layout.addWidget(self.btn_apply_msi_edit)
 
-        msi_layout.addWidget(msi_edit_box)
-        self.main_tab_widget.addTab(msi_widget, "2. Quản lý MSI (35 Unit)")
+        msi_layout.addWidget(self.msi_edit_box)
+        self.main_tab_widget.addTab(msi_widget, t("member.tab_msi"))
         self.main_tab_widget.setTabIcon(1, get_theme_manager().get_styled_icon("filter"))
 
         # Tab 3: Label 7980 / 7990 Table (12 Columns)
@@ -614,22 +666,22 @@ class MemberWorkspaceView(QWidget):
         label_layout.setContentsMargins(4, 4, 4, 4)
 
         lbl_bar = QHBoxLayout()
-        lbl_title = QLabel("Quản lý Tem Nhãn LCP 7980 & Nhãn Cao Áp 7990 (Sheet Label_7980_7990)")
-        lbl_title.setFont(QFont("Calibri", 11, QFont.Weight.Bold))
-        lbl_bar.addWidget(lbl_title)
+        self.lbl_label_title = QLabel(t("member.label_title"))
+        self.lbl_label_title.setFont(QFont("Calibri", 11, QFont.Weight.Bold))
+        lbl_bar.addWidget(self.lbl_label_title)
         lbl_bar.addStretch()
 
-        self.btn_add_label_row = QPushButton("Thêm dòng nhãn")
+        self.btn_add_label_row = QPushButton(t("member.btn_add_label_row"))
         self.btn_add_label_row.setIcon(get_theme_manager().get_styled_icon("folder"))
         self.btn_add_label_row.clicked.connect(lambda: self.add_label_row())
         lbl_bar.addWidget(self.btn_add_label_row)
 
-        self.btn_remove_label_row = QPushButton("Xóa dòng nhãn")
+        self.btn_remove_label_row = QPushButton(t("member.btn_remove_label_row"))
         self.btn_remove_label_row.setIcon(get_theme_manager().get_styled_icon("x-circle"))
         self.btn_remove_label_row.clicked.connect(self.remove_selected_label_row)
         lbl_bar.addWidget(self.btn_remove_label_row)
 
-        self.btn_clear_label_table = QPushButton("Xóa hết nhãn")
+        self.btn_clear_label_table = QPushButton(t("member.btn_clear_label_table"))
         self.btn_clear_label_table.setIcon(get_theme_manager().get_styled_icon("refresh"))
         self.btn_clear_label_table.clicked.connect(self.clear_label_table)
         lbl_bar.addWidget(self.btn_clear_label_table)
@@ -637,58 +689,54 @@ class MemberWorkspaceView(QWidget):
 
         self.label_table = QTableWidget(0, 12)
         self.label_table.setMinimumHeight(240)
-        self.label_table.setHorizontalHeaderLabels([
-            "Công đoạn (7980)",
-            "Trang CTTT (7980)",
-            "Mã label (7980)",
-            "Tên label (7980)",
-            "Số lượng (7980)",
-            "Phụ trách (7980)",
-            "Công đoạn (7990)",
-            "Trang CTTT (7990)",
-            "Mã label (7990)",
-            "Tên label (7990)",
-            "Số lượng (7990)",
-            "Phụ trách (7990)",
-        ])
+        self._update_label_table_headers()
         self.label_table.verticalHeader().setDefaultSectionSize(32)
         self.label_table.verticalHeader().setMinimumSectionSize(28)
         self.label_table.setShowGrid(True)
         l_header = self.label_table.horizontalHeader()
         l_header.setDefaultSectionSize(115)
+        setup_interactive_table(
+            self.label_table,
+            min_section_size=60,
+            stretch_cols=[3, 9],
+        )
         self.label_table.setAlternatingRowColors(True)
         label_layout.addWidget(self.label_table)
 
         # Label Quick Spec Fields (Backward Compatibility)
-        lbl_quick_box = QGroupBox("Thông tin quy cách kiểm tra nhãn (Label Specifications)")
-        lbl_quick_layout = QHBoxLayout(lbl_quick_box)
+        self.lbl_quick_box = QGroupBox(t("member.group_label_specs"))
+        lbl_quick_layout = QHBoxLayout(self.lbl_quick_box)
 
         l_col1 = QVBoxLayout()
-        l_col1.addWidget(QLabel("Loại nhãn quản lý:"))
+        self.lbl_label_spec_type = QLabel(t("member.lbl_label_spec_type"))
+        l_col1.addWidget(self.lbl_label_spec_type)
         self.label_spec_combo = QComboBox()
         self.label_spec_combo.addItems(["Label 7980 (Kyocera Standard)", "Label 7990 (High Voltage)", "Label LCP"])
         l_col1.addWidget(self.label_spec_combo)
-        l_col1.addWidget(QLabel("Mã số nhãn linh kiện:"))
+        self.lbl_label_part_code = QLabel(t("member.lbl_label_part_code"))
+        l_col1.addWidget(self.lbl_label_part_code)
         self.label_code_edit = QLineEdit()
-        self.label_code_edit.setPlaceholderText("VD: 7980-VN-001")
+        self.label_code_edit.setPlaceholderText(t("member.label_code_placeholder"))
         l_col1.addWidget(self.label_code_edit)
         lbl_quick_layout.addLayout(l_col1)
 
         l_col2 = QVBoxLayout()
-        l_col2.addWidget(QLabel("Vị trí dán trên CTTT:"))
+        self.lbl_label_pos = QLabel(t("member.lbl_label_pos"))
+        l_col2.addWidget(self.lbl_label_pos)
         self.label_pos_edit = QLineEdit()
-        self.label_pos_edit.setPlaceholderText("VD: Mặt trên vỏ khung LSU - Trang 03")
+        self.label_pos_edit.setPlaceholderText(t("member.label_pos_placeholder"))
         l_col2.addWidget(self.label_pos_edit)
-        l_col2.addWidget(QLabel("Quy cách kiểm tra:"))
+        self.lbl_label_check_spec = QLabel(t("member.lbl_label_check_spec"))
+        l_col2.addWidget(self.lbl_label_check_spec)
         self.label_check_combo = QComboBox()
         self.label_check_combo.addItems([
-            "Dán phẳng, không bọt khí, đúng chiều mũi tên",
+            t("member.label_check_default"),
         ])
         l_col2.addWidget(self.label_check_combo)
         lbl_quick_layout.addLayout(l_col2)
 
-        label_layout.addWidget(lbl_quick_box)
-        self.main_tab_widget.addTab(label_widget, "3. Nhãn LCP 7980 / 7990")
+        label_layout.addWidget(self.lbl_quick_box)
+        self.main_tab_widget.addTab(label_widget, t("member.tab_label"))
         self.main_tab_widget.setTabIcon(2, get_theme_manager().get_styled_icon("calendar"))
 
         main_layout.addWidget(self.main_tab_widget)
@@ -698,7 +746,7 @@ class MemberWorkspaceView(QWidget):
         # ---------------------------------------------------------------------
         action_bar = QHBoxLayout()
 
-        self.btn_self_check = QPushButton("Kiểm tra Sơ bộ (Self-Check PLM & R3)")
+        self.btn_self_check = QPushButton(t("member.btn_self_check"))
         self.btn_self_check.setIcon(get_theme_manager().get_styled_icon("search", color="#FFFFFF"))
         self.btn_self_check.setMinimumHeight(44)
         self.btn_self_check.setFont(QFont("Calibri", 10, QFont.Weight.Bold))
@@ -708,13 +756,13 @@ class MemberWorkspaceView(QWidget):
         self.btn_self_check.clicked.connect(self.run_preliminary_self_check)
         action_bar.addWidget(self.btn_self_check)
 
-        self.lbl_check_summary = QLabel("Chưa kiểm tra đối chiếu")
+        self.lbl_check_summary = QLabel(t("member.check_summary_untested"))
         self.lbl_check_summary.setFont(QFont("Calibri", 10, QFont.Weight.Bold))
         action_bar.addWidget(self.lbl_check_summary)
 
         action_bar.addStretch()
 
-        self.btn_unlock = QPushButton("Mở khóa chỉnh sửa file")
+        self.btn_unlock = QPushButton(t("member.btn_unlock"))
         self.btn_unlock.setIcon(get_theme_manager().get_styled_icon("refresh", color="#FFFFFF"))
         self.btn_unlock.setMinimumHeight(44)
         self.btn_unlock.setFont(QFont("Calibri", 10, QFont.Weight.Bold))
@@ -724,17 +772,182 @@ class MemberWorkspaceView(QWidget):
         self.btn_unlock.clicked.connect(self.unlock_submission)
         action_bar.addWidget(self.btn_unlock)
 
-        self.btn_submit = QPushButton("Xác nhận Hoàn Thành (Đóng dấu Q2 = OK)")
+        self.btn_submit = QPushButton(t("member.btn_submit"))
         self.btn_submit.setIcon(get_theme_manager().get_styled_icon("check-circle", color="#FFFFFF"))
         self.btn_submit.setMinimumHeight(44)
         self.btn_submit.setFont(QFont("Calibri", 10, QFont.Weight.Bold))
         self.btn_submit.setStyleSheet(
             "background-color: #10B981; color: white; border-radius: 4px; padding: 6px 22px;"
         )
+        self.btn_submit.clicked.connect(self.submit_data)
+        action_bar.addWidget(self.btn_submit)
+
         main_layout.addLayout(action_bar)
 
         scroll_area.setWidget(content_widget)
         outer_layout.addWidget(scroll_area)
+
+    def _update_cttt_table_headers(self) -> None:
+        self.cttt_table.setHorizontalHeaderLabels([
+            t("member.col_cttt_page"),
+            t("member.col_part_code"),
+            t("member.col_part_name"),
+            t("member.col_qty"),
+            t("member.col_plm_qty"),
+            t("member.col_r3_qty"),
+            t("member.col_explanation"),
+            t("member.col_comp_result"),
+            t("member.col_subunit"),
+            t("member.col_author"),
+            t("member.col_comp_cttt_plm"),
+            t("member.col_rev_plm"),
+            t("member.col_comp_cttt_r3"),
+            t("member.col_rev_r3"),
+            t("member.col_comp_rev"),
+        ])
+
+    def _update_msi_table_headers(self) -> None:
+        self.msi_table.setHorizontalHeaderLabels([
+            t("member.col_msi_barcode"),
+            t("member.col_msi_unit_code"),
+            t("member.col_msi_unit_name"),
+            t("member.col_msi_3char"),
+            t("member.col_msi_service"),
+            t("member.col_msi_abs"),
+            t("member.col_msi_page"),
+            t("member.col_msi_volt"),
+            t("member.col_msi_label_type"),
+            t("member.col_msi_author"),
+            t("member.col_msi_comp_result"),
+            t("member.col_msi_note"),
+        ])
+
+    def _update_label_table_headers(self) -> None:
+        self.label_table.setHorizontalHeaderLabels([
+            t("member.col_lbl_subunit_7980"),
+            t("member.col_lbl_page_7980"),
+            t("member.col_lbl_code_7980"),
+            t("member.col_lbl_name_7980"),
+            t("member.col_lbl_qty_7980"),
+            t("member.col_lbl_author_7980"),
+            t("member.col_lbl_subunit_7990"),
+            t("member.col_lbl_page_7990"),
+            t("member.col_lbl_code_7990"),
+            t("member.col_lbl_name_7990"),
+            t("member.col_lbl_qty_7990"),
+            t("member.col_lbl_author_7990"),
+        ])
+
+    def retranslate_ui(self) -> None:
+        """Update all visible strings when runtime language changes."""
+        if hasattr(self, "workflow_stepper"):
+            self.workflow_stepper.retranslate_ui()
+        self.banner_group.setTitle(t("member.group_assignment"))
+        self.btn_open_assignment.setText(t("member.btn_open_assignment"))
+        self.btn_select_machine_dir.setText(t("member.btn_select_machine_dir"))
+        self.lbl_assignment_file_caption.setText(t("member.lbl_assignment_file"))
+        if self.current_assignment_file is None:
+            self.lbl_assignment_path.setText(t("member.lbl_assignment_unselected"))
+        self.btn_load_refs.setText(t("member.btn_load_refs"))
+        if self._ref_status_mode == "unloaded":
+            self.lbl_ref_status.setText(t("member.ref_status_unloaded"))
+        elif self._ref_status_mode == "ready":
+            self.lbl_ref_status.setText(t("member.ref_status_ready"))
+        elif self._ref_status_mode == "plm_only":
+            self.lbl_ref_status.setText(t("member.ref_status_plm_only", **self._ref_status_kwargs))
+        elif self._ref_status_mode == "loaded_both":
+            self.lbl_ref_status.setText(t("member.ref_status_loaded_both"))
+        elif self._ref_status_mode == "loaded_both_file":
+            self.lbl_ref_status.setText(t("member.ref_status_loaded_both_file", **self._ref_status_kwargs))
+        self.btn_update_bom.setText(t("member.btn_update_bom"))
+        self.btn_update_bom.setToolTip(t("member.btn_update_bom_tooltip"))
+
+        self.lbl_engineer_caption.setText(t("member.lbl_engineer"))
+        if self._engineer_unassigned and not self.author_edit.text().strip():
+            self.engineer_name = t("member.engineer_unselected")
+            self.lbl_engineer_name.setText(self.engineer_name)
+
+        self.lbl_machine_code_caption.setText(t("member.lbl_machine_code"))
+        self.lbl_department_caption.setText(t("member.lbl_department"))
+        self.department = t(self._dept_key)
+        self.lbl_department.setText(self.department)
+
+        self.lbl_completion_caption.setText(t("member.lbl_completion_status"))
+        if self.is_submitted_ok:
+            self.lbl_submission_seal.setText(t("member.seal_completed"))
+        else:
+            self.lbl_submission_seal.setText(t("member.seal_pending"))
+
+        self.lbl_subunit_caption.setText(t("member.lbl_subunit"))
+        self.lbl_author_caption.setText(t("member.lbl_author"))
+        self.author_edit.setPlaceholderText(t("member.author_placeholder"))
+        self.lbl_model_caption.setText(t("member.lbl_model"))
+        self.btn_reload_models.setToolTip(t("member.btn_reload_models_tooltip"))
+
+        self.lbl_cttt_title.setText(t("member.cttt_title"))
+        self.btn_add_row.setText(t("member.btn_add_row"))
+        self.btn_remove_row.setText(t("member.btn_remove_row"))
+        self.btn_import_excel.setText(t("member.btn_import_excel"))
+        self.btn_paste_clipboard.setText(t("member.btn_paste_clipboard"))
+        self.btn_clear_table.setText(t("member.btn_clear_table"))
+        self._update_cttt_table_headers()
+        self.main_tab_widget.setTabText(0, t("member.tab_cttt"))
+
+        self.lbl_msi_title.setText(t("member.msi_title"))
+        self.btn_clear_msi.setText(t("member.btn_reset_msi"))
+        self._update_msi_table_headers()
+        self.msi_edit_box.setTitle(t("member.group_msi_quick_edit"))
+        self.lbl_msi_barcode.setText(t("member.lbl_msi_barcode"))
+        self.msi_barcode_edit.setPlaceholderText(t("member.msi_barcode_placeholder"))
+        self.lbl_msi_unit_code.setText(t("member.lbl_msi_unit_code"))
+        self.msi_unit_code_edit.setPlaceholderText(t("member.msi_unit_code_placeholder"))
+        self.lbl_msi_unit_name.setText(t("member.lbl_msi_unit_name"))
+        self.msi_unit_name_edit.setPlaceholderText(t("member.msi_unit_name_placeholder"))
+        self.lbl_msi_code.setText(t("member.lbl_msi_code"))
+        self.msi_code_edit.setPlaceholderText(t("member.msi_code_placeholder"))
+        self.lbl_msi_service.setText(t("member.lbl_msi_service"))
+        self.msi_service_edit.setPlaceholderText(t("member.msi_service_placeholder"))
+        self.lbl_msi_abs.setText(t("member.lbl_msi_abs"))
+        self.lbl_msi_volt.setText(t("member.lbl_msi_volt"))
+        self.lbl_msi_label_type.setText(t("member.lbl_msi_label_type"))
+        self.lbl_msi_verdict.setText(t("member.lbl_msi_verdict"))
+        if self._msi_badge_mode == "untested":
+            self.lbl_msi_badge.setText(t("member.msi_badge_untested"))
+        elif self._msi_badge_mode == "ok":
+            self.lbl_msi_badge.setText(t("member.msi_badge_ok", branch=self._msi_badge_branch))
+        elif self._msi_badge_mode == "ng":
+            self.lbl_msi_badge.setText(t("member.msi_badge_ng", branch=self._msi_badge_branch))
+        self.btn_apply_msi_edit.setText(t("member.btn_apply_msi_edit"))
+        self.main_tab_widget.setTabText(1, t("member.tab_msi"))
+
+        self.lbl_label_title.setText(t("member.label_title"))
+        self.btn_add_label_row.setText(t("member.btn_add_label_row"))
+        self.btn_remove_label_row.setText(t("member.btn_remove_label_row"))
+        self.btn_clear_label_table.setText(t("member.btn_clear_label_table"))
+        self._update_label_table_headers()
+        self.lbl_quick_box.setTitle(t("member.group_label_specs"))
+        self.lbl_label_spec_type.setText(t("member.lbl_label_spec_type"))
+        self.lbl_label_part_code.setText(t("member.lbl_label_part_code"))
+        self.label_code_edit.setPlaceholderText(t("member.label_code_placeholder"))
+        self.lbl_label_pos.setText(t("member.lbl_label_pos"))
+        self.label_pos_edit.setPlaceholderText(t("member.label_pos_placeholder"))
+        self.lbl_label_check_spec.setText(t("member.lbl_label_check_spec"))
+        if self.label_check_combo.count() == 1:
+            self.label_check_combo.setItemText(0, t("member.label_check_default"))
+        self.main_tab_widget.setTabText(2, t("member.tab_label"))
+
+        self.btn_self_check.setText(t("member.btn_self_check"))
+        if self._check_summary_mode == "untested":
+            self.lbl_check_summary.setText(t("member.check_summary_untested"))
+        elif self._check_summary_mode == "empty":
+            self.lbl_check_summary.setText(t("member.check_summary_empty"))
+        elif self._check_summary_mode == "result":
+            self.lbl_check_summary.setText(t("member.check_summary_result", **self._check_summary_kwargs))
+        self.btn_unlock.setText(t("member.btn_unlock"))
+        self.btn_submit.setText(t("member.btn_submit"))
+        auto_fit_table_columns(self.cttt_table)
+        auto_fit_table_columns(self.msi_table)
+        auto_fit_table_columns(self.label_table)
 
     # =========================================================================
     # Assignment Auto-Loading
@@ -745,9 +958,9 @@ class MemberWorkspaceView(QWidget):
         if file_path is None:
             selected_file, _ = QFileDialog.getOpenFileName(
                 self,
-                "Mở tệp phân công kỹ sư (formnguoidung)",
+                t("member.dialog.open_assignment_title"),
                 str(self.base_dir),
-                "Excel Files (*.xlsm *.xlsx);;All Files (*)",
+                t("member.dialog.filter_excel_xlsm"),
             )
             if not selected_file:
                 return False
@@ -764,6 +977,7 @@ class MemberWorkspaceView(QWidget):
 
         # 1. Parse Engineer Name from filename stem
         stem = file_path.stem
+        self._engineer_unassigned = False
         self.engineer_name = stem
         self.author_edit.setText(stem)
         self.lbl_engineer_name.setText(stem)
@@ -775,15 +989,16 @@ class MemberWorkspaceView(QWidget):
         # 3. Parse Department from engineer name suffix
         stem_lower = stem.lower()
         if "mecha1" in stem_lower:
-            self.department = "Phòng Cơ 1"
+            self._dept_key = "member.dept.mecha1"
         elif "mecha2" in stem_lower:
-            self.department = "Phòng Cơ 2"
+            self._dept_key = "member.dept.mecha2"
         elif "mecha3" in stem_lower:
-            self.department = "Phòng Cơ 3"
+            self._dept_key = "member.dept.mecha3"
         elif "pthtct" in stem_lower:
-            self.department = "Phụ Trách Hệ Thống Cấu Trúc"
+            self._dept_key = "member.dept.pthtct"
         else:
-            self.department = "Phòng Kỹ Thuật Cơ"
+            self._dept_key = "member.dept.default"
+        self.department = t(self._dept_key)
         self.lbl_department.setText(self.department)
 
         self.lbl_assignment_path.setText(str(file_path))
@@ -801,14 +1016,14 @@ class MemberWorkspaceView(QWidget):
                 q2_val = str(ws_cttt["Q2"].value).strip() if ws_cttt["Q2"].value is not None else ""
                 if q2_val.upper() == "OK":
                     self.is_submitted_ok = True
-                    self.lbl_submission_seal.setText("✅ ĐÃ HOÀN THÀNH (Q2 = OK)")
+                    self.lbl_submission_seal.setText(t("member.seal_completed"))
                     self.lbl_submission_seal.setStyleSheet(
                         "background-color: #C6EFCE; color: #006100; font-weight: bold; border-radius: 4px; padding: 4px 8px;"
                     )
                     self.cttt_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
                 else:
                     self.is_submitted_ok = False
-                    self.lbl_submission_seal.setText("⏳ CHƯA HOÀN THÀNH (Q2 TRỐNG)")
+                    self.lbl_submission_seal.setText(t("member.seal_pending"))
                     self.lbl_submission_seal.setStyleSheet(
                         "background-color: #FFF3CD; color: #856404; font-weight: bold; border-radius: 4px; padding: 4px 8px;"
                     )
@@ -911,6 +1126,9 @@ class MemberWorkspaceView(QWidget):
                             self.label_table.setItem(row_idx, c_idx, QTableWidgetItem(txt))
 
             wb.close()
+            auto_fit_table_columns(self.cttt_table)
+            auto_fit_table_columns(self.msi_table)
+            auto_fit_table_columns(self.label_table)
         except Exception as exc:
             logger.warning("Failed to inspect assignment workbook: %s", exc)
 
@@ -925,7 +1143,7 @@ class MemberWorkspaceView(QWidget):
         if dir_path is None:
             selected_dir = QFileDialog.getExistingDirectory(
                 self,
-                "Chọn thư mục máy",
+                t("member.dialog.select_machine_dir_title"),
                 str(self.base_dir),
             )
             if not selected_dir:
@@ -1123,7 +1341,8 @@ class MemberWorkspaceView(QWidget):
     def clear_cttt_table(self) -> None:
         """Clear all rows from CTTT table."""
         self.cttt_table.setRowCount(0)
-        self.lbl_check_summary.setText("Bảng trống")
+        self._check_summary_mode = "empty"
+        self.lbl_check_summary.setText(t("member.check_summary_empty"))
 
     def _populate_sample_rows(self) -> None:
         """Seed table with typical sub-unit components."""
@@ -1141,6 +1360,7 @@ class MemberWorkspaceView(QWidget):
 
     def _on_author_text_changed(self, new_author: str) -> None:
         """Sync author edit to engineer name."""
+        self._engineer_unassigned = not bool(new_author.strip())
         self.engineer_name = new_author.strip()
         self.lbl_engineer_name.setText(self.engineer_name or "-")
 
@@ -1159,17 +1379,17 @@ class MemberWorkspaceView(QWidget):
             elif models:
                 self.model_combo.setCurrentIndex(0)
             self.model_combo.blockSignals(False)
-            QMessageBox.information(self, "Tải Lại Model", msg)
+            QMessageBox.information(self, t("member.msg.reload_models_title"), t("member.msg.reload_models_ok", count=len(models)))
         else:
-            QMessageBox.warning(self, "Lỗi Tải Lại", msg)
+            QMessageBox.warning(self, t("member.msg.reload_models_error_title"), sanitize_error_for_user(msg))
 
     def import_cttt_from_file(self) -> None:
         """Import component rows from user-selected Excel (.xlsx, .xls) or CSV file."""
         file_path, _ = QFileDialog.getOpenFileName(
             self,
-            "Chọn tệp CTTT (Excel/CSV)",
+            t("member.dialog.import_cttt_title"),
             str(self.base_dir),
-            "Excel / CSV Files (*.xlsx *.xls *.csv);;All Files (*)",
+            t("member.dialog.filter_excel_csv"),
         )
         if not file_path:
             return
@@ -1189,7 +1409,7 @@ class MemberWorkspaceView(QWidget):
             col_page = next((c for c in df.columns if any(k in str(c).upper() for k in ["TRANG", "PAGE"])), None)
 
             if not col_part:
-                QMessageBox.warning(self, "Lỗi định dạng", "Không tìm thấy cột chứa Mã linh kiện trong tệp đã chọn.")
+                QMessageBox.warning(self, t("member.msg.format_error_title"), t("member.msg.missing_part_col"))
                 return
 
             self.clear_cttt_table()
@@ -1208,17 +1428,26 @@ class MemberWorkspaceView(QWidget):
                 self.add_cttt_row(page=p_page, part_code=p_code, part_name=p_name, quantity=p_qty)
                 count += 1
 
-            QMessageBox.information(self, "Thành công", f"Đã nhập thành công {count} linh kiện từ:\n{p.name}")
+            auto_fit_table_columns(self.cttt_table)
+            QMessageBox.information(
+                self,
+                t("common.success"),
+                t("member.msg.import_cttt_ok", count=count, filename=p.name),
+            )
         except Exception as exc:
             logger.error("Failed to import CTTT data: %s", exc)
-            QMessageBox.critical(self, "Lỗi nhập tệp", f"Lỗi đọc tệp CTTT:\n{exc}")
+            QMessageBox.critical(
+                self,
+                t("member.msg.import_cttt_error_title"),
+                t("member.msg.import_cttt_error_body", error=sanitize_error_for_user(exc)),
+            )
 
     def paste_cttt_from_clipboard(self) -> None:
         """Import lines from system clipboard (e.g. copied from Excel table)."""
         clipboard = QApplication.clipboard()
         text = clipboard.text().strip()
         if not text:
-            QMessageBox.warning(self, "Clipboard trống", "Không tìm thấy dữ liệu văn bản trong clipboard.")
+            QMessageBox.warning(self, t("member.msg.clipboard_empty_title"), t("member.msg.clipboard_empty_body"))
             return
 
         lines = [line for line in text.splitlines() if line.strip()]
@@ -1264,7 +1493,12 @@ class MemberWorkspaceView(QWidget):
                 self.add_cttt_row(page=page, part_code=code, part_name=name, quantity=qty, explanation=exp)
                 imported_count += 1
 
-        QMessageBox.information(self, "Dán thành công", f"Đã dán {imported_count} linh kiện từ Clipboard vào bảng CTTT.")
+        auto_fit_table_columns(self.cttt_table)
+        QMessageBox.information(
+            self,
+            t("member.msg.paste_ok_title"),
+            t("member.msg.paste_ok_body", count=imported_count),
+        )
 
     def get_cttt_table_data(self) -> list[dict[str, Any]]:
         """Collect current table items into structured dictionary records."""
@@ -1343,6 +1577,7 @@ class MemberWorkspaceView(QWidget):
             self.msi_table.setItem(idx, 10, item_status)
             # Col 11: Ghi chú
             self.msi_table.setItem(idx, 11, QTableWidgetItem(""))
+        auto_fit_table_columns(self.msi_table)
 
     def _on_msi_table_row_selected(self, row: int, col: int) -> None:
         """Load selected MSI row into the Quick-Edit panel."""
@@ -1395,8 +1630,8 @@ class MemberWorkspaceView(QWidget):
 
         QMessageBox.information(
             self,
-            "Cập nhật thành công",
-            f"Đã cập nhật dữ liệu vào Dòng {current_row + 1} ({self.msi_unit_name_edit.text()}).",
+            t("member.msg.msi_update_ok_title"),
+            t("member.msg.msi_update_ok_body", row=current_row + 1, unit=self.msi_unit_name_edit.text()),
         )
 
     # =========================================================================
@@ -1461,9 +1696,9 @@ class MemberWorkspaceView(QWidget):
         """Allow member to manually point to PLM or R3 BOM files for self-checking."""
         plm_path, _ = QFileDialog.getOpenFileName(
             self,
-            "Chọn tệp BOM PLM (PLM_*.xlsx)",
+            t("member.dialog.select_plm_title"),
             str(self.base_dir),
-            "Excel Files (*.xlsx *.xls);;All Files (*)",
+            t("member.dialog.filter_excel_xlsx"),
         )
         if plm_path:
             try:
@@ -1473,30 +1708,43 @@ class MemberWorkspaceView(QWidget):
                 if "Parts Text" in df.columns and "item_name" not in df.columns:
                     df["item_name"] = df["Parts Text"]
                 self.plm_data = df
-                self.lbl_ref_status.setText(f"PLM: {Path(plm_path).name}")
+                self._ref_status_mode = "plm_only"
+                self._ref_status_kwargs = {"filename": Path(plm_path).name}
+                self.lbl_ref_status.setText(t("member.ref_status_plm_only", filename=Path(plm_path).name))
                 self.lbl_ref_status.setStyleSheet("color: #10B981; font-weight: bold;")
             except Exception as exc:
-                QMessageBox.warning(self, "Lỗi nạp PLM", f"Không thể đọc tệp PLM: {exc}")
+                QMessageBox.warning(
+                    self,
+                    t("member.msg.plm_load_error_title"),
+                    t("member.msg.plm_load_error_body", error=sanitize_error_for_user(exc)),
+                )
 
         r3_path, _ = QFileDialog.getOpenFileName(
             self,
-            "Chọn tệp BOM R3 (R3_*.xls)",
+            t("member.dialog.select_r3_title"),
             str(self.base_dir),
-            "Excel Files (*.xls *.xlsx);;All Files (*)",
+            t("member.dialog.filter_excel_xls"),
         )
         if r3_path:
             try:
                 from src.automation.sap.parser import parse_r3_cs12_file
                 self.r3_data = parse_r3_cs12_file(Path(r3_path))
-                self.lbl_ref_status.setText(f"Đã nạp PLM & R3 ({Path(r3_path).name})")
+                self._ref_status_mode = "loaded_both_file"
+                self._ref_status_kwargs = {"filename": Path(r3_path).name}
+                self.lbl_ref_status.setText(t("member.ref_status_loaded_both_file", filename=Path(r3_path).name))
                 self.lbl_ref_status.setStyleSheet("color: #10B981; font-weight: bold;")
             except Exception:
                 try:
                     self.r3_data = pd.read_excel(r3_path)
-                    self.lbl_ref_status.setText("Đã nạp PLM & R3")
+                    self._ref_status_mode = "loaded_both"
+                    self.lbl_ref_status.setText(t("member.ref_status_loaded_both"))
                     self.lbl_ref_status.setStyleSheet("color: #10B981; font-weight: bold;")
                 except Exception as exc:
-                    QMessageBox.warning(self, "Lỗi nạp R3", f"Không thể đọc tệp R3: {exc}")
+                    QMessageBox.warning(
+                        self,
+                        t("member.msg.r3_load_error_title"),
+                        t("member.msg.r3_load_error_body", error=sanitize_error_for_user(exc)),
+                    )
 
     def _open_bom_update_dialog(self) -> None:
         """Open BOM Update Dialog (modernizing Buttons 7 & 8 VBA) with current machine directory."""
@@ -1514,7 +1762,8 @@ class MemberWorkspaceView(QWidget):
         self.plm_data = plm_data
         self.r3_data = r3_data
         if plm_data is not None or r3_data is not None:
-            self.lbl_ref_status.setText("BOM PLM & R3 sẵn sàng")
+            self._ref_status_mode = "ready"
+            self.lbl_ref_status.setText(t("member.ref_status_ready"))
             self.lbl_ref_status.setStyleSheet("color: #10B981; font-weight: bold;")
             if hasattr(self, "workflow_stepper"):
                 self.workflow_stepper.set_step_completed(0, True)
@@ -1524,7 +1773,7 @@ class MemberWorkspaceView(QWidget):
         """Execute instant three-way self-check on CTTT & MSI with soft green/red styling."""
         row_count = self.cttt_table.rowCount()
         if row_count == 0:
-            QMessageBox.warning(self, "Cảnh báo", "Bảng linh kiện CTTT chưa có dữ liệu để kiểm tra đối chiếu.")
+            QMessageBox.warning(self, t("common.warning"), t("member.msg.empty_cttt_check"))
             return {"status": "EMPTY", "ok_count": 0, "ng_count": 0, "total": 0}
 
         # Auto-discover reference data from machine folder if not in memory
@@ -1673,18 +1922,24 @@ class MemberWorkspaceView(QWidget):
             master_service="",
         )
         if msi_res["status"] == "OK":
-            self.lbl_msi_badge.setText(f"MSI OK (Nhánh {msi_res['branch']})")
+            self._msi_badge_mode = "ok"
+            self._msi_badge_branch = str(msi_res["branch"])
+            self.lbl_msi_badge.setText(t("member.msi_badge_ok", branch=msi_res["branch"]))
             self.lbl_msi_badge.setStyleSheet(
                 "background-color: #C6EFCE; color: #006100; font-weight: bold; border-radius: 4px; padding: 4px;"
             )
         else:
-            self.lbl_msi_badge.setText(f"MSI NG (Nhánh {msi_res['branch']})")
+            self._msi_badge_mode = "ng"
+            self._msi_badge_branch = str(msi_res["branch"])
+            self.lbl_msi_badge.setText(t("member.msi_badge_ng", branch=msi_res["branch"]))
             self.lbl_msi_badge.setStyleSheet(
                 "background-color: #FFC7CE; color: #9C0006; font-weight: bold; border-radius: 4px; padding: 4px;"
             )
 
         # Update Summary Label
-        summary_text = f"Kết quả: {ok_count} OK, {ng_count} NG / Tổng {row_count} linh kiện"
+        self._check_summary_mode = "result"
+        self._check_summary_kwargs = {"ok": ok_count, "ng": ng_count, "total": row_count}
+        summary_text = t("member.check_summary_result", ok=ok_count, ng=ng_count, total=row_count)
         self.lbl_check_summary.setText(summary_text)
         if ng_count > 0:
             self.lbl_check_summary.setStyleSheet("color: #dc3545; font-weight: bold;")
@@ -1732,7 +1987,7 @@ class MemberWorkspaceView(QWidget):
         """Validate, stamp CTTT!Q2='OK' (green fill), save assignment file, and emit signal."""
         rows = self.get_cttt_table_data()
         if not rows:
-            QMessageBox.warning(self, "Cảnh báo", "Bảng CTTT không có dữ liệu để xác nhận hoàn thành.")
+            QMessageBox.warning(self, t("common.warning"), t("member.msg.empty_cttt_submit"))
             return None
 
         # Check for unaddressed NG items without explanation
@@ -1740,10 +1995,8 @@ class MemberWorkspaceView(QWidget):
         if ng_items:
             reply = QMessageBox.warning(
                 self,
-                "Cảnh báo sai khác chưa giải trình",
-                f"Có {len(ng_items)} linh kiện bị NG nhưng chưa điền Giải thích:\n"
-                + ", ".join(ng_items[:5])
-                + "\n\nBạn có muốn tiếp tục lưu và xác nhận hoàn thành không?",
+                t("member.msg.confirm_unexplained_ng_title"),
+                t("member.msg.confirm_unexplained_ng_body", count=len(ng_items), parts=", ".join(ng_items[:5])),
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             )
             if reply == QMessageBox.StandardButton.No:
@@ -1877,7 +2130,7 @@ class MemberWorkspaceView(QWidget):
             logger.info("Đã đóng dấu phê duyệt Q2='OK' thành công vào file: %s", target_file.name)
 
             self.is_submitted_ok = True
-            self.lbl_submission_seal.setText("✅ ĐÃ HOÀN THÀNH (Q2 = OK)")
+            self.lbl_submission_seal.setText(t("member.seal_completed"))
             self.lbl_submission_seal.setStyleSheet(
                 "background-color: #C6EFCE; color: #006100; font-weight: bold; border-radius: 4px; padding: 4px 8px;"
             )
@@ -1904,15 +2157,17 @@ class MemberWorkspaceView(QWidget):
 
             QMessageBox.information(
                 self,
-                "Xác nhận hoàn thành thành công",
-                f"Đã đóng dấu Q2 = OK và lưu file thành công!\n"
-                f"Tệp lưu tại: {target_file.name}\n"
-                f"Số lượng linh kiện: {len(rows)}",
+                t("member.msg.submit_ok_title"),
+                t("member.msg.submit_ok_body", filename=target_file.name, count=len(rows)),
             )
             return target_file
         except Exception as exc:
             logger.error("Failed to write submission workbook: %s", exc)
-            QMessageBox.critical(self, "Lỗi ghi dữ liệu", f"Không thể xuất tệp dữ liệu:\n{exc}")
+            QMessageBox.critical(
+                self,
+                t("member.msg.submit_error_title"),
+                t("member.msg.submit_error_body", error=sanitize_error_for_user(exc)),
+            )
             return None
 
     def unlock_submission(self) -> None:
@@ -1933,7 +2188,7 @@ class MemberWorkspaceView(QWidget):
                 logger.warning("Could not clear Q2 in file: %s", exc)
 
         self.is_submitted_ok = False
-        self.lbl_submission_seal.setText("⏳ CHƯA HOÀN THÀNH (Q2 TRỐNG)")
+        self.lbl_submission_seal.setText(t("member.seal_pending"))
         self.lbl_submission_seal.setStyleSheet(
             "background-color: #FFF3CD; color: #856404; font-weight: bold; border-radius: 4px; padding: 4px 8px;"
         )
@@ -1952,4 +2207,4 @@ class MemberWorkspaceView(QWidget):
             self.stepper.set_step_completed(1, False)
             self.stepper.set_current_step(1)
 
-        QMessageBox.information(self, "Mở khóa thành công", "Đã đặt lại cờ Q2 và mở khóa để chỉnh sửa file CTTT.")
+        QMessageBox.information(self, t("member.msg.unlock_ok_title"), t("member.msg.unlock_ok_body"))

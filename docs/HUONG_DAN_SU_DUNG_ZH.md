@@ -1,10 +1,41 @@
-# SSBOM Manager 使用指南 (v1.0.7)
+# SSBOM Manager 使用指南 (v1.1.4)
 
-本文根据对机种代码 **110C3M3AK0**（Model Virgo）的一次实际操作，说明软件的各项功能。截图均在该次操作中直接从软件截取。在 v1.0.6 上拍摄的截图，状态栏显示 v1.0.6；这些步骤的操作和界面在 v1.0.7 中没有变化。
+本文根据对机种代码 **110C3M3AK0**（Model Virgo）的一次实际操作，说明软件的各项功能。截图均在该次操作中直接从软件截取。在 v1.0.6 上拍摄的截图，状态栏显示 v1.0.6；这些步骤的核心业务操作在 v1.1.0 中保持一致。
 
-软件界面文字为越南语。本文按界面原样引用按钮名称，并附上说明。
+**自 v1.1.0 起，软件支持在“越南语（Tiếng Việt）”、“日语（日本語）”与“简体中文（中文）”之间实时切换全部界面语言，无需重启软件。** 本文部分历史业务截图在越南语界面下截取，切换到简体中文后，所有菜单、按钮、表格列头及提示对话框均会直接显示为中文。
 
 在 HTML 版本中，可使用页面顶部的语言切换按钮和**左侧菜单**跳转到各个章节。
+
+## v1.1.4（及 v1.1.3 / v1.1.2 / v1.1.0）版本更新内容
+
+- **项目状态自动保存与断点续做功能（Project Resume & Disk-Truth Recovery - v1.1.4 - 最新）：**
+  - **磁盘项目状态自动持久化（`.ssbom_project.json`）：** 自动记录每个机种代码（如 `110C103NL0`）的 BOM 来源状态（`PLM`、`SAP R3`）、工序负责人文件完成数（`CTTT!Q2 = OK`）、已归档汇总数据（`phutrach/`）以及当前停留的步骤（步骤 1..4）。
+  - **步骤 1.1 智能续做提示条（Auto-Resume Banner）：** 次日重新打开软件时，系统会自动检测磁盘上未完成的项目，并显示绿色提示条与**“从步骤 3 继续：跟踪与汇总 CTTT ➔”**按钮，无需重做步骤 1 和步骤 2 即可一键直达步骤 3。
+  - **“📂 打开进行中的项目...”对话框：** 支持扫描并查看磁盘上所有已创建项目的实时进度（包括 `<Model>\<阶段>\<YYYY.MM>\<机种代码>` 层级目录），或手动浏览任意机种文件夹并直接跳转到步骤 2、步骤 3 或步骤 4。
+  - **成员文件防覆盖安全保护（Fail-Safe Overwrite Guard）：** 自动解锁顶部“3. 跟踪负责人文件”导航栏与“检查 CTTT 进度”快捷按钮，并防止在点击“继续下一步”时误覆盖已有的成员 `.xlsm` 文件。
+
+- **全面升级 UI/UX、智能表格列宽调节与自动同步分配（v1.1.3 - 最新）：**
+  - **全部 14 个表格支持自由拖拽列宽与智能自适应（Smart Auto-Fit）：** 所有数据表和 BOM 树均开放自由拖拽列宽（Interactive），支持像 Excel 一样双击列分隔线自动适应最长内容，或右键点击表头一键自适应单列/全部列。
+  - **输入机种代码时自动识别机种并筛选负责人：** 在表格 1.2 中输入或粘贴机种代码时，系统自动识别所属机种、同步 `1.1 机种型号`，并自动筛选表格 1.3 中对应的工序负责人（同时支持单机种与多机种混合项目），新增“重新加载负责人”按钮。
+  - **彻底解决小屏幕（1366×768）及高缩放（125%–150% DPI）下按钮重叠与文字遮挡：** 修复更新主 BOM 对话框中“选择文件”按钮重叠、机种管理对话框按钮遮挡问题，并将步骤 1、2、4、成员工作区及 PLM/SAP 下载界面的密集按钮栏重构为清晰的多行布局。
+  - **全局同步暗色模式（Ctrl+T）与矢量 SVG 图标：** 统一所有对话框与邮件预览框的明亮/暗色模式配色，移除带 SVG 图标按钮上的重复 Emoji，并采用 `WeakMethod` 消除多语言监听器的内存泄漏。
+- **跨工厂 SAP R3 连接（越南 / 中国 / 日本）与集中发送错误诊断日志（v1.1.2）：**
+  - 支持越南工厂（Plant 2200）与中国石龙工厂（Plant 2100）SAP R3（CS12）自动登录与下载，支持跨工厂代码自动回退（2200 ↔ 2100 ↔ 2101），并提供一键“发送错误日志”（`error_logs`）至 LAN 服务器功能。
+
+- **全面支持三语界面（越南语 / 日语 / 简体中文）与运行时即时切换（v1.1.0 - 最新）：**
+  - 软件全部界面（`locales/vi.json`、`locales/ja.json`、`locales/zh.json` 共 1,363 个翻译键 1 对 1 完整同步）支持在 **越南语 (`Tiếng Việt`)**、**日语 (`日本語`)** 和 **简体中文 (`中文`)** 之间实时无缝切换，无需重启程序。
+  - 可随时通过 **顶部工具栏右侧的语言选择框**、主菜单 **“语言 (Language)”** 或 **“系统设置 (Ctrl+,) → 界面主题 (UI Theme)”** 切换语言。所选语言会自动保存在 `config/settings.json` 中，下次启动自动生效。
+  - 完整汉化组长向导（4个步骤）、工序成员工作区、PLM/SAP BOM 下载、BOM 过滤器管理、BOM 更新、人员名单管理、PCD 计划，以及所有提示/确认/报错对话框（包括 `QMessageBox` 的 `确定`/`取消`/`是`/`否`/`重试` 标准按钮）。
+  - 支持按所选语言自动格式化显示日期与小数（中文与日语显示为 `2026年10月20日`，越南语显示为 `20/10/2026`），同时严格保持与 SAP / Teamcenter / Excel 交互的数据格式不变。
+
+- **优化并修复 PLM Teamcenter (TC24) 下载：**
+  - **v1.0.9（最新）：** 彻底解决批量下载超大型 BOM（如 Iris2024 的 `110C2MTTW0`、`110C2M4US0` 等超过 6,000 行的机种）时的失败问题：为每个机种隔离独立的 Edge 浏览器实例，避免 Chromium 内存耗尽与 DOM 膨胀；修复 TC24 路由误跳至 KDC 标签页而非 Content 标签页的问题；增加动态渲染时的 `StaleElementReferenceException` 防护；下载后干净关闭 Export 面板并彻底释放 SAP R3 COM 连接。
+  - **v1.0.8：** 移除会导致 JavaScript 崩溃（`Cannot read properties of null (reading type)`）和虚拟表格卡死的“Select All”（第 7 步）操作，改为直接从 BOM 树根节点（Root Assembly）导出完整零件结构（例如 1,715 行仅需约 88 秒）。
+- **支持试制机种（Prototype / DMT / PMT）代码与同步 Leo 机种：**
+  - 升级机种代码与零件代码的正则识别（Regex），支持自动识别 `T10C172US0`、`P10...` 等试制代码。
+  - 自动从 LAN 汇总字典同步 **Leo** 机种目录（代码范围 `0C17..0C2F`），确保自动识别机种并正确应用 `BolocBom` 过滤器。
+- **更新 BOM 时保留宏与公式：** 执行更新新 BOM（PLM & R3）时，完整保留 `.xlsm` 文件中的 VBA 宏（`vbaProject.bin`）和公式。
+- **完善界面与稳定性：** 改善暗色主题（Dark Theme）在各向导步骤和对话框中的文字对比度与清晰度；修复打开系统设置的快捷键（`Ctrl+,`）；新增崩溃捕获机制（Crash Handler）与按屏幕分辨率自适应窗口大小功能。
 
 ## 1. 安装与更新
 
@@ -13,10 +44,10 @@
 运行以下安装程序：
 
 ```
-\\fstvn01.kdtvn.local\Data\00_KDTVN Common(KDTVN共通)\⑤Production Engineering(製造技術)\Hang muc can luu\Vinh\Pm_sosanhBOM\SSBOM_Manager_Setup_1.0.8.exe
+\\fstvn01.kdtvn.local\Data\00_KDTVN Common(KDTVN共通)\⑤Production Engineering(製造技術)\Hang muc can luu\Vinh\Pm_sosanhBOM\SSBOM_Manager_Setup_1.1.4.exe
 ```
 
-安装后启动软件。版本号显示在窗口右下角（v1.0.8）。
+安装后启动软件。版本号显示在窗口右下角（v1.1.4）。
 
 ### 1.2 通过 LAN 更新
 
@@ -48,9 +79,14 @@
 
 工具栏按钮："Tải BOM (PLM/SAP)"、"Quản lý Bộ lọc BOM PLM"、"Áp dụng bộ lọc cho file có sẵn"、"Cập nhật BOM mới (PLM & R3)"、"Quản lý Trưởng nhóm"、"Nhập liệu Thành viên"、"Giao diện: Sáng [Ctrl+T]"。
 
-### 3.1 明亮与暗色主题
+### 3.1 明亮/暗色主题与多语言实时切换（Tiếng Việt / 日本語 / 中文）
 
-点击工具栏的 "Giao diện" 按钮或按 `Ctrl+T` 切换。也可在 "Cấu hình hệ thống" 的 "Giao diện (UI Theme)" 标签页中选择。切换立即生效，无需重启。
+- **切换明亮/暗色主题：** 点击工具栏的主题按钮或按 `Ctrl+T` 切换，也可在“系统设置”的“界面主题 (UI Theme)”标签页中选择，无需重启即可生效。
+- **切换界面语言（`Tiếng Việt` / `日本語` / `中文`）：** 可在顶部工具栏右侧的语言下拉框、顶部菜单栏“语言 (Language)”或“系统设置 → 界面主题 (UI Theme)”中直接选择简体中文、日语或越南语。主窗口、所有工作区标签页及当前打开的对话框都会立即更新为所选语言。
+
+![简体中文主界面](images/g29_i18n_zh.png)
+
+![简体中文系统设置对话框](images/g31_settings_zh.png)
 
 ![暗色主题：建立项目界面](images/g25_dark_step1.png)
 
@@ -105,6 +141,11 @@
 
 在 `Virgo\110C3M3AK0\` 中生成 9 个 `<账号>.xlsm`（Chien_mecha1.2、Duong_mecha1.2、Hung_mecha1.1、Ly_mecha1.2、Nhung_mecha1.2、Thai_mecha1.2、Thuong_mecha1.2、Tu_mecha1.2、VietE_mecha1.2）。这些文件复制自 `formnguoidung.xlsm`。
 
+**次日继续未完成的项目（v1.1.4）：** 当项目在步骤 3 中途暂停（例如等待负责人提交 `110C103NL0` 的 CTTT 文件），次日重新打开软件时，组长无需重做步骤 1 和步骤 2，可通过以下任一方式直接继续：
+- 点击 1.1 区域绿色提示条上的**“从步骤 3 继续：跟踪与汇总 CTTT ➔”**按钮；
+- 点击 1.1 区域的**“📂 打开进行中的项目...”**按钮，从列表中选择项目并直接跳转到目标步骤；
+- 或直接点击顶部向导栏的**“3. 跟踪负责人文件”**标签页 / 右上角的**“检查 CTTT 进度”**快捷按钮。
+
 ### 4.2 管理 Model 与机种代码
 
 点击 1.1 中的 "Quản lý Model & Mã máy..."。对话框分三部分：选择 Model 和生产阶段；该 Model 已登记的 4 位机种代码列表（例如 Virgo 有 10 个）；各部门负责人邮件组（To、CC1、CC2…）。按钮："Tạo Model Mới"（新建 Model）、"Tải lại Excel"、"+ Bổ sung mã vào Model"、"Lưu Nhóm Mail Vào Từ Điển"、"Đưa Danh Sách Mã Này Vào Bảng 1.2"、"Chọn Model Này"。
@@ -153,10 +194,10 @@
 
 组成部分：
 
-- "Dòng máy / Model"：默认 "Tự động nhận diện theo mã BOM"（按 BOM 代码自动识别）。
+- "Dòng máy / Model"：默认 "Tự động nhận diện theo mã BOM"（按 BOM 代码自动识别；从 v1.0.8 起支持 `T10C172US0`、`P10...` 等 Prototype / DMT / PMT 试制代码，并自动识别 `0C17..0C2F` 范围的 Leo 机种）。
 - 复选框 "Tự động áp dụng Bộ lọc BOM (BolocBom) theo từng loại máy ngay sau khi tải"（下载后立即按机种自动应用 BOM 过滤器）。
 - "Quét Nạp mã..."、"Dán từ Clipboard"、"Xóa hết"：输入代码列表。机种文件夹中已有代码时，会提示 "Tìm thấy 1 mã BOM trong thư mục Virgo" 并出现 "Nạp tất cả (1)" 和 "Chi tiết..." 按钮。
-- 标签页 "Siemens Teamcenter (TC24)"：TC24 账号，以及 PLM 的 "Tự động chuẩn hóa 14 cột tiêu chuẩn"（自动规范为 14 个标准列）。
+- 标签页 "Siemens Teamcenter (TC24)"：TC24 账号，以及 PLM 的 "Tự động chuẩn hóa 14 cột tiêu chuẩn"（自动规范为 14 个标准列）。在 v1.0.9 中，TC24 下载直接从 BOM 树根节点（Root Assembly）导出，跳过易导致虚拟表格卡死的 Select All 操作，并在批量下载大型 BOM（>6,000 行）时为每个代码隔离独立的 Edge 浏览器会话。
 - 标签页 "SAP R3"："Mã nhà máy (Plant)"、"BOM Usage"、"Alternative (Alt)"、"Ngày hiệu lực"（生效日期）。
 - 底部栏："Tải đồng thời cả PLM & SAP R3"（同时下载）、"Chỉ tải BOM PLM (TC24)"、"Chỉ tải BOM SAP R3"、"Đóng"。
 
@@ -369,5 +410,5 @@ CTTT_Total 工作表（按零件代码统计的数量合计）：
 ## 6. 备注
 
 - 成员界面：Self-Check 之后，即使 PLM 与 R3 数量一致的行，"Kết Quả So Sánh" 列也可能显示 NG。原因尚未确认；遇到时请联系软件负责人。
-- 暗色主题：组长界面中未选中的步骤标签页显示为浅色背景、灰色文字。仍可阅读，但与暗色主题的其余部分不一致。
+- 暗色主题：v1.0.8 已改善各向导步骤和对话框的文字对比度与清晰度（之前截取的示例图中，组长界面未选中的步骤标签页显示为浅色背景、灰色文字）。
 - 测试模式开启时，发出的邮件会转发给测试人员。正式使用前请在 "Cấu hình hệ thống" → "Email Mẫu Form" 标签页中检查。

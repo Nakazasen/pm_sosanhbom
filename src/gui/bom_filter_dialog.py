@@ -45,8 +45,15 @@ from PyQt6.QtWidgets import (
 
 from src.core.bom_filter_manager import BOMFilterManager, BOMRuleRecord, get_bom_filter_manager
 from src.core.default_rules import DEFAULT_MODEL_RULES
-from src.gui.styles import get_theme_manager
+from src.gui.styles import (
+    apply_smart_dialog_geometry,
+    auto_fit_table_columns,
+    ensure_window_fits_screen,
+    get_theme_manager,
+    setup_interactive_table,
+)
 from src.services.machine_dict_service import MachineDictService, get_machine_dict_service
+from src.ui.i18n import get_i18n, sanitize_error_for_user, t
 
 logger = logging.getLogger(__name__)
 
@@ -61,22 +68,9 @@ class BOMFilterConfigDialog(QDialog):
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
-        self.setWindowTitle("⚙️ Quản Lý & Cấu Hình Bộ Lọc BOM PLM (BolocBom)")
+        self.setWindowTitle(t("bom_filter.title"))
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setAutoFillBackground(True)
-
-        screen = QApplication.primaryScreen()
-        if screen:
-            avail = screen.availableGeometry()
-            avail_w = avail.width()
-            avail_h = avail.height()
-        else:
-            avail_w, avail_h = 1280, 720
-
-        target_w = min(1040, max(820, int(avail_w * 0.88)))
-        target_h = min(560, max(400, int(avail_h * 0.82)))
-        self.resize(target_w, target_h)
-        self.setMinimumSize(780, 380)
 
         self.filter_manager = filter_manager or get_bom_filter_manager()
         self.current_model: str = initial_model or ""
@@ -85,7 +79,22 @@ class BOMFilterConfigDialog(QDialog):
 
         self._init_ui()
         self._apply_theme()
+        self._is_compact = apply_smart_dialog_geometry(
+            self,
+            ideal_w=1040,
+            ideal_h=620,
+            min_w=780,
+            min_h=380,
+            max_w_ratio=0.92,
+            max_h_ratio=0.86,
+            margin_bottom=20,
+        )
         self._load_models(select_model=self.current_model)
+        get_i18n().subscribe(self.retranslate_ui)
+
+    def showEvent(self, event: Any) -> None:
+        super().showEvent(event)
+        ensure_window_fits_screen(self, margin_bottom=20)
 
     def _init_ui(self) -> None:
         main_layout = QVBoxLayout(self)
@@ -105,14 +114,11 @@ class BOMFilterConfigDialog(QDialog):
 
         title_vbox = QVBoxLayout()
         title_vbox.setSpacing(2)
-        self.title_lbl = QLabel("Cấu Hình Bộ Lọc BOM PLM (Sheet BolocBom)")
+        self.title_lbl = QLabel(t("bom_filter.header_title"))
         self.title_lbl.setFont(QFont("Calibri", 12, QFont.Weight.Bold))
         title_vbox.addWidget(self.title_lbl)
 
-        self.sub_lbl = QLabel(
-            "Định nghĩa các cụm/linh kiện con cần loại bỏ khi phân rã BOM PLM cho từng dòng máy. "
-            "Dữ liệu được lưu trữ tập trung trên CSDL dùng chung LAN."
-        )
+        self.sub_lbl = QLabel(t("bom_filter.header_subtitle"))
         self.sub_lbl.setFont(QFont("Calibri", 9))
         title_vbox.addWidget(self.sub_lbl)
         header_layout.addLayout(title_vbox)
@@ -120,7 +126,7 @@ class BOMFilterConfigDialog(QDialog):
 
         # Connection status badge
         _, is_remote = self.filter_manager.get_active_db_path()
-        status_text = "🟢 LAN Server (UNC)" if is_remote else "🟡 Offline Cache (Local)"
+        status_text = t("bom_filter.status_lan") if is_remote else t("bom_filter.status_offline")
         status_color = "#10B981" if is_remote else "#F59E0B"
         self.status_badge = QLabel(status_text)
         self.status_badge.setFont(QFont("Calibri", 9, QFont.Weight.Bold))
@@ -135,13 +141,13 @@ class BOMFilterConfigDialog(QDialog):
         splitter = QSplitter(Qt.Orientation.Horizontal)
 
         # --- Left Panel: Models ---
-        left_group = QGroupBox("1. Dòng Máy (Model)")
-        left_layout = QVBoxLayout(left_group)
+        self.left_group = QGroupBox(t("bom_filter.group_models"))
+        left_layout = QVBoxLayout(self.left_group)
         left_layout.setContentsMargins(8, 8, 8, 8)
         left_layout.setSpacing(6)
 
         self.model_search_box = QLineEdit()
-        self.model_search_box.setPlaceholderText("🔍 Lọc dòng máy...")
+        self.model_search_box.setPlaceholderText(t("bom_filter.placeholder_search_model"))
         self.model_search_box.textChanged.connect(self._filter_model_list)
         left_layout.addWidget(self.model_search_box)
 
@@ -151,14 +157,14 @@ class BOMFilterConfigDialog(QDialog):
         left_layout.addWidget(self.model_list)
 
         model_btn_bar = QHBoxLayout()
-        self.btn_add_model = QPushButton("➕ Thêm Model")
+        self.btn_add_model = QPushButton(t("bom_filter.btn_add_model"))
         self.btn_add_model.setFont(QFont("Calibri", 9, QFont.Weight.Bold))
         self.btn_add_model.setStyleSheet(
             "background-color: #2563EB; color: white; border-radius: 4px; padding: 5px 10px;"
         )
         self.btn_add_model.clicked.connect(self._on_add_model)
 
-        self.btn_del_model = QPushButton("🗑️ Xóa Model")
+        self.btn_del_model = QPushButton(t("bom_filter.btn_del_model"))
         self.btn_del_model.setFont(QFont("Calibri", 9))
         self.btn_del_model.setStyleSheet(
             "background-color: #EF4444; color: white; border-radius: 4px; padding: 5px 10px;"
@@ -172,23 +178,23 @@ class BOMFilterConfigDialog(QDialog):
         left_widget = QWidget()
         left_widget_layout = QVBoxLayout(left_widget)
         left_widget_layout.setContentsMargins(0, 0, 0, 0)
-        left_widget_layout.addWidget(left_group)
+        left_widget_layout.addWidget(self.left_group)
         splitter.addWidget(left_widget)
 
         # --- Right Panel: Rules Table & Edit Form ---
-        right_group = QGroupBox("2. Danh Sách Quy Tắc Lọc")
-        right_layout = QVBoxLayout(right_group)
+        self.right_group = QGroupBox(t("bom_filter.group_rules"))
+        right_layout = QVBoxLayout(self.right_group)
         right_layout.setContentsMargins(8, 8, 8, 8)
         right_layout.setSpacing(8)
 
         # Search bar for rules
         search_row = QHBoxLayout()
         self.rule_search_box = QLineEdit()
-        self.rule_search_box.setPlaceholderText("🔍 Tìm theo tên linh kiện hoặc mã part...")
+        self.rule_search_box.setPlaceholderText(t("bom_filter.placeholder_search_rule"))
         self.rule_search_box.textChanged.connect(self._filter_rules_table)
         search_row.addWidget(self.rule_search_box)
 
-        self.rule_count_lbl = QLabel("Tổng số: 0 quy tắc")
+        self.rule_count_lbl = QLabel(t("bom_filter.rule_count_total", count=0))
         self.rule_count_lbl.setFont(QFont("Calibri", 9, QFont.Weight.Bold))
         search_row.addWidget(self.rule_count_lbl)
         right_layout.addLayout(search_row)
@@ -196,55 +202,66 @@ class BOMFilterConfigDialog(QDialog):
         # Rules table
         self.rules_table = QTableWidget()
         self.rules_table.setColumnCount(6)
-        self.rules_table.setHorizontalHeaderLabels(
-            ["STT", "Tên Linh Kiện / Cụm Cần Lọc", "Chế Độ Khớp", "Mã Part", "Ghi Chú", "Thao Tác"]
+        self.rules_table.setHorizontalHeaderLabels([
+            t("bom_filter.col_stt"),
+            t("bom_filter.col_item_name"),
+            t("bom_filter.col_match_mode"),
+            t("bom_filter.col_part_code"),
+            t("bom_filter.col_notes"),
+            t("bom_filter.col_actions"),
+        ])
+        setup_interactive_table(
+            self.rules_table,
+            default_widths={0: 48, 1: 210, 2: 115, 3: 120, 4: 170, 5: 85},
+            min_widths={0: 42, 1: 130, 2: 95, 3: 95, 4: 100, 5: 75},
+            stretch_cols=[1, 4],
         )
-        self.rules_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        self.rules_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        self.rules_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
-        self.rules_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
-        self.rules_table.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
-        self.rules_table.horizontalHeader().setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
         self.rules_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.rules_table.verticalHeader().setDefaultSectionSize(34)
         self.rules_table.setAlternatingRowColors(True)
         self.rules_table.cellDoubleClicked.connect(self._on_table_double_clicked)
         right_layout.addWidget(self.rules_table)
 
         # --- Sub-Form: Add / Edit Rule ---
-        self.form_group = QGroupBox("3. Thêm Mới / Chỉnh Sửa Quy Tắc Lọc")
+        self.form_group = QGroupBox(t("bom_filter.group_form"))
         form_layout = QVBoxLayout(self.form_group)
         form_layout.setContentsMargins(8, 8, 8, 8)
         form_layout.setSpacing(6)
 
         grid_row1 = QHBoxLayout()
-        grid_row1.addWidget(QLabel("Tên linh kiện/cụm:"))
+        self.lbl_item_name = QLabel(t("bom_filter.lbl_item_name"))
+        grid_row1.addWidget(self.lbl_item_name)
         self.txt_item_name = QLineEdit()
-        self.txt_item_name.setPlaceholderText("Ví dụ: BOTTLE WASTE, PWB PANEL MAIN ASSY...")
+        self.txt_item_name.setPlaceholderText(t("bom_filter.placeholder_item_name"))
         grid_row1.addWidget(self.txt_item_name, 3)
 
-        grid_row1.addWidget(QLabel("Chế độ so khớp:"))
+        self.lbl_match_mode = QLabel(t("bom_filter.lbl_match_mode"))
+        grid_row1.addWidget(self.lbl_match_mode)
         self.combo_match_mode = QComboBox()
-        self.combo_match_mode.addItem("Khớp chính xác (Full_name)", "Full_name")
-        self.combo_match_mode.addItem("Khớp một phần / Chứa từ (Part_name)", "Part_name")
+        self.combo_match_mode.addItem(t("bom_filter.mode_full"), "Full_name")
+        self.combo_match_mode.addItem(t("bom_filter.mode_part"), "Part_name")
+        self.combo_match_mode.addItem(t("bom_filter.mode_part_code"), "Part_code")
         grid_row1.addWidget(self.combo_match_mode, 2)
         form_layout.addLayout(grid_row1)
 
         grid_row2 = QHBoxLayout()
-        grid_row2.addWidget(QLabel("Mã linh kiện (Part Code):"))
+        self.lbl_part_code = QLabel(t("bom_filter.lbl_part_code"))
+        grid_row2.addWidget(self.lbl_part_code)
         self.txt_part_code = QLineEdit()
-        self.txt_part_code.setPlaceholderText("Để trống nếu áp dụng cho mọi mã...")
+        self.txt_part_code.setPlaceholderText(t("bom_filter.placeholder_part_code"))
         grid_row2.addWidget(self.txt_part_code, 2)
 
-        grid_row2.addWidget(QLabel("Ghi chú:"))
+        self.lbl_notes = QLabel(t("bom_filter.lbl_notes"))
+        grid_row2.addWidget(self.lbl_notes)
         self.txt_notes = QLineEdit()
-        self.txt_notes.setPlaceholderText("Lý do loại bỏ...")
+        self.txt_notes.setPlaceholderText(t("bom_filter.placeholder_notes"))
         grid_row2.addWidget(self.txt_notes, 3)
         form_layout.addLayout(grid_row2)
 
         form_btn_row = QHBoxLayout()
         form_btn_row.addStretch()
 
-        self.btn_save_rule = QPushButton("➕ Thêm Quy Tắc")
+        self.btn_save_rule = QPushButton(t("bom_filter.btn_add_rule"))
         self.btn_save_rule.setFont(QFont("Calibri", 9, QFont.Weight.Bold))
         self.btn_save_rule.setStyleSheet(
             "background-color: #2563EB; color: white; border-radius: 4px; padding: 6px 14px;"
@@ -252,7 +269,7 @@ class BOMFilterConfigDialog(QDialog):
         self.btn_save_rule.clicked.connect(self._on_save_rule)
         form_btn_row.addWidget(self.btn_save_rule)
 
-        self.btn_cancel_edit = QPushButton("❌ Hủy Sửa")
+        self.btn_cancel_edit = QPushButton(t("bom_filter.btn_cancel_edit"))
         self.btn_cancel_edit.setFont(QFont("Calibri", 9))
         self.btn_cancel_edit.setVisible(False)
         self.btn_cancel_edit.clicked.connect(self._reset_form)
@@ -264,7 +281,7 @@ class BOMFilterConfigDialog(QDialog):
         right_widget = QWidget()
         right_widget_layout = QVBoxLayout(right_widget)
         right_widget_layout.setContentsMargins(0, 0, 0, 0)
-        right_widget_layout.addWidget(right_group)
+        right_widget_layout.addWidget(self.right_group)
         splitter.addWidget(right_widget)
 
         splitter.setStretchFactor(0, 1)
@@ -279,16 +296,16 @@ class BOMFilterConfigDialog(QDialog):
         bottom_bar.setContentsMargins(8, 6, 8, 6)
         bottom_bar.setSpacing(8)
 
-        self.btn_apply_existing = QPushButton("⚡ Áp Dụng Cho File Có Sẵn...")
+        self.btn_apply_existing = QPushButton(t("bom_filter.btn_apply_existing"))
         self.btn_apply_existing.setFont(QFont("Calibri", 9, QFont.Weight.Bold))
         self.btn_apply_existing.setStyleSheet(
             "background-color: #2563EB; color: white; border-radius: 4px; padding: 6px 12px;"
         )
-        self.btn_apply_existing.setToolTip("Duyệt file hoặc thư mục PLM trên máy và chạy bộ lọc ngay mà không cần tải lại từ Teamcenter")
+        self.btn_apply_existing.setToolTip(t("bom_filter.tooltip_apply_existing"))
         self.btn_apply_existing.clicked.connect(self._on_apply_existing_files)
         bottom_bar.addWidget(self.btn_apply_existing)
 
-        self.btn_visual_builder = QPushButton("🌳 Tạo Lọc Trực Quan Từ Cây BOM...")
+        self.btn_visual_builder = QPushButton(t("bom_filter.btn_visual_builder"))
         self.btn_visual_builder.setFont(QFont("Calibri", 9, QFont.Weight.Bold))
         self.btn_visual_builder.setStyleSheet(
             "background-color: #059669; color: white; border-radius: 4px; padding: 6px 12px;"
@@ -296,17 +313,17 @@ class BOMFilterConfigDialog(QDialog):
         self.btn_visual_builder.clicked.connect(self._on_open_visual_builder)
         bottom_bar.addWidget(self.btn_visual_builder)
 
-        self.btn_import = QPushButton("📥 Nhập từ Excel (Sheet BolocBom)")
+        self.btn_import = QPushButton(t("bom_filter.btn_import_excel"))
         self.btn_import.setFont(QFont("Calibri", 9))
         self.btn_import.clicked.connect(self._on_import_excel)
         bottom_bar.addWidget(self.btn_import)
 
-        self.btn_export = QPushButton("📤 Xuất ra Excel")
+        self.btn_export = QPushButton(t("bom_filter.btn_export_excel"))
         self.btn_export.setFont(QFont("Calibri", 9))
         self.btn_export.clicked.connect(self._on_export_excel)
         bottom_bar.addWidget(self.btn_export)
 
-        self.btn_reset_default = QPushButton("🔄 Khôi Phục Mặc Định")
+        self.btn_reset_default = QPushButton(t("bom_filter.btn_reset_default"))
         self.btn_reset_default.setFont(QFont("Calibri", 9))
         self.btn_reset_default.setStyleSheet("color: #D97706;")
         self.btn_reset_default.clicked.connect(self._on_reset_default)
@@ -314,7 +331,7 @@ class BOMFilterConfigDialog(QDialog):
 
         bottom_bar.addStretch()
 
-        self.btn_close = QPushButton("Đóng")
+        self.btn_close = QPushButton(t("common.close"))
         self.btn_close.setFont(QFont("Calibri", 9, QFont.Weight.Bold))
         self.btn_close.setStyleSheet("padding: 6px 18px; border-radius: 4px;")
         self.btn_close.clicked.connect(self.accept)
@@ -325,6 +342,50 @@ class BOMFilterConfigDialog(QDialog):
         for btn in self.findChildren(QPushButton):
             btn.setAutoDefault(False)
             btn.setDefault(False)
+
+    def retranslate_ui(self, _lang: str | None = None) -> None:
+        self.setWindowTitle(t("bom_filter.title"))
+        self.title_lbl.setText(t("bom_filter.header_title"))
+        self.sub_lbl.setText(t("bom_filter.header_subtitle"))
+        _, is_remote = self.filter_manager.get_active_db_path()
+        self.status_badge.setText(t("bom_filter.status_lan") if is_remote else t("bom_filter.status_offline"))
+        self.left_group.setTitle(t("bom_filter.group_models"))
+        self.model_search_box.setPlaceholderText(t("bom_filter.placeholder_search_model"))
+        self.btn_add_model.setText(t("bom_filter.btn_add_model"))
+        self.btn_del_model.setText(t("bom_filter.btn_del_model"))
+        self.right_group.setTitle(t("bom_filter.group_rules"))
+        self.rule_search_box.setPlaceholderText(t("bom_filter.placeholder_search_rule"))
+        self.rules_table.setHorizontalHeaderLabels([
+            t("bom_filter.col_stt"),
+            t("bom_filter.col_item_name"),
+            t("bom_filter.col_match_mode"),
+            t("bom_filter.col_part_code"),
+            t("bom_filter.col_notes"),
+            t("bom_filter.col_actions"),
+        ])
+        self.lbl_item_name.setText(t("bom_filter.lbl_item_name"))
+        self.txt_item_name.setPlaceholderText(t("bom_filter.placeholder_item_name"))
+        self.lbl_match_mode.setText(t("bom_filter.lbl_match_mode"))
+        if self.combo_match_mode.count() >= 3:
+            self.combo_match_mode.setItemText(0, t("bom_filter.mode_full"))
+            self.combo_match_mode.setItemText(1, t("bom_filter.mode_part"))
+            self.combo_match_mode.setItemText(2, t("bom_filter.mode_part_code"))
+        elif self.combo_match_mode.count() >= 2:
+            self.combo_match_mode.setItemText(0, t("bom_filter.mode_full"))
+            self.combo_match_mode.setItemText(1, t("bom_filter.mode_part"))
+        self.lbl_part_code.setText(t("bom_filter.lbl_part_code"))
+        self.txt_part_code.setPlaceholderText(t("bom_filter.placeholder_part_code"))
+        self.lbl_notes.setText(t("bom_filter.lbl_notes"))
+        self.txt_notes.setPlaceholderText(t("bom_filter.placeholder_notes"))
+        self.btn_cancel_edit.setText(t("bom_filter.btn_cancel_edit"))
+        self.btn_apply_existing.setText(t("bom_filter.btn_apply_existing"))
+        self.btn_apply_existing.setToolTip(t("bom_filter.tooltip_apply_existing"))
+        self.btn_visual_builder.setText(t("bom_filter.btn_visual_builder"))
+        self.btn_import.setText(t("bom_filter.btn_import_excel"))
+        self.btn_export.setText(t("bom_filter.btn_export_excel"))
+        self.btn_reset_default.setText(t("bom_filter.btn_reset_default"))
+        self.btn_close.setText(t("common.close"))
+        self._load_models(select_model=self.current_model)
 
     def _apply_theme(self) -> None:
         """Apply theme styling consistent with Kyocera Dark/Light standard."""
@@ -530,7 +591,7 @@ class BOMFilterConfigDialog(QDialog):
         selected_row = -1
         for idx, model_name in enumerate(models):
             rules = self.filter_manager.get_rules_for_model(model_name)
-            item = QListWidgetItem(f"{model_name}  ({len(rules)} quy tắc)")
+            item = QListWidgetItem(t("bom_filter.model_item_count", model=model_name, count=len(rules)))
             item.setData(Qt.ItemDataRole.UserRole, model_name)
             self.model_list.addItem(item)
 
@@ -560,7 +621,7 @@ class BOMFilterConfigDialog(QDialog):
             self.current_model = ""
             self.current_rules = []
             self.rules_table.setRowCount(0)
-            self.rule_count_lbl.setText("Tổng số: 0 quy tắc")
+            self.rule_count_lbl.setText(t("bom_filter.rule_count_total", count=0))
             return
 
         self.current_model = current_item.data(Qt.ItemDataRole.UserRole) or ""
@@ -584,7 +645,9 @@ class BOMFilterConfigDialog(QDialog):
         ]
 
         self.rules_table.setRowCount(len(filtered))
-        self.rule_count_lbl.setText(f"Hiển thị: {len(filtered)} / {len(self.current_rules)} quy tắc")
+        self.rule_count_lbl.setText(
+            t("bom_filter.rule_count_filtered", shown=len(filtered), total=len(self.current_rules))
+        )
 
         is_dark = get_theme_manager().is_dark()
         text_color = QColor("#F1F5F9" if is_dark else "#0F172A")
@@ -599,16 +662,23 @@ class BOMFilterConfigDialog(QDialog):
             self.rules_table.setItem(row_idx, 0, stt_item)
 
             # 1: Item Name
-            item_name_item = QTableWidgetItem(rule.item_name or "(Bất kỳ)")
+            item_name_item = QTableWidgetItem(rule.item_name or t("bom_filter.any_item"))
             item_name_item.setForeground(text_color if rule.item_name else dim_color)
             self.rules_table.setItem(row_idx, 1, item_name_item)
 
             # 2: Match Mode
-            mode_desc = "Chính xác (Full)" if rule.match_mode == "Full_name" else "Chứa từ (Part)"
+            if rule.match_mode == "Full_name":
+                mode_desc = t("bom_filter.mode_full_short")
+            elif rule.match_mode == "Part_code":
+                mode_desc = t("bom_filter.mode_part_code_short")
+            else:
+                mode_desc = t("bom_filter.mode_part_short")
             mode_item = QTableWidgetItem(mode_desc)
             mode_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
             if rule.match_mode == "Full_name":
                 mode_item.setForeground(QColor("#60A5FA" if is_dark else "#2563EB"))
+            elif rule.match_mode == "Part_code":
+                mode_item.setForeground(QColor("#34D399" if is_dark else "#059669"))
             else:
                 mode_item.setForeground(QColor("#FBBF24" if is_dark else "#D97706"))
             self.rules_table.setItem(row_idx, 2, mode_item)
@@ -630,19 +700,25 @@ class BOMFilterConfigDialog(QDialog):
             btn_layout.setContentsMargins(4, 2, 4, 2)
             btn_layout.setSpacing(4)
 
-            btn_edit = QPushButton("✏️")
-            btn_edit.setToolTip("Chỉnh sửa quy tắc này")
-            btn_edit.setStyleSheet("padding: 2px 6px; font-size: 11px;")
+            btn_edit = QPushButton()
+            btn_edit.setIcon(get_theme_manager().get_styled_icon("edit"))
+            btn_edit.setToolTip(t("bom_filter.tooltip_edit_rule"))
+            btn_edit.setFixedSize(28, 24)
+            btn_edit.setStyleSheet("min-height: 0px; padding: 2px 4px; font-size: 11px;")
             btn_edit.clicked.connect(lambda checked, r_id=rule.id: self._start_edit_rule(r_id))
 
-            btn_del = QPushButton("🗑️")
-            btn_del.setToolTip("Xóa quy tắc này")
-            btn_del.setStyleSheet("padding: 2px 6px; font-size: 11px; color: #EF4444;")
+            btn_del = QPushButton()
+            btn_del.setIcon(get_theme_manager().get_styled_icon("trash-2", color="#EF4444"))
+            btn_del.setToolTip(t("bom_filter.tooltip_delete_rule"))
+            btn_del.setFixedSize(28, 24)
+            btn_del.setStyleSheet("min-height: 0px; padding: 2px 4px; font-size: 11px; color: #EF4444;")
             btn_del.clicked.connect(lambda checked, r_id=rule.id, r_name=rule.item_name: self._on_delete_rule(r_id, r_name))
 
             btn_layout.addWidget(btn_edit)
             btn_layout.addWidget(btn_del)
             self.rules_table.setCellWidget(row_idx, 5, btn_container)
+
+        auto_fit_table_columns(self.rules_table)
 
     def _on_table_double_clicked(self, row: int, col: int) -> None:
         """Double clicking a row triggers edit mode."""
@@ -661,13 +737,15 @@ class BOMFilterConfigDialog(QDialog):
         rule = matched[0]
         self.editing_rule_id = rule.id
         self.txt_item_name.setText(rule.item_name or "")
-        idx = 0 if rule.match_mode == "Full_name" else 1
+        idx = self.combo_match_mode.findData(rule.match_mode)
+        if idx < 0:
+            idx = 0 if rule.match_mode == "Full_name" else 1
         self.combo_match_mode.setCurrentIndex(idx)
         self.txt_part_code.setText(rule.part_code or "")
         self.txt_notes.setText(rule.notes or "")
 
-        self.form_group.setTitle(f"3. Đang Sửa Quy Tắc ID #{rule.id} (Model: {self.current_model})")
-        self.btn_save_rule.setText("💾 Lưu Cập Nhật")
+        self.form_group.setTitle(t("bom_filter.form_editing_title", id=rule.id, model=self.current_model))
+        self.btn_save_rule.setText(t("bom_filter.btn_save_rule"))
         self.btn_save_rule.setStyleSheet(
             "background-color: #059669; color: white; border-radius: 4px; padding: 6px 14px;"
         )
@@ -682,8 +760,10 @@ class BOMFilterConfigDialog(QDialog):
         self.txt_part_code.clear()
         self.txt_notes.clear()
 
-        self.form_group.setTitle(f"3. Thêm Mới Quy Tắc Lọc (Model: {self.current_model or 'Chưa chọn'})")
-        self.btn_save_rule.setText("➕ Thêm Quy Tắc")
+        self.form_group.setTitle(
+            t("bom_filter.form_adding_title", model=self.current_model or t("bom_filter.model_not_selected"))
+        )
+        self.btn_save_rule.setText(t("bom_filter.btn_add_rule"))
         self.btn_save_rule.setStyleSheet(
             "background-color: #2563EB; color: white; border-radius: 4px; padding: 6px 14px;"
         )
@@ -692,7 +772,7 @@ class BOMFilterConfigDialog(QDialog):
     def _on_save_rule(self) -> None:
         """Save a new rule or update an existing rule."""
         if not self.current_model:
-            QMessageBox.warning(self, "Chưa chọn dòng máy", "Vui lòng chọn một dòng máy ở danh sách bên trái trước.")
+            QMessageBox.warning(self, t("bom_filter.msg_no_model_title"), t("bom_filter.msg_no_model_body"))
             return
 
         item_name = self.txt_item_name.text().strip() or None
@@ -703,8 +783,8 @@ class BOMFilterConfigDialog(QDialog):
         if not item_name and not part_code:
             QMessageBox.warning(
                 self,
-                "Thiếu thông tin",
-                "Bạn cần nhập ít nhất 'Tên linh kiện/cụm' hoặc 'Mã linh kiện (Part Code)'.",
+                t("msg.error.missing_info_title"),
+                t("bom_filter.msg_missing_item_or_code"),
             )
             self.txt_item_name.setFocus()
             return
@@ -723,7 +803,7 @@ class BOMFilterConfigDialog(QDialog):
                 self._refresh_rules_table()
                 self._update_model_count_in_list(self.current_model)
             else:
-                QMessageBox.critical(self, "Lỗi", "Không thể cập nhật quy tắc vào CSDL.")
+                QMessageBox.critical(self, t("common.error"), t("bom_filter.msg_update_rule_failed"))
         else:
             # Add new
             rule_id = self.filter_manager.add_rule(
@@ -738,15 +818,15 @@ class BOMFilterConfigDialog(QDialog):
                 self._refresh_rules_table()
                 self._update_model_count_in_list(self.current_model)
             else:
-                QMessageBox.critical(self, "Lỗi", "Không thể thêm quy tắc vào CSDL.")
+                QMessageBox.critical(self, t("common.error"), t("bom_filter.msg_add_rule_failed"))
 
     def _on_delete_rule(self, rule_id: int, item_name: str | None) -> None:
         """Confirm and delete a rule."""
         name_display = item_name or f"ID #{rule_id}"
         reply = QMessageBox.question(
             self,
-            "Xác nhận xóa quy tắc",
-            f"Bạn có chắc chắn muốn xóa quy tắc lọc '{name_display}' khỏi model '{self.current_model}'?",
+            t("msg.confirm.delete_rule_title"),
+            t("msg.confirm.delete_rule_body", name=name_display, model=self.current_model),
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
@@ -758,7 +838,7 @@ class BOMFilterConfigDialog(QDialog):
                 self._refresh_rules_table()
                 self._update_model_count_in_list(self.current_model)
             else:
-                QMessageBox.critical(self, "Lỗi", "Không thể xóa quy tắc khỏi CSDL.")
+                QMessageBox.critical(self, t("common.error"), t("bom_filter.msg_delete_rule_failed"))
 
     def _update_model_count_in_list(self, model_name: str) -> None:
         """Update badge count on the model item in the left list."""
@@ -766,7 +846,7 @@ class BOMFilterConfigDialog(QDialog):
         for i in range(self.model_list.count()):
             item = self.model_list.item(i)
             if item.data(Qt.ItemDataRole.UserRole) == model_name:
-                item.setText(f"{model_name}  ({len(rules)} quy tắc)")
+                item.setText(t("bom_filter.model_item_count", model=model_name, count=len(rules)))
                 break
 
     def _on_add_model(self) -> None:
@@ -777,15 +857,19 @@ class BOMFilterConfigDialog(QDialog):
             known_models = []
         text, ok = QInputDialog.getText(
             self,
-            "Thêm Dòng Máy Mới",
-            "Nhập tên dòng máy cần thêm bộ lọc BOM:\n(Ví dụ: 6th Next, Mercury, TASKalfa 4054ci...)",
+            t("bom_filter.add_model_dialog_title"),
+            t("bom_filter.add_model_dialog_prompt"),
         )
         if ok and text and text.strip():
             model_name = text.strip()
             # Check if model already exists
             existing_models = [m.lower() for m in self.filter_manager.get_all_models()]
             if model_name.lower() in existing_models:
-                QMessageBox.information(self, "Đã tồn tại", f"Dòng máy '{model_name}' đã có trong danh sách.")
+                QMessageBox.information(
+                    self,
+                    t("bom_filter.msg_model_exists_title"),
+                    t("bom_filter.msg_model_exists_body", model=model_name),
+                )
                 self._load_models(select_model=model_name)
                 return
 
@@ -794,13 +878,13 @@ class BOMFilterConfigDialog(QDialog):
                 model_name=model_name,
                 item_name="BOTTLE WASTE",
                 match_mode="Full_name",
-                notes="Quy tắc khởi tạo ban đầu",
+                notes=t("bom_filter.seed_rule_note"),
             )
             self._load_models(select_model=model_name)
             QMessageBox.information(
                 self,
-                "Thành công",
-                f"Đã thêm dòng máy '{model_name}'. Bạn có thể tiếp tục thêm các quy tắc linh kiện cho dòng máy này.",
+                t("common.success"),
+                t("bom_filter.msg_model_added_body", model=model_name),
             )
 
     def _on_delete_model(self) -> None:
@@ -810,9 +894,8 @@ class BOMFilterConfigDialog(QDialog):
 
         reply = QMessageBox.warning(
             self,
-            "Xác nhận xóa Model",
-            f"CẢNH BÁO: Thao tác này sẽ XÓA TOÀN BỘ ({len(self.current_rules)} quy tắc) của dòng máy '{self.current_model}'.\n\n"
-            "Bạn có chắc chắn muốn xóa không?",
+            t("msg.confirm.delete_model_title"),
+            t("msg.confirm.delete_model_body", count=len(self.current_rules), model=self.current_model),
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
@@ -831,16 +914,19 @@ class BOMFilterConfigDialog(QDialog):
         if not has_defaults:
             QMessageBox.information(
                 self,
-                "Không có cấu hình gốc",
-                f"Dòng máy '{self.current_model}' là model tự tạo, không có trong 6 bộ quy tắc mặc định ban đầu.",
+                t("bom_filter.msg_no_default_title"),
+                t("bom_filter.msg_no_default_body", model=self.current_model),
             )
             return
 
         reply = QMessageBox.question(
             self,
-            "Khôi phục quy tắc mặc định",
-            f"Bạn có chắc chắn muốn đặt lại các quy tắc của dòng máy '{self.current_model}' "
-            f"về mặc định ban đầu ({len(DEFAULT_MODEL_RULES.get(self.current_model, []))} quy tắc gốc)?",
+            t("msg.confirm.reset_default_rules_title"),
+            t(
+                "msg.confirm.reset_default_rules_body",
+                model=self.current_model,
+                count=len(DEFAULT_MODEL_RULES.get(self.current_model, [])),
+            ),
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
@@ -848,15 +934,19 @@ class BOMFilterConfigDialog(QDialog):
             reset_count = self.filter_manager.reset_model_to_default(self.current_model)
             self._refresh_rules_table()
             self._update_model_count_in_list(self.current_model)
-            QMessageBox.information(self, "Đã khôi phục", f"Đã khôi phục {reset_count} quy tắc mặc định cho {self.current_model}.")
+            QMessageBox.information(
+                self,
+                t("bom_filter.msg_reset_done_title"),
+                t("bom_filter.msg_reset_done_body", count=reset_count, model=self.current_model),
+            )
 
     def _on_import_excel(self) -> None:
         """Import rules from Excel sheet 'BolocBom'."""
         file_path, _ = QFileDialog.getOpenFileName(
             self,
-            "Chọn Tệp Excel Chứa Sheet 'BolocBom'",
+            t("bom_filter.import_dialog_title"),
             "",
-            "Excel Files (*.xlsx *.xlsm);;All Files (*.*)",
+            t("common.file_filter_excel"),
         )
         if not file_path:
             return
@@ -867,27 +957,30 @@ class BOMFilterConfigDialog(QDialog):
                 self._load_models(select_model=self.current_model)
                 QMessageBox.information(
                     self,
-                    "Nhập Excel thành công",
-                    f"Đã nhập thành công {imported_count} quy tắc từ tệp:\n{file_path}",
+                    t("bom_filter.msg_import_ok_title"),
+                    t("bom_filter.msg_import_ok_body", count=imported_count, path=file_path),
                 )
             else:
                 QMessageBox.warning(
                     self,
-                    "Không tìm thấy dữ liệu",
-                    "Không tìm thấy dòng quy tắc hợp lệ trong sheet 'BolocBom'. "
-                    "Vui lòng kiểm tra định dạng cột (Model, Item Name, Match Mode, Part Code).",
+                    t("bom_filter.msg_import_empty_title"),
+                    t("bom_filter.msg_import_empty_body"),
                 )
         except Exception as ex:
             logger.error("Lỗi nhập Excel: %s", ex)
-            QMessageBox.critical(self, "Lỗi nhập Excel", f"Không thể đọc file: {ex}")
+            QMessageBox.critical(
+                self,
+                t("msg.error.import_excel_title"),
+                t("msg.error.import_excel_body", error=sanitize_error_for_user(ex)),
+            )
 
     def _on_export_excel(self) -> None:
         """Export current model or all models to Excel."""
         out_file, _ = QFileDialog.getSaveFileName(
             self,
-            "Lưu Danh Sách Quy Tắc Ra Excel",
+            t("bom_filter.export_dialog_title"),
             f"BolocBom_{self.current_model or 'All'}.xlsx",
-            "Excel Files (*.xlsx);;All Files (*.*)",
+            t("common.file_filter_xlsx"),
         )
         if not out_file:
             return
@@ -896,12 +989,16 @@ class BOMFilterConfigDialog(QDialog):
             exported_path = self.filter_manager.export_to_excel(out_file, model_name=self.current_model or None)
             QMessageBox.information(
                 self,
-                "Xuất Excel thành công",
-                f"Đã lưu danh sách quy tắc ra tệp:\n{exported_path}",
+                t("bom_filter.msg_export_ok_title"),
+                t("bom_filter.msg_export_ok_body", path=exported_path),
             )
         except Exception as ex:
             logger.error("Lỗi xuất Excel: %s", ex)
-            QMessageBox.critical(self, "Lỗi xuất Excel", f"Không thể xuất file: {ex}")
+            QMessageBox.critical(
+                self,
+                t("msg.error.export_excel_title"),
+                t("msg.error.export_excel_body", error=sanitize_error_for_user(ex)),
+            )
 
     def _on_open_visual_builder(self) -> None:
         """Open the visual tree simulation dialog to create rules interactively from a real BOM."""

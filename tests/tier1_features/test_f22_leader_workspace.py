@@ -96,7 +96,7 @@ class TestF22LeaderWorkspace:
     def test_f22_i18n_language_switching(self) -> None:
         """Test 4: Tri-lingual dictionary support (VN, JP, CN) without hardcoded strings."""
         i18n = get_i18n()
-        for lang_code in ["vi", "ja", "zh"]:
+        for lang_code in ["ja", "zh", "vi"]:
             i18n.set_language(lang_code)
             assert i18n.current_language == lang_code
             trans = t("status_idle")

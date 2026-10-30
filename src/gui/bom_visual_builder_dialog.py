@@ -47,16 +47,42 @@ from PyQt6.QtWidgets import (
 from src.core.bom_filter_manager import BOMFilterManager, get_bom_filter_manager
 from src.core.models import BOMNode, BOMTree
 from src.core.tree_parser import BOMTreeParser
-from src.gui.styles import get_theme_manager
+from src.gui.styles import (
+    apply_smart_dialog_geometry,
+    auto_fit_table_columns,
+    ensure_window_fits_screen,
+    get_theme_manager,
+    setup_interactive_table,
+)
 from src.services.machine_dict_service import MachineDictService, get_machine_dict_service
+from src.ui.i18n import get_i18n, sanitize_error_for_user, t
 
 logger = logging.getLogger(__name__)
 
-ACTION_DISPLAY_TEXT: dict[str, str] = {
-    "none": "— Bình thường (Giữ)",
-    "prune_children": "✂️ Cắt con (Rule 2)",
-    "prune_node": "❌ Bỏ cả cụm (Rule 1/4)",
-}
+
+class _LocalizedActionDisplayDict(dict):
+    """Dynamic dictionary mapping action codes to localized display labels via t()."""
+
+    _KEY_MAP = {
+        "none": "bom_visual.action_none",
+        "prune_children": "bom_visual.action_prune_children",
+        "prune_node": "bom_visual.action_prune_node",
+    }
+
+    def __getitem__(self, key: str) -> str:
+        i18n_key = self._KEY_MAP.get(key)
+        if i18n_key:
+            return t(i18n_key)
+        return super().__getitem__(key)
+
+    def get(self, key: str, default: Any = None) -> Any:
+        i18n_key = self._KEY_MAP.get(key)
+        if i18n_key:
+            return t(i18n_key)
+        return super().get(key, default)
+
+
+ACTION_DISPLAY_TEXT: dict[str, str] = _LocalizedActionDisplayDict()
 
 
 LEVEL_REGEX = re.compile(
@@ -265,9 +291,9 @@ class FastBOMTreeWidget(QTreeWidget):
             return existing
 
         combo = QComboBox()
-        combo.addItem("— Bình thường (Giữ)", "none")
-        combo.addItem("✂️ Cắt con (Rule 2)", "prune_children")
-        combo.addItem("❌ Bỏ cả cụm (Rule 1/4)", "prune_node")
+        combo.addItem(t("bom_visual.action_none"), "none")
+        combo.addItem(t("bom_visual.action_prune_children"), "prune_children")
+        combo.addItem(t("bom_visual.action_prune_node"), "prune_node")
 
         dialog = getattr(self, "dialog", None) or self.window()
         act = "none"
@@ -318,22 +344,9 @@ class BOMVisualRuleBuilderDialog(QDialog):
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
-        self.setWindowTitle("🌳 Trình Tạo Bộ Lọc BOM Trực Quan Từ Cây BOM Thực Tế")
+        self.setWindowTitle(t("bom_visual.title"))
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setAutoFillBackground(True)
-
-        screen = QApplication.primaryScreen()
-        if screen:
-            avail = screen.availableGeometry()
-            avail_w = avail.width()
-            avail_h = avail.height()
-        else:
-            avail_w, avail_h = 1280, 720
-
-        target_w = min(1120, max(820, int(avail_w * 0.90)))
-        target_h = min(560, max(380, int(avail_h * 0.82)))
-        self.resize(target_w, target_h)
-        self.setMinimumSize(780, 380)
 
         self.filter_manager = filter_manager or get_bom_filter_manager()
         self.current_model: str = initial_model or ""
@@ -357,9 +370,24 @@ class BOMVisualRuleBuilderDialog(QDialog):
 
         self._init_ui()
         self._apply_theme()
+        self._is_compact = apply_smart_dialog_geometry(
+            self,
+            ideal_w=1120,
+            ideal_h=640,
+            min_w=780,
+            min_h=380,
+            max_w_ratio=0.94,
+            max_h_ratio=0.86,
+            margin_bottom=20,
+        )
+        get_i18n().subscribe(self.retranslate_ui)
 
         if self.file_path and self.file_path.exists():
             self._load_file(self.file_path)
+
+    def showEvent(self, event: Any) -> None:
+        super().showEvent(event)
+        ensure_window_fits_screen(self, margin_bottom=20)
 
     def _init_ui(self) -> None:
         main_layout = QVBoxLayout(self)
@@ -379,14 +407,11 @@ class BOMVisualRuleBuilderDialog(QDialog):
 
         title_vbox = QVBoxLayout()
         title_vbox.setSpacing(2)
-        self.title_lbl = QLabel("Trình Tạo Bộ Lọc BOM Trực Quan Dựa Trên Cây BOM Mô Phỏng")
+        self.title_lbl = QLabel(t("bom_visual.header_title"))
         self.title_lbl.setFont(QFont("Calibri", 12, QFont.Weight.Bold))
         title_vbox.addWidget(self.title_lbl)
 
-        self.sub_lbl = QLabel(
-            "Nạp file BOM PLM Full lớn nhất của dòng máy. Đóng/mở các cấp Level và tick chọn trực tiếp các cụm "
-            "Phantom / Cụm lắp ráp cần loại bỏ linh kiện con. Xem trước kết quả cắt tỉa theo thời gian thực."
-        )
+        self.sub_lbl = QLabel(t("bom_visual.header_subtitle"))
         self.sub_lbl.setFont(QFont("Calibri", 9))
         title_vbox.addWidget(self.sub_lbl)
         header_layout.addLayout(title_vbox)
@@ -394,7 +419,7 @@ class BOMVisualRuleBuilderDialog(QDialog):
 
         # Model selector in header
         model_box = QHBoxLayout()
-        self.model_lbl = QLabel("Dòng máy (Model):")
+        self.model_lbl = QLabel(t("bom_visual.lbl_model"))
         self.model_lbl.setFont(QFont("Calibri", 10, QFont.Weight.Bold))
         model_box.addWidget(self.model_lbl)
 
@@ -409,8 +434,8 @@ class BOMVisualRuleBuilderDialog(QDialog):
         main_layout.addWidget(self.header_frame, 0)
 
         # 2. Control Toolbar
-        toolbar_group = QGroupBox("1. Thao Tác Nạp Tệp, Tìm Kiếm & Kiểm Tra Quy Tắc")
-        tb_main_vbox = QVBoxLayout(toolbar_group)
+        self.toolbar_group = QGroupBox(t("bom_visual.group_toolbar"))
+        tb_main_vbox = QVBoxLayout(self.toolbar_group)
         tb_main_vbox.setContentsMargins(8, 8, 8, 8)
         tb_main_vbox.setSpacing(6)
 
@@ -418,7 +443,7 @@ class BOMVisualRuleBuilderDialog(QDialog):
         row1_layout = QHBoxLayout()
         row1_layout.setSpacing(8)
 
-        self.btn_load_file = QPushButton("📂 Nạp Tệp BOM PLM Full (.xlsx / .xlsm)")
+        self.btn_load_file = QPushButton(t("bom_visual.btn_load_file"))
         self.btn_load_file.setFont(QFont("Calibri", 10, QFont.Weight.Bold))
         self.btn_load_file.setStyleSheet(
             "background-color: #2563EB; color: white; padding: 6px 14px; border-radius: 4px;"
@@ -428,27 +453,27 @@ class BOMVisualRuleBuilderDialog(QDialog):
         self.btn_load_file.clicked.connect(self._on_browse_file)
         row1_layout.addWidget(self.btn_load_file)
 
-        self.lbl_loaded_file = QLabel("Chưa nạp tệp BOM nào")
+        self.lbl_loaded_file = QLabel(t("bom_visual.lbl_no_file"))
         self.lbl_loaded_file.setFont(QFont("Calibri", 9, QFont.Weight.Medium))
         self.lbl_loaded_file.setStyleSheet("color: #64748B;")
         row1_layout.addWidget(self.lbl_loaded_file)
 
         row1_layout.addStretch()
 
-        self.btn_expand_l2 = QPushButton("🔽 Cấp 1-2")
-        self.btn_expand_l2.setToolTip("Mở rộng các cụm đến Level 2")
+        self.btn_expand_l2 = QPushButton(t("bom_visual.btn_expand_l2"))
+        self.btn_expand_l2.setToolTip(t("bom_visual.tooltip_expand_l2"))
         self.btn_expand_l2.setAutoDefault(False)
         self.btn_expand_l2.setDefault(False)
         self.btn_expand_l2.clicked.connect(self._expand_to_level_2)
         row1_layout.addWidget(self.btn_expand_l2)
 
-        self.btn_expand_all = QPushButton("🔽 Mở rộng tất cả")
+        self.btn_expand_all = QPushButton(t("bom_visual.btn_expand_all"))
         self.btn_expand_all.setAutoDefault(False)
         self.btn_expand_all.setDefault(False)
         self.btn_expand_all.clicked.connect(lambda: self.tree_widget.expandAll())
         row1_layout.addWidget(self.btn_expand_all)
 
-        self.btn_collapse_all = QPushButton("🔼 Thu gọn tất cả")
+        self.btn_collapse_all = QPushButton(t("bom_visual.btn_collapse_all"))
         self.btn_collapse_all.setAutoDefault(False)
         self.btn_collapse_all.setDefault(False)
         self.btn_collapse_all.clicked.connect(lambda: self.tree_widget.collapseAll())
@@ -460,31 +485,26 @@ class BOMVisualRuleBuilderDialog(QDialog):
         row2_layout = QHBoxLayout()
         row2_layout.setSpacing(8)
 
-        self.chk_review_rules = QCheckBox("📋 Chỉ xem cụm đã chọn quy tắc (0)")
+        self.chk_review_rules = QCheckBox(t("bom_visual.chk_review_rules_init"))
         self.chk_review_rules.setFont(QFont("Calibri", 9, QFont.Weight.Bold))
         self.chk_review_rules.setStyleSheet("color: #D97706; font-weight: bold;")
-        self.chk_review_rules.setToolTip(
-            "Bật chế độ rà soát: Chỉ xem các cụm đã chọn quy tắc (Cắt con / Bỏ cả cụm) "
-            "để kiểm tra xem có nhầm lẫn không hoặc điều chỉnh nhanh."
-        )
+        self.chk_review_rules.setToolTip(t("bom_visual.tooltip_review_rules"))
         self.chk_review_rules.toggled.connect(self._on_review_mode_toggled)
         row2_layout.addWidget(self.chk_review_rules)
 
         self.combo_rule_filter = QComboBox()
-        self.combo_rule_filter.addItem("Tất cả quy tắc (Cắt con & Bỏ cụm)", "all")
-        self.combo_rule_filter.addItem("✂️ Chỉ Cắt con (Rule 2)", "prune_children")
-        self.combo_rule_filter.addItem("❌ Chỉ Bỏ cả cụm (Rule 1/4)", "prune_node")
+        self.combo_rule_filter.addItem(t("bom_visual.filter_all"), "all")
+        self.combo_rule_filter.addItem(t("bom_visual.filter_prune_children"), "prune_children")
+        self.combo_rule_filter.addItem(t("bom_visual.filter_prune_node"), "prune_node")
         self.combo_rule_filter.setEnabled(False)
-        self.combo_rule_filter.setToolTip("Lọc theo loại quy tắc khi đang ở chế độ xem lại")
+        self.combo_rule_filter.setToolTip(t("bom_visual.tooltip_rule_filter"))
         self.combo_rule_filter.currentIndexChanged.connect(lambda: self._apply_tree_filters())
         row2_layout.addWidget(self.combo_rule_filter)
 
         row2_layout.addSpacing(6)
 
         self.txt_search = QLineEdit()
-        self.txt_search.setPlaceholderText(
-            "🔍 Tìm tên, mã part, cấp (L1, L2, cấp 1...), #phantom, có con, cắt con... (Nhấn Enter để chuyển)"
-        )
+        self.txt_search.setPlaceholderText(t("bom_visual.placeholder_search"))
         self.txt_search.setMinimumWidth(320)
         self.txt_search.textChanged.connect(self._on_search_text_changed)
         self.txt_search.returnPressed.connect(self._on_search_next)
@@ -493,7 +513,7 @@ class BOMVisualRuleBuilderDialog(QDialog):
 
         self.btn_search_prev = QPushButton("◀")
         self.btn_search_prev.setFixedWidth(30)
-        self.btn_search_prev.setToolTip("Kết quả trước (Shift+Enter)")
+        self.btn_search_prev.setToolTip(t("bom_visual.tooltip_search_prev"))
         self.btn_search_prev.setAutoDefault(False)
         self.btn_search_prev.setDefault(False)
         self.btn_search_prev.clicked.connect(self._on_search_prev)
@@ -501,7 +521,7 @@ class BOMVisualRuleBuilderDialog(QDialog):
 
         self.btn_search_next = QPushButton("▶")
         self.btn_search_next.setFixedWidth(30)
-        self.btn_search_next.setToolTip("Kết quả kế tiếp (Enter)")
+        self.btn_search_next.setToolTip(t("bom_visual.tooltip_search_next"))
         self.btn_search_next.setAutoDefault(False)
         self.btn_search_next.setDefault(False)
         self.btn_search_next.clicked.connect(self._on_search_next)
@@ -509,7 +529,7 @@ class BOMVisualRuleBuilderDialog(QDialog):
 
         self.btn_search_clear = QPushButton("✖")
         self.btn_search_clear.setFixedWidth(30)
-        self.btn_search_clear.setToolTip("Xóa tìm kiếm")
+        self.btn_search_clear.setToolTip(t("bom_visual.tooltip_search_clear"))
         self.btn_search_clear.setAutoDefault(False)
         self.btn_search_clear.setDefault(False)
         self.btn_search_clear.clicked.connect(lambda: self.txt_search.clear())
@@ -521,11 +541,11 @@ class BOMVisualRuleBuilderDialog(QDialog):
         row2_layout.addWidget(self.lbl_search_status)
 
         tb_main_vbox.addLayout(row2_layout)
-        main_layout.addWidget(toolbar_group, 0)
+        main_layout.addWidget(self.toolbar_group, 0)
 
         # 3. Main Tree View
-        tree_group = QGroupBox("2. Mô Phỏng Cấu Trúc Cây BOM & Thiết Lập Quy Tắc Cắt Tỉa")
-        tree_layout = QVBoxLayout(tree_group)
+        self.tree_group = QGroupBox(t("bom_visual.group_tree"))
+        tree_layout = QVBoxLayout(self.tree_group)
         tree_layout.setContentsMargins(8, 8, 8, 8)
         tree_layout.setSpacing(6)
 
@@ -533,26 +553,25 @@ class BOMVisualRuleBuilderDialog(QDialog):
         self.tree_widget.dialog = self
         self.tree_widget.setColumnCount(7)
         self.tree_widget.setHeaderLabels([
-            "Cấu Trúc BOM & Tên Linh Kiện (Item Name)",
-            "Cấp (Level)",
-            "Mã Linh Kiện (Item ID)",
-            "Phiên Bản (Rev)",
-            "Số Lượng",
-            "Có Con?",
-            "Quy Tắc Lọc Áp Dụng",
+            t("bom_visual.col_name"),
+            t("bom_visual.col_level"),
+            t("bom_visual.col_item_id"),
+            t("bom_visual.col_rev"),
+            t("bom_visual.col_qty"),
+            t("bom_visual.col_has_children"),
+            t("bom_visual.col_rule"),
         ])
-        self.tree_widget.header().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        self.tree_widget.header().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
-        self.tree_widget.header().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
-        self.tree_widget.header().setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
-        self.tree_widget.header().setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
-        self.tree_widget.header().setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
-        self.tree_widget.header().setSectionResizeMode(6, QHeaderView.ResizeMode.ResizeToContents)
+        setup_interactive_table(
+            self.tree_widget,
+            default_widths={0: 280, 1: 75, 2: 125, 3: 65, 4: 75, 5: 105, 6: 220},
+            min_widths={0: 180, 1: 60, 2: 95, 3: 55, 4: 60, 5: 80, 6: 140},
+            stretch_cols=[0, 6],
+        )
         self.tree_widget.setAlternatingRowColors(True)
         self.tree_widget.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
 
         tree_layout.addWidget(self.tree_widget)
-        main_layout.addWidget(tree_group, 1)
+        main_layout.addWidget(self.tree_group, 1)
 
         # 4. Simulation Stats & Action Bar Card
         self.bottom_frame = QFrame()
@@ -562,16 +581,16 @@ class BOMVisualRuleBuilderDialog(QDialog):
         bottom_box.setSpacing(10)
 
         # Stats KPIs
-        self.lbl_stats_total = QLabel("Tổng linh kiện: 0")
+        self.lbl_stats_total = QLabel(t("bom_visual.stats_total", count=0))
         self.lbl_stats_total.setFont(QFont("Calibri", 10, QFont.Weight.Bold))
         bottom_box.addWidget(self.lbl_stats_total)
 
-        self.lbl_stats_filtered = QLabel("Sau khi lọc: 0")
+        self.lbl_stats_filtered = QLabel(t("bom_visual.stats_filtered_init"))
         self.lbl_stats_filtered.setFont(QFont("Calibri", 10, QFont.Weight.Bold))
         self.lbl_stats_filtered.setStyleSheet("color: #059669;")
         bottom_box.addWidget(self.lbl_stats_filtered)
 
-        self.lbl_stats_rules = QLabel("Quy tắc đã chọn: 0")
+        self.lbl_stats_rules = QLabel(t("bom_visual.stats_rules_init"))
         self.lbl_stats_rules.setFont(QFont("Calibri", 10, QFont.Weight.Bold))
         self.lbl_stats_rules.setStyleSheet("color: #D97706;")
         bottom_box.addWidget(self.lbl_stats_rules)
@@ -579,23 +598,21 @@ class BOMVisualRuleBuilderDialog(QDialog):
         bottom_box.addSpacing(15)
 
         # Preview checkboxes
-        self.chk_preview = QCheckBox("👁️ Bật xem trước cắt tỉa")
+        self.chk_preview = QCheckBox(t("bom_visual.chk_preview"))
         self.chk_preview.setChecked(True)
         self.chk_preview.toggled.connect(self._apply_simulation_preview)
         bottom_box.addWidget(self.chk_preview)
 
-        self.chk_hide_pruned = QCheckBox("Ẩn hoàn toàn nhánh bị cắt (không chỉ làm mờ)")
+        self.chk_hide_pruned = QCheckBox(t("bom_visual.chk_hide_pruned"))
         self.chk_hide_pruned.setChecked(False)
         self.chk_hide_pruned.toggled.connect(self._apply_simulation_preview)
         bottom_box.addWidget(self.chk_hide_pruned)
 
         bottom_box.addStretch()
 
-        self.btn_save = QPushButton("💾 Lưu Vào Bộ Lọc Của Model")
+        self.btn_save = QPushButton(t("bom_visual.btn_save_default"))
         self.btn_save.setFont(QFont("Calibri", 10, QFont.Weight.Bold))
-        self.btn_save.setToolTip(
-            "Lưu các cụm đã chọn thành các quy tắc lọc trong 'Danh Sách Quy Tắc Lọc' của Model"
-        )
+        self.btn_save.setToolTip(t("bom_visual.tooltip_save"))
         self.btn_save.setStyleSheet(
             "background-color: #059669; color: white; padding: 7px 18px; border-radius: 4px;"
         )
@@ -604,7 +621,7 @@ class BOMVisualRuleBuilderDialog(QDialog):
         self.btn_save.clicked.connect(self._on_save_rules)
         bottom_box.addWidget(self.btn_save)
 
-        self.btn_close = QPushButton("Đóng")
+        self.btn_close = QPushButton(t("common.close"))
         self.btn_close.setFont(QFont("Calibri", 9, QFont.Weight.Bold))
         self.btn_close.setStyleSheet("padding: 7px 14px; border-radius: 4px;")
         self.btn_close.setAutoDefault(False)
@@ -618,6 +635,60 @@ class BOMVisualRuleBuilderDialog(QDialog):
         for btn in self.findChildren(QPushButton):
             btn.setAutoDefault(False)
             btn.setDefault(False)
+
+    def retranslate_ui(self, _lang: str | None = None) -> None:
+        self.setWindowTitle(t("bom_visual.title"))
+        self.title_lbl.setText(t("bom_visual.header_title"))
+        self.sub_lbl.setText(t("bom_visual.header_subtitle"))
+        self.model_lbl.setText(t("bom_visual.lbl_model"))
+        self.toolbar_group.setTitle(t("bom_visual.group_toolbar"))
+        self.btn_load_file.setText(t("bom_visual.btn_load_file"))
+        if not self.file_path:
+            self.lbl_loaded_file.setText(t("bom_visual.lbl_no_file"))
+        self.btn_expand_l2.setText(t("bom_visual.btn_expand_l2"))
+        self.btn_expand_l2.setToolTip(t("bom_visual.tooltip_expand_l2"))
+        self.btn_expand_all.setText(t("bom_visual.btn_expand_all"))
+        self.btn_collapse_all.setText(t("bom_visual.btn_collapse_all"))
+        self._update_review_mode_ui()
+        self.chk_review_rules.setToolTip(t("bom_visual.tooltip_review_rules"))
+        if self.combo_rule_filter.count() >= 3:
+            self.combo_rule_filter.setItemText(0, t("bom_visual.filter_all"))
+            self.combo_rule_filter.setItemText(1, t("bom_visual.filter_prune_children"))
+            self.combo_rule_filter.setItemText(2, t("bom_visual.filter_prune_node"))
+        self.combo_rule_filter.setToolTip(t("bom_visual.tooltip_rule_filter"))
+        self.txt_search.setPlaceholderText(t("bom_visual.placeholder_search"))
+        self.btn_search_prev.setToolTip(t("bom_visual.tooltip_search_prev"))
+        self.btn_search_next.setToolTip(t("bom_visual.tooltip_search_next"))
+        self.btn_search_clear.setToolTip(t("bom_visual.tooltip_search_clear"))
+        self.tree_group.setTitle(t("bom_visual.group_tree"))
+        self.tree_widget.setHeaderLabels([
+            t("bom_visual.col_name"),
+            t("bom_visual.col_level"),
+            t("bom_visual.col_item_id"),
+            t("bom_visual.col_rev"),
+            t("bom_visual.col_qty"),
+            t("bom_visual.col_has_children"),
+            t("bom_visual.col_rule"),
+        ])
+        self.chk_preview.setText(t("bom_visual.chk_preview"))
+        self.chk_hide_pruned.setText(t("bom_visual.chk_hide_pruned"))
+        if self.current_model:
+            self.btn_save.setText(
+                t("bom_visual.btn_save_for_model", model=self.current_model)
+            )
+        else:
+            self.btn_save.setText(t("bom_visual.btn_save_default"))
+        self.btn_save.setToolTip(t("bom_visual.tooltip_save"))
+        self.btn_close.setText(t("common.close"))
+        if self.raw_tree is not None:
+            self._build_tree_widget()
+            self._expand_to_level_2()
+            self._apply_simulation_preview()
+            self._apply_tree_filters()
+        else:
+            self.lbl_stats_total.setText(t("bom_visual.stats_total", count=0))
+            self.lbl_stats_filtered.setText(t("bom_visual.stats_filtered_init"))
+            self.lbl_stats_rules.setText(t("bom_visual.stats_rules_init"))
 
     def eventFilter(self, watched: Any, event: Any) -> bool:
         """Filter events on search bar to handle Enter / Shift+Enter navigation."""
@@ -863,7 +934,9 @@ class BOMVisualRuleBuilderDialog(QDialog):
 
     def _on_model_changed(self, model_name: str) -> None:
         self.current_model = model_name.strip()
-        self.btn_save.setText(f"💾 Lưu Vào Bộ Lọc Cho Model: {self.current_model or 'Chưa chọn'}")
+        self.btn_save.setText(
+            t("bom_visual.btn_save_for_model", model=self.current_model or t("bom_filter.model_not_selected"))
+        )
         if self.raw_tree is not None:
             self._load_existing_model_rules()
             self._build_tree_widget()
@@ -876,9 +949,9 @@ class BOMVisualRuleBuilderDialog(QDialog):
         """Open file dialog to choose PLM BOM file."""
         fpath, _ = QFileDialog.getOpenFileName(
             self,
-            "Chọn Tệp BOM PLM Full Của Dòng Máy",
+            t("bom_visual.browse_dialog_title"),
             "",
-            "Excel Files (*.xlsx *.xlsm *.xls);;All Files (*.*)",
+            t("common.file_filter_excel_xls"),
         )
         if not fpath:
             return
@@ -888,7 +961,7 @@ class BOMVisualRuleBuilderDialog(QDialog):
     def _load_file(self, file_path: Path) -> None:
         """Parse BOM file and populate the tree widget."""
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
-        self.lbl_loaded_file.setText("⏳ Đang nạp và phân tích tệp BOM...")
+        self.lbl_loaded_file.setText(t("bom_visual.lbl_loading_file"))
         QApplication.processEvents()
         try:
             parser = BOMTreeParser()
@@ -902,12 +975,9 @@ class BOMVisualRuleBuilderDialog(QDialog):
                 for n in all_nodes
             )
             if not has_names and all_nodes:
-                self.lbl_loaded_file.setText(f"📁 {file_path.name} ⚠️ (Thiếu cột Parts Text)")
+                self.lbl_loaded_file.setText(t("bom_visual.lbl_loaded_missing_text", name=file_path.name))
                 self.lbl_loaded_file.setToolTip(
-                    f"{file_path}\n"
-                    f"⚠️ Tệp BOM này chưa có cột 'Parts Text' (Tên linh kiện) từ Teamcenter PLM.\n"
-                    f"Tên linh kiện đang tạm lấy theo mã. Để hiển thị đầy đủ tên mô tả tiếng Anh,\n"
-                    f"vui lòng xuất lại trên Teamcenter với cấu hình cột 'KTCT_Trong'."
+                    t("bom_visual.tooltip_loaded_missing_text", path=file_path)
                 )
             else:
                 self.lbl_loaded_file.setText(f"📁 {file_path.name}")
@@ -931,7 +1001,11 @@ class BOMVisualRuleBuilderDialog(QDialog):
             self._apply_tree_filters()
         except Exception as ex:
             logger.error("Error loading BOM tree from %s: %s", file_path, ex)
-            QMessageBox.critical(self, "Lỗi nạp BOM", f"Không thể phân tích cây BOM từ tệp:\n{ex}")
+            QMessageBox.critical(
+                self,
+                t("msg.error.load_bom_title"),
+                t("msg.error.load_bom_body", error=sanitize_error_for_user(ex)),
+            )
         finally:
             QApplication.restoreOverrideCursor()
 
@@ -943,6 +1017,7 @@ class BOMVisualRuleBuilderDialog(QDialog):
         self.existing_model_rules = []
         self._rule_lookup_branch_code: dict[tuple[str, str], str] = {}
         self._rule_lookup_code: dict[str, str] = {}
+        self._rule_lookup_code_any_branch: dict[str, str] = {}
         self._rule_lookup_branch_name: dict[tuple[str, str], str] = {}
         self._rule_lookup_name: dict[str, str] = {}
         self._rule_substring_rules: list[tuple[str | None, str, str]] = []
@@ -953,17 +1028,40 @@ class BOMVisualRuleBuilderDialog(QDialog):
         self.existing_model_rules = self.filter_manager.get_rules_for_model(self.current_model)
         for r in self.existing_model_rules:
             r_notes = (r.notes or "").lower()
-            act = "prune_node" if ("loại bỏ cả cụm" in r_notes or "prune_node" in r_notes) else "prune_children"
+            act = (
+                "prune_node"
+                if (
+                    "loại bỏ cả cụm" in r_notes
+                    or "prune_node" in r_notes
+                    or t("bom_visual.note_prune_node").lower() in r_notes
+                )
+                else "prune_children"
+            )
 
             expected_parent = None
             m = re.search(r"\[branch:\s*([^\]]+)\]", r.notes or "")
             if m:
                 expected_parent = m.group(1).strip().upper()
 
-            if r.part_code and r.part_code.strip():
+            mode = (
+                r.match_mode.value
+                if hasattr(r.match_mode, "value")
+                else str(r.match_mode or "Full_name")
+            ).strip().lower()
+            has_part_code = bool(r.part_code and r.part_code.strip())
+
+            if has_part_code:
                 clean_code = r.part_code.strip().upper()
                 if expected_parent:
                     self._rule_lookup_branch_code[(expected_parent, clean_code)] = act
+                    self._rule_lookup_code_any_branch.setdefault(clean_code, act)
+                else:
+                    self._rule_lookup_code[clean_code] = act
+            elif mode == "part_code" and r.item_name and r.item_name.strip():
+                clean_code = r.item_name.strip().upper()
+                if expected_parent:
+                    self._rule_lookup_branch_code[(expected_parent, clean_code)] = act
+                    self._rule_lookup_code_any_branch.setdefault(clean_code, act)
                 else:
                     self._rule_lookup_code[clean_code] = act
 
@@ -973,16 +1071,39 @@ class BOMVisualRuleBuilderDialog(QDialog):
                     self.rule_actions[clean_name] = act
                     if r.part_code:
                         self.item_part_codes[clean_name] = r.part_code
-                    mode = (r.match_mode or "Full_name").strip().lower()
-                    if mode == "part_name":
-                        self._rule_substring_rules.append((expected_parent, clean_name, act))
-                    else:
-                        if expected_parent:
-                            self._rule_lookup_branch_name[(expected_parent, clean_name)] = act
+                    # Only index by item_name when part_code is NOT specified!
+                    # When part_code is present, matching must be strictly by part_code
+                    # so same-name phantoms/assemblies with different part codes (e.g. Level 3 vs Level 4)
+                    # are never conflated.
+                    if not has_part_code and mode != "part_code":
+                        if mode == "part_name":
+                            self._rule_substring_rules.append((expected_parent, clean_name, act))
                         else:
-                            self._rule_lookup_name[clean_name] = act
+                            if expected_parent:
+                                self._rule_lookup_branch_name[(expected_parent, clean_name)] = act
+                            else:
+                                self._rule_lookup_name[clean_name] = act
 
         self._update_review_mode_ui()
+
+    def _get_min_branch_level(self) -> int:
+        """Return minimum parent level that should attach [branch: parent_code].
+        In full machine BOMs (either starting at Level 0 or where the single Level 1 root
+        is a machine PHANTOM root), Level 1 is the whole-machine Phantom Root, so branch
+        constraints only start at Level 2.
+        """
+        if self.raw_tree and self.raw_tree.roots:
+            if any(getattr(r, "level", 0) == 0 for r in self.raw_tree.roots):
+                return 2
+            if len(self.raw_tree.roots) == 1:
+                r0 = self.raw_tree.roots[0]
+                r0_name = (getattr(r0, "item_name", "") or "").strip().upper()
+                r0_id = (getattr(r0, "item_id", "") or "").strip().upper()
+                if r0_name.startswith("PHANTOM") or r0_id.startswith(("TVC", "110", "T10")):
+                    return 2
+        if self.tree_widget.topLevelItemCount() > 0 and self.tree_widget.topLevelItem(0).text(1) == "L0":
+            return 2
+        return 1
 
     def _find_matching_model_rule_action(
         self,
@@ -997,11 +1118,7 @@ class BOMVisualRuleBuilderDialog(QDialog):
         if parent_part_code is None and parent_item is not None:
             p_data = parent_item.data(0, Qt.ItemDataRole.UserRole) or {}
             p_level = p_data.get("level", 0)
-            has_level_0 = bool(
-                (self.raw_tree and any(getattr(r, "level", 0) == 0 for r in self.raw_tree.roots))
-                or (self.tree_widget.topLevelItemCount() > 0 and self.tree_widget.topLevelItem(0).text(1) == "L0")
-            )
-            min_branch_level = 2 if has_level_0 else 1
+            min_branch_level = self._get_min_branch_level()
             if p_level >= min_branch_level:
                 parent_part_code = p_data.get("item_id")
 
@@ -1017,7 +1134,15 @@ class BOMVisualRuleBuilderDialog(QDialog):
         if node_code and node_code in getattr(self, "_rule_lookup_code", {}):
             return self._rule_lookup_code[node_code]
 
-        # 3. Match by item_name
+        # 2b. Cross-variant part_code match (when parent unit variant code differs, e.g. 3VC1TPXM20 vs 3VC0LPXM20)
+        if (
+            node_code
+            and node_code in getattr(self, "_rule_lookup_code_any_branch", {})
+            and p_code != node_code
+        ):
+            return self._rule_lookup_code_any_branch[node_code]
+
+        # 3. Match by item_name (only for rules without part_code)
         if node_name and node_name not in ("RELEASED", "(CHƯA ĐẶT TÊN)"):
             if p_code and (p_code, node_name) in getattr(self, "_rule_lookup_branch_name", {}):
                 return self._rule_lookup_branch_name[(p_code, node_name)]
@@ -1048,6 +1173,7 @@ class BOMVisualRuleBuilderDialog(QDialog):
             self.tree_widget.addTopLevelItems(top_items)
         finally:
             self.tree_widget.setUpdatesEnabled(True)
+        auto_fit_table_columns(self.tree_widget)
 
     def _create_tree_item(
         self,
@@ -1071,16 +1197,18 @@ class BOMVisualRuleBuilderDialog(QDialog):
                 else None
             )
             if mach_info and mach_info.machine_name:
-                item_display_name = f"{item_id} [{mach_info.machine_name}] (Chưa có tên PLM)"
+                item_display_name = t(
+                    "bom_visual.fallback_item_with_model",
+                    id=item_id,
+                    model=mach_info.machine_name,
+                )
             elif item_id:
-                item_display_name = f"{item_id} (Chưa có tên PLM)"
+                item_display_name = t("bom_visual.fallback_item_no_name", id=item_id)
             else:
-                item_display_name = "(Chưa đặt tên)"
+                item_display_name = t("bom_visual.unnamed_item")
             item.setToolTip(
                 0,
-                f"Mã linh kiện: {item_id or 'N/A'}\n"
-                f"⚠️ Tệp BOM này chưa có cột 'Parts Text' (Tên linh kiện) từ Teamcenter PLM.\n"
-                f"Vui lòng xuất trên Teamcenter với cấu hình cột 'KTCT_Trong' để có đầy đủ tên mô tả tiếng Anh.",
+                t("bom_visual.tooltip_item_no_name", id=item_id or "N/A"),
             )
 
         item.setText(0, item_display_name)
@@ -1088,7 +1216,7 @@ class BOMVisualRuleBuilderDialog(QDialog):
         item.setText(2, node.item_id or "")
         item.setText(3, getattr(node, "revision", "") or "")
         item.setText(4, str(getattr(node, "quantity", 1)))
-        item.setText(5, "Có" if node.has_children else "Không")
+        item.setText(5, t("common.yes") if node.has_children else t("common.no"))
 
         # Alignment
         item.setTextAlignment(1, Qt.AlignmentFlag.AlignCenter)
@@ -1098,11 +1226,7 @@ class BOMVisualRuleBuilderDialog(QDialog):
         item.setTextAlignment(5, Qt.AlignmentFlag.AlignCenter)
 
         # Ensure nodes at level <= 1 (or level 0 in partial BOM) never have parent_part_code assigned
-        has_level_0 = bool(
-            (self.raw_tree and any(getattr(r, "level", 0) == 0 for r in self.raw_tree.roots))
-            or (self.tree_widget.topLevelItemCount() > 0 and self.tree_widget.topLevelItem(0).text(1) == "L0")
-        )
-        min_branch_level = 2 if has_level_0 else 1
+        min_branch_level = self._get_min_branch_level()
         if node.level < min_branch_level:
             parent_part_code = None
 
@@ -1180,11 +1304,7 @@ class BOMVisualRuleBuilderDialog(QDialog):
         if parent_item:
             p_data = parent_item.data(0, Qt.ItemDataRole.UserRole) or {}
             p_level = p_data.get("level", 0)
-            has_level_0 = bool(
-                (self.raw_tree and any(getattr(r, "level", 0) == 0 for r in self.raw_tree.roots))
-                or (self.tree_widget.topLevelItemCount() > 0 and self.tree_widget.topLevelItem(0).text(1) == "L0")
-            )
-            min_branch_level = 2 if has_level_0 else 1
+            min_branch_level = self._get_min_branch_level()
             if p_level >= min_branch_level:
                 parent_part_code = p_data.get("item_id")
 
@@ -1239,16 +1359,23 @@ class BOMVisualRuleBuilderDialog(QDialog):
         self._apply_simulation_preview()
         self._apply_tree_filters()
 
-    def _on_action_changed(self, item_name: str | None, new_action: str) -> None:
-        """Programmatic helper to set action for nodes matching item_name (backward compatibility)."""
-        if not item_name:
+    def _on_action_changed(
+        self,
+        item_name: str | None,
+        new_action: str,
+        part_code: str | None = None,
+    ) -> None:
+        """Programmatic helper to set action for nodes matching item_name and/or part_code."""
+        if not item_name and not part_code:
             return
 
-        clean_name = item_name.strip().upper()
-        if new_action == "none":
-            self.rule_actions.pop(clean_name, None)
-        else:
-            self.rule_actions[clean_name] = new_action
+        clean_name = (item_name or "").strip().upper()
+        clean_code = (part_code or "").strip().upper()
+        if clean_name:
+            if new_action == "none":
+                self.rule_actions.pop(clean_name, None)
+            else:
+                self.rule_actions[clean_name] = new_action
 
         target_idx = 0
         if new_action == "prune_children":
@@ -1261,7 +1388,15 @@ class BOMVisualRuleBuilderDialog(QDialog):
         def visit(item: QTreeWidgetItem) -> None:
             data = item.data(0, Qt.ItemDataRole.UserRole) or {}
             n_name = (data.get("item_name") or "").strip().upper()
-            if n_name == clean_name:
+            n_code = (data.get("item_id") or "").strip().upper()
+            is_match = False
+            if clean_code and clean_name:
+                is_match = (n_code == clean_code and n_name == clean_name) or (n_code == clean_code)
+            elif clean_code:
+                is_match = n_code == clean_code
+            elif clean_name:
+                is_match = n_name == clean_name or n_code == clean_name
+            if is_match:
                 node_key = data.get("node_key")
                 if new_action == "none":
                     self.node_rule_actions.pop(node_key, None)
@@ -1276,7 +1411,8 @@ class BOMVisualRuleBuilderDialog(QDialog):
                         "parent_part_code": data.get("parent_part_code"),
                         "tree_item": item,
                     }
-                    self.item_part_codes[clean_name] = data.get("item_id")
+                    if clean_name:
+                        self.item_part_codes[clean_name] = data.get("item_id")
                 item.setText(6, act_text)
                 raw_combo = super(FastBOMTreeWidget, self.tree_widget).itemWidget(item, 6)
                 if isinstance(raw_combo, QComboBox) and raw_combo.currentIndex() != target_idx:
@@ -1374,17 +1510,23 @@ class BOMVisualRuleBuilderDialog(QDialog):
             self.tree_widget.setUpdatesEnabled(True)
 
         # Update KPI statistics
-        self.lbl_stats_total.setText(f"Tổng linh kiện: {total_nodes:,}")
+        self.lbl_stats_total.setText(t("bom_visual.stats_total", count=f"{total_nodes:,}"))
         pct_reduction = 0.0
         if total_nodes > 0:
             pct_reduction = ((total_nodes - surviving_nodes) / total_nodes) * 100
         self.lbl_stats_filtered.setText(
-            f"Sau khi lọc: {surviving_nodes:,} ({pct_reduction:.1f}% giảm)"
+            t(
+                "bom_visual.stats_filtered",
+                count=f"{surviving_nodes:,}",
+                pct=f"{pct_reduction:.1f}",
+            )
         )
         node_count = len(self.node_rule_actions) if self.node_rule_actions else len(self.rule_actions)
         rule_total = len(getattr(self, "existing_model_rules", []) or [])
-        suffix = f" (bộ lọc có {rule_total} quy tắc)" if rule_total else ""
-        self.lbl_stats_rules.setText(f"Cụm bị áp quy tắc: {node_count} cụm{suffix}")
+        suffix = t("bom_visual.stats_rules_suffix", total=rule_total) if rule_total else ""
+        self.lbl_stats_rules.setText(
+            t("bom_visual.stats_rules", count=node_count, suffix=suffix)
+        )
 
     def _get_style_resources(self) -> dict[str, Any]:
         """Cache QBrush and QFont objects to avoid tens of thousands of allocations per styling pass."""
@@ -1478,7 +1620,7 @@ class BOMVisualRuleBuilderDialog(QDialog):
     def _update_review_mode_ui(self) -> None:
         """Update review mode checkbox text with current rule count."""
         count = len(self.configured_nodes) if self.configured_nodes else len(self.rule_actions)
-        self.chk_review_rules.setText(f"📋 Chỉ xem cụm bị áp quy tắc ({count} cụm)")
+        self.chk_review_rules.setText(t("bom_visual.chk_review_rules", count=count))
 
     def _on_review_mode_toggled(self, checked: bool) -> None:
         """Handle toggle of review / audit mode."""
@@ -1499,7 +1641,9 @@ class BOMVisualRuleBuilderDialog(QDialog):
         self.tree_widget.setCurrentItem(item)
         self.tree_widget.scrollToItem(item)
         if self.txt_search.text().strip():
-            self.lbl_search_status.setText(f"🔍 {self._search_match_index + 1}/{total} kết quả")
+            self.lbl_search_status.setText(
+                t("bom_visual.search_status_match", current=self._search_match_index + 1, total=total)
+            )
 
     def _on_search_prev(self) -> None:
         """Cycle to previous search match in tree."""
@@ -1511,7 +1655,9 @@ class BOMVisualRuleBuilderDialog(QDialog):
         self.tree_widget.setCurrentItem(item)
         self.tree_widget.scrollToItem(item)
         if self.txt_search.text().strip():
-            self.lbl_search_status.setText(f"🔍 {self._search_match_index + 1}/{total} kết quả")
+            self.lbl_search_status.setText(
+                t("bom_visual.search_status_match", current=self._search_match_index + 1, total=total)
+            )
 
     def _on_search_tree(self, query: str) -> None:
         """Filter / highlight matching nodes on tree (backward-compatible API)."""
@@ -1641,12 +1787,16 @@ class BOMVisualRuleBuilderDialog(QDialog):
                 curr = self._search_matching_items[0]
                 self.tree_widget.setCurrentItem(curr)
                 self.tree_widget.scrollToItem(curr)
-                self.lbl_search_status.setText(f"🔍 1/{total_matches} kết quả")
+                self.lbl_search_status.setText(
+                    t("bom_visual.search_status_match", current=1, total=total_matches)
+                )
             else:
                 self._search_match_index = -1
-                self.lbl_search_status.setText("🔍 0 kết quả")
+                self.lbl_search_status.setText(t("bom_visual.search_status_zero"))
         elif review_mode:
-            self.lbl_search_status.setText(f"📋 {total_matches} cụm đã chọn quy tắc")
+            self.lbl_search_status.setText(
+                t("bom_visual.search_status_review", count=total_matches)
+            )
             if total_matches > 0:
                 self._search_match_index = 0
                 curr = self._search_matching_items[0]
@@ -1667,7 +1817,11 @@ class BOMVisualRuleBuilderDialog(QDialog):
         """Extract all chosen pruning rules and persist them into SQLite bolocbom_rules."""
         model_name = self.combo_model.currentText().strip()
         if not model_name:
-            QMessageBox.warning(self, "Thiếu dòng máy", "Vui lòng chọn hoặc nhập tên Dòng máy (Model) cần lưu bộ lọc.")
+            QMessageBox.warning(
+                self,
+                t("bom_visual.msg_missing_model_title"),
+                t("bom_visual.msg_missing_model_body"),
+            )
             self.combo_model.setFocus()
             return
 
@@ -1704,17 +1858,19 @@ class BOMVisualRuleBuilderDialog(QDialog):
         if not rules_to_save:
             QMessageBox.warning(
                 self,
-                "Chưa chọn quy tắc",
-                "Bạn chưa tick chọn bất kỳ cụm nào để cắt bỏ linh kiện con hoặc loại bỏ. "
-                "Vui lòng chọn '✂️ Cắt con' hoặc '❌ Bỏ cả cụm' trên cây trước khi lưu.",
+                t("bom_visual.msg_no_rules_title"),
+                t("bom_visual.msg_no_rules_body"),
             )
             return
 
         reply = QMessageBox.question(
             self,
-            "Xác nhận lưu quy tắc vào bộ lọc Model",
-            f"Bạn có muốn tạo và lưu {len(rules_to_save)} quy tắc lọc vừa chọn vào 'Danh Sách Quy Tắc Lọc' của Model '{model_name}'?\n\n"
-            "Các quy tắc này sẽ trở thành từ khóa bộ lọc chuẩn trong CSDL và tự động áp dụng khi so sánh / lọc BOM của model này.",
+            t("bom_visual.msg_confirm_save_title"),
+            t(
+                "bom_visual.msg_confirm_save_body",
+                count=len(rules_to_save),
+                model=model_name,
+            ),
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.Yes,
         )
@@ -1745,7 +1901,10 @@ class BOMVisualRuleBuilderDialog(QDialog):
             for r in self.existing_model_rules:
                 r_code = (r.part_code or "").strip().upper()
                 r_name = (r.item_name or "").strip().upper()
-                in_this_tree = (r_code and r_code in all_tree_codes) or (r_name and r_name in all_tree_names)
+                if r_code:
+                    in_this_tree = r_code in all_tree_codes
+                else:
+                    in_this_tree = bool(r_name and r_name in all_tree_names)
                 if not in_this_tree:
                     preserved_external_rules.append(r)
 
@@ -1760,11 +1919,11 @@ class BOMVisualRuleBuilderDialog(QDialog):
                 action = r_info.get("action", "prune_children")
                 parent_part_code = r_info.get("parent_part_code")
                 match_mode = "Full_name"
-                note_str = "Tạo tự động từ Cây BOM Mô phỏng"
+                note_str = t("bom_visual.note_auto_base")
                 if action == "prune_node":
-                    note_str += " (Loại bỏ cả cụm)"
+                    note_str += f" ({t('bom_visual.note_prune_node')})"
                 else:
-                    note_str += " (Cắt con)"
+                    note_str += f" ({t('bom_visual.note_prune_children')})"
                 if parent_part_code:
                     note_str += f" [branch: {parent_part_code}]"
 
@@ -1786,17 +1945,24 @@ class BOMVisualRuleBuilderDialog(QDialog):
                     item_name=prev_r.item_name,
                     match_mode=mm,
                     part_code=prev_r.part_code,
-                    notes=prev_r.notes or "Quy tắc lưu trước đó",
+                    notes=prev_r.notes or t("bom_visual.note_saved_previously"),
                 )
 
             self.rules_saved.emit(model_name, saved_count)
             QMessageBox.information(
                 self,
-                "Lưu thành công",
-                f"Đã lưu thành công {saved_count} quy tắc lọc vào CSDL cho dòng máy '{model_name}'.\n\n"
-                "Danh sách từ khóa quy tắc đã được đồng bộ vào '2. Danh Sách Quy Tắc Lọc' của Model.",
+                t("bom_visual.msg_save_success_title"),
+                t(
+                    "bom_visual.msg_save_success_body",
+                    count=saved_count,
+                    model=model_name,
+                ),
             )
             self.accept()
         except Exception as ex:
             logger.error("Lỗi khi lưu quy tắc vào CSDL: %s", ex)
-            QMessageBox.critical(self, "Lỗi lưu quy tắc", f"Không thể lưu vào CSDL:\n{ex}")
+            QMessageBox.critical(
+                self,
+                t("bom_visual.msg_save_error_title"),
+                t("bom_visual.msg_save_error_body", error=sanitize_error_for_user(ex)),
+            )
