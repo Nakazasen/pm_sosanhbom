@@ -347,7 +347,11 @@ def install_qt_message_handler() -> None:
                 logger.error("[Qt Critical] %s", message)
             elif msg_type == QtMsgType.QtWarningMsg:
                 # Filter out spammy Qt font or platform theme warnings
-                if "QWindowsWindow" not in message and "DirectWrite" not in message:
+                if (
+                    "QWindowsWindow" not in message
+                    and "DirectWrite" not in message
+                    and "QFont::setPointSize" not in message
+                ):
                     logger.warning("[Qt Warning] %s", message)
             else:
                 logger.debug("[Qt Info] %s", message)

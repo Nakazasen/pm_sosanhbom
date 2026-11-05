@@ -30,7 +30,7 @@ logging.basicConfig(
 logger = logging.getLogger("package_app")
 
 APP_NAME = "SSBOM_Manager"
-APP_VERSION = "1.1.4"
+APP_VERSION = "1.1.6"
 DEFAULT_MIN_APP_VERSION = "1.0.0"
 
 # Verified Inno Setup compiler search locations
@@ -88,8 +88,34 @@ class PackageBuilder:
         self.release_update_dir = self.root_dir / "release_update"
         self.apps_dir = self.root_dir / "apps" / self.version
 
+    def validate_clean_settings_template(self) -> None:
+        """Fail-closed check ensuring config/settings.json contains no developer/pytest temp paths before packaging."""
+        settings_path = self.root_dir / "config" / "settings.json"
+        if not settings_path.is_file():
+            return
+
+        with open(settings_path, "r", encoding="utf-8") as fp:
+            raw_text = fp.read()
+            cfg = json.loads(raw_text)
+
+        lower_text = raw_text.lower()
+        forbidden_markers = ("pytest-of-", "\\appdata\\local\\temp\\", "/appdata/local/temp/", "tvn183660")
+        leaked = [m for m in forbidden_markers if m in lower_text]
+        if leaked:
+            raise RuntimeError(
+                f"Packaging aborted: config/settings.json contains developer/pytest path markers {leaked}. "
+                "Please reset config/settings.json to clean factory defaults before building installer."
+            )
+
+        if cfg.get("project_configs"):
+            logger.warning(
+                "config/settings.json has non-empty project_configs (%d entries); clearing in packaged bundle.",
+                len(cfg["project_configs"]),
+            )
+
     def clean_and_prepare(self) -> None:
-        """Create necessary distribution directories."""
+        """Create necessary distribution directories and validate clean config template."""
+        self.validate_clean_settings_template()
         self.dist_dir.mkdir(parents=True, exist_ok=True)
         self.release_artifacts_dir.mkdir(parents=True, exist_ok=True)
         self.release_update_dir.mkdir(parents=True, exist_ok=True)

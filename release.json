@@ -1,9 +1,9 @@
 {
   "schema": 1,
   "id": "SSBOM_Manager",
-  "version": "1.1.4",
+  "version": "1.1.6",
   "channel": "stable",
   "database_schema": 1,
   "policy": "HASH_ONLY_LAN",
-  "notes": "SSBOM v1.1.4\n\nLưu Trạng Thái & Tiếp Tục Dự Án BOM Đang Làm Dở (Project Resume & Disk-Truth Recovery) + Nâng cấp UX/UI toàn diện:\n• Tự động lưu và khôi phục trạng thái dự án trên ổ đĩa (.ssbom_project.json): ghi nhận tiến độ từng mã máy (PLM, SAP R3, số file phụ trách CTTT!Q2 = OK, dữ liệu tổng hợp phutrach/ và bước đang làm dở).\n• Thanh thông báo thông minh (Auto-Resume Banner) tại Bước 1.1: tự động nhận diện dự án đang làm dở khi mở lại phần mềm và cho phép nhảy thẳng tới Bước 3 (Theo dõi & Tổng hợp CTTT) chỉ với 1 cú nhấp chuột mà không cần làm lại Bước 1 & 2.\n• Hộp thoại 'Mở Dự Án Đang Làm Dở...': liệt kê toàn bộ các dự án mã máy đã khởi tạo trên ổ đĩa (kể cả trong cấu trúc phân cấp Giai đoạn/Tháng) hoặc duyệt thư mục bất kỳ để mở thẳng vào Bước 2, Bước 3 hoặc Bước 4.\n• Bảo vệ an toàn dữ liệu thành viên (Fail-Safe Overwrite Guard): tự động mở khóa điều hướng Bước 3, nút tắt 'Kiểm tra tiến độ CTTT', và chặn việc tạo lại/ghi đè nhầm file .xlsm của thành viên khi dự án đã tồn tại trên ổ đĩa.\n• Kéo giãn tự do (Interactive) & Tự động căn vừa khít độ rộng cột (Smart Auto-Fit) trên toàn bộ 14 bảng và cây dữ liệu; hỗ trợ kết nối SAP R3 liên xưởng (VN 2200 / CN 2100 / JP) và chuyển đổi tức thì 3 ngôn ngữ (Việt / Nhật / Trung)."
+  "notes": "SSBOM v1.1.6 (Hotfix Tải PLM TC24)\n\nKhắc phục triệt để lỗi chặn nhầm file Excel xuất từ Teamcenter TC24 + Giữ trọn tính năng Định tuyến Tự động v1.1.5:\n• [Hotfix TC24] Khắc phục lỗi đọc thẻ XML <dimension ref=\"A1\"/> của Teamcenter 2412 khiến bộ kiểm tra báo thiếu cột Parts Text (Item Name) dù đã áp dụng đúng mẫu KTCT_Trong; hỗ trợ đầy đủ cả mã cụm lẻ / BOM nhỏ (< 10 dòng, < 5 KB).\n• [Tối ưu TC24] Duy trì ổn định phiên trình duyệt đăng nhập xuyên suốt các mã trong cùng lô tải mà không khởi tạo lại trình duyệt khi một mã gặp lỗi dữ liệu.\n• Tự động phân phối file PLM & SAP R3 vào đúng thư mục <Mã máy> (BOMWorkspaceRouter), tự động lưu trữ bản cũ vào capnhat\\old\\ khi đổi ngày/ECN và hỗ trợ nút '📂 Phân phối PLM/R3 vào Folder Máy'."
 }

@@ -28,9 +28,11 @@ hidden_imports = [
     "src.automation",
     "src.automation.sap",
     "src.automation.tc14",
+    "src.automation.tc2412",
     "src.ui",
     "src.gui",
     "src.services",
+    "src.services.bom_workspace_router",
     "src.reporting",
     "sqlite3",
 ]

@@ -10,14 +10,22 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
+import shutil
 import time
 import zipfile
 from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
+from src.services.bom_workspace_router import (
+    BOMRouteAction,
+    BOMSyncSummary,
+    BOMWorkspaceRouter,
+    pick_latest_file,
+)
 from src.services.machine_dict_service import MachineDictService, get_machine_dict_service
 
 from PyQt6.QtCore import QDate, QObject, QSize, QThread, QTimer, Qt, pyqtSignal, pyqtSlot
@@ -51,6 +59,9 @@ from PyQt6.QtWidgets import (
 )
 
 from src.automation.tc2412.standardizer import (
+    InvalidPLMExportColumnsError,
+    inspect_raw_plm_excel_diagnostics,
+    is_valid_raw_plm_excel,
     standardize_plm_file,
 )
 from src.gui.styles import (
@@ -72,6 +83,7 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_CONFIG_PATH = Path("config/settings.json")
 FALLBACK_CONFIG_PATH = Path.home() / ".ssbom" / "config.json"
+_REPO_SETTINGS_FILE = (Path(__file__).resolve().parents[2] / "config" / "settings.json").resolve()
 
 SO_SANH_BASE_DIR = Path(
     r"\\fstvn01\Data\10_Production Engineering Department(製造技術部)\02.製造技術課\PE Dept\4A. QUAN LY BOM-TDTK-BOM管理-設計変更\SO SANH PLM-CTTT-R3"
@@ -174,6 +186,12 @@ def save_persisted_download_dir(
     target_config = config_path or (
         DEFAULT_CONFIG_PATH if DEFAULT_CONFIG_PATH.exists() else FALLBACK_CONFIG_PATH
     )
+    if "PYTEST_CURRENT_TEST" in os.environ:
+        try:
+            if target_config.resolve() == _REPO_SETTINGS_FILE:
+                return
+        except OSError:
+            pass
     data: dict = {}
     if target_config.exists():
         try:
@@ -233,6 +251,12 @@ def set_bom_scan_suggestion_enabled(enabled: bool, config_path: Path | None = No
     target_config = config_path or (
         DEFAULT_CONFIG_PATH if DEFAULT_CONFIG_PATH.exists() else FALLBACK_CONFIG_PATH
     )
+    if "PYTEST_CURRENT_TEST" in os.environ:
+        try:
+            if target_config.resolve() == _REPO_SETTINGS_FILE:
+                return
+        except OSError:
+            pass
     data: dict = {}
     if target_config.exists():
         try:
@@ -552,6 +576,16 @@ class BOMPartStatus:
         return self.has_plm and self.has_r3
 
     @property
+    def needs_both(self) -> bool:
+        """True if neither PLM nor SAP R3 file exists (e.g. newly created engineer machine folder)."""
+        return not self.has_plm and not self.has_r3
+
+    @property
+    def is_incomplete(self) -> bool:
+        """True if missing PLM, R3, or both."""
+        return not self.is_complete
+
+    @property
     def status_summary(self) -> str:
         if self.is_complete:
             return t("plm_scan.status_complete")
@@ -576,112 +610,140 @@ def extract_part_from_name(name: str) -> Optional[str]:
 def scan_bom_directory(
     folder: Path,
     extra_parts: Optional[List[str]] = None,
+    extra_roots: Optional[List[Path]] = None,
+    known_machine_dirs: Optional[Dict[str, Path]] = None,
 ) -> List[BOMPartStatus]:
-    """Scan directory for BOM files and subdirectories, analyzing PLM & R3 status.
+    """Scan directory and multi-level workspace folders, analyzing PLM & R3 status.
 
     Scans:
-    1. Direct files in folder: PLM_<part>.xlsx, R3_<part>.xlsx / .xls
-    2. Subfolders named <part> or containing part codes
+    1. Direct files in folder: PLM_<part>.xlsx, R3_<part>.xlsx / .xls (picking newest mtime)
+    2. Multi-level <PartCode> folders (including <Stage>/<YYYY.MM>/<PartCode>/) via BOMWorkspaceRouter
     3. Any extra_parts supplied (e.g. from active Project)
     """
     parts_map: Dict[str, BOMPartStatus] = {}
 
-    # Initialize any extra parts (from project)
     if extra_parts:
         for p in extra_parts:
             clean_p = p.strip().upper()
             if clean_p and clean_p not in parts_map:
                 parts_map[clean_p] = BOMPartStatus(part_number=clean_p)
 
-    if not folder.exists() or not folder.is_dir():
-        return sorted(parts_map.values(), key=lambda x: x.part_number)
+    def _apply_candidate_file(st: BOMPartStatus, cand: Path, source_kind: str) -> None:
+        try:
+            sz = cand.stat().st_size
+            mtime = cand.stat().st_mtime
+        except Exception:
+            sz = 0
+            mtime = None
 
-    try:
-        entries = list(folder.iterdir())
-    except Exception as exc:
-        logger.warning("Cannot list directory %s: %s", folder, exc)
-        return sorted(parts_map.values(), key=lambda x: x.part_number)
+        if source_kind == "PLM":
+            if not st.has_plm or (mtime is not None and (st.plm_mtime is None or mtime >= st.plm_mtime)):
+                st.has_plm = True
+                st.plm_path = cand
+                st.plm_size = sz
+                st.plm_mtime = mtime
+        elif source_kind == "R3":
+            if not st.has_r3 or (mtime is not None and (st.r3_mtime is None or mtime >= st.r3_mtime)):
+                st.has_r3 = True
+                st.r3_path = cand
+                st.r3_size = sz
+                st.r3_mtime = mtime
 
-    # 1. Inspect direct files in folder
-    for item in entries:
-        if item.is_file():
+    # 1. Inspect direct files in folder if accessible
+    if folder.exists() and folder.is_dir():
+        try:
+            entries = list(folder.iterdir())
+        except Exception as exc:
+            logger.warning("Cannot list directory %s: %s", folder, exc)
+            entries = []
+
+        for item in entries:
+            if not item.is_file():
+                continue
             if item.name.startswith("~$") or item.name.endswith(".tmp") or item.name.endswith(".pure.xlsx"):
                 continue
             part = extract_part_from_name(item.name)
             if not part:
                 continue
+            fname_upper = item.name.upper()
+            if fname_upper.startswith("BOM_") or fname_upper.startswith("TONGHOP"):
+                continue
             if part not in parts_map:
                 parts_map[part] = BOMPartStatus(part_number=part)
             st = parts_map[part]
 
-            fname_upper = item.name.upper()
-            try:
-                sz = item.stat().st_size
-                mtime = item.stat().st_mtime
-            except Exception:
-                sz = 0
-                mtime = None
-
             if fname_upper.startswith("PLM") or "PLM_" in fname_upper:
-                st.has_plm = True
-                st.plm_path = item
-                st.plm_size = sz
-                st.plm_mtime = mtime
+                _apply_candidate_file(st, item, "PLM")
             elif fname_upper.startswith("R3") or "R3_" in fname_upper:
-                st.has_r3 = True
-                st.r3_path = item
-                st.r3_size = sz
-                st.r3_mtime = mtime
+                _apply_candidate_file(st, item, "R3")
 
-        elif item.is_dir():
-            part = extract_part_from_name(item.name)
-            if part:
-                if part not in parts_map:
-                    parts_map[part] = BOMPartStatus(part_number=part)
-                st = parts_map[part]
-                try:
-                    for sf in item.glob("*.xls*"):
-                        if sf.name.startswith("~$"):
-                            continue
-                        sf_upper = sf.name.upper()
-                        try:
-                            sz = sf.stat().st_size
-                            mtime = sf.stat().st_mtime
-                        except Exception:
-                            sz = 0
-                            mtime = None
+    # 2. Discover <PartCode> folders across flat and multi-level (<Model>/<Stage>/<YYYY.MM>/<PartCode>) hierarchies
+    roots_to_scan: List[Path] = []
+    if folder.exists() and folder.is_dir():
+        roots_to_scan.append(folder)
+    for r in extra_roots or []:
+        if r and r not in roots_to_scan and r.exists() and r.is_dir():
+            roots_to_scan.append(r)
 
-                        if (sf_upper.startswith("PLM") or "PLM_" in sf_upper) and not st.has_plm:
-                            st.has_plm = True
-                            st.plm_path = sf
-                            st.plm_size = sz
-                            st.plm_mtime = mtime
-                        elif (sf_upper.startswith("R3") or "R3_" in sf_upper) and not st.has_r3:
-                            st.has_r3 = True
-                            st.r3_path = sf
-                            st.r3_size = sz
-                            st.r3_mtime = mtime
-                except Exception:
-                    pass
+    discovered_dirs: Dict[str, Path] = {}
+    if roots_to_scan:
+        try:
+            raw_discovered = BOMWorkspaceRouter(max_depth=4).discover_machine_folders(roots_to_scan)
+            for d_part, d_paths in raw_discovered.items():
+                if isinstance(d_paths, list):
+                    if d_paths:
+                        discovered_dirs[d_part] = Path(d_paths[0])
+                elif d_paths:
+                    discovered_dirs[d_part] = Path(d_paths)
+        except Exception as exc:
+            logger.debug("Router folder discovery skipped in scan_bom_directory: %s", exc)
 
-    # 2. For any part in parts_map that doesn't have plm/r3 yet, do a quick targeted check
-    for part, st in parts_map.items():
-        if not st.has_plm:
-            for cand in [folder / f"PLM_{part}.xlsx", folder / f"PLM_{part}.xls"]:
-                if cand.exists():
-                    st.has_plm = True
-                    st.plm_path = cand
-                    st.plm_size = cand.stat().st_size
-                    st.plm_mtime = cand.stat().st_mtime
-                    break
-        if not st.has_r3:
-            for cand in [folder / f"R3_{part}.xlsx", folder / f"R3_{part}.xls"]:
-                if cand.exists():
-                    st.has_r3 = True
-                    st.r3_path = cand
-                    st.r3_size = cand.stat().st_size
-                    st.r3_mtime = cand.stat().st_mtime
-                    break
+    if known_machine_dirs:
+        for k_part, k_dir in known_machine_dirs.items():
+            clean_k = str(k_part).strip().upper()
+            if clean_k and k_dir and Path(k_dir).is_dir():
+                discovered_dirs[clean_k] = Path(k_dir)
+
+    for part, mdir in discovered_dirs.items():
+        if part not in parts_map:
+            parts_map[part] = BOMPartStatus(part_number=part)
+        st = parts_map[part]
+        try:
+            plm_cands: List[Path] = []
+            r3_cands: List[Path] = []
+            for sf in mdir.glob("*.xls*"):
+                if not sf.is_file() or sf.name.startswith("~$") or sf.name.endswith(".pure.xlsx"):
+                    continue
+                sf_upper = sf.name.upper()
+                if sf_upper.startswith("BOM_") or sf_upper.startswith("TONGHOP"):
+                    continue
+                if sf_upper.startswith("PLM") or "PLM_" in sf_upper:
+                    plm_cands.append(sf)
+                elif sf_upper.startswith("R3") or "R3_" in sf_upper:
+                    r3_cands.append(sf)
+
+            best_plm = pick_latest_file(plm_cands)
+            if best_plm is not None:
+                _apply_candidate_file(st, best_plm, "PLM")
+            best_r3 = pick_latest_file(r3_cands)
+            if best_r3 is not None:
+                _apply_candidate_file(st, best_r3, "R3")
+        except Exception:
+            pass
+
+    # 3. Fallback targeted check in root folder for any remaining missing files
+    if folder.exists() and folder.is_dir():
+        for part, st in parts_map.items():
+            if not st.has_plm:
+                for cand in [folder / f"PLM_{part}.xlsx", folder / f"PLM_{part}.xls"]:
+                    if cand.exists():
+                        _apply_candidate_file(st, cand, "PLM")
+                        break
+            if not st.has_r3:
+                for cand in [folder / f"R3_{part}.xlsx", folder / f"R3_{part}.xls"]:
+                    if cand.exists():
+                        _apply_candidate_file(st, cand, "R3")
+                        break
 
     return sorted(parts_map.values(), key=lambda x: x.part_number)
 
@@ -709,6 +771,9 @@ class UnifiedBOMDownloadWorker(QObject):
         sap_auto_logout: bool = True,
         part_model_map: Optional[Dict[str, str]] = None,
         apply_bolocbom: bool = True,
+        known_machine_dirs: Optional[Dict[str, Path]] = None,
+        extra_workspace_roots: Optional[List[Path]] = None,
+        auto_route_workspace: bool = True,
     ) -> None:
         super().__init__()
         self.items = items
@@ -725,7 +790,12 @@ class UnifiedBOMDownloadWorker(QObject):
         self.sap_auto_logout = sap_auto_logout
         self.part_model_map = part_model_map or {}
         self.apply_bolocbom = apply_bolocbom
+        self.known_machine_dirs = dict(known_machine_dirs or {})
+        self.extra_workspace_roots = list(extra_workspace_roots or [])
+        self.auto_route_workspace = auto_route_workspace
+        self.sync_summary = BOMSyncSummary()
         self._machine_dict = get_machine_dict_service()
+        self._active_tc_client: Any = None
 
     @pyqtSlot()
     def run(self) -> None:
@@ -755,8 +825,634 @@ class UnifiedBOMDownloadWorker(QObject):
             except Exception:
                 pass
 
+    def _build_workspace_roots(self) -> List[Path]:
+        roots: List[Path] = [self.dest_dir]
+        for r in self.extra_workspace_roots:
+            if r and r not in roots:
+                roots.append(r)
+        return roots
+
+    def _format_routed_folder_label(self, target_dir: Path) -> str:
+        for base in self._build_workspace_roots():
+            try:
+                rel = target_dir.resolve().relative_to(base.resolve())
+                rel_str = str(rel).replace("\\", "/")
+                if rel_str and rel_str != ".":
+                    return rel_str
+            except Exception:
+                continue
+        parts = target_dir.parts
+        return "/".join(parts[-3:]) if len(parts) >= 3 else target_dir.name
+
+    def _route_downloaded_file(
+        self,
+        router: BOMWorkspaceRouter,
+        file_path: Path,
+        part: str,
+        source_type: str,
+    ) -> Optional[BOMRouteAction]:
+        if not self.auto_route_workspace or not file_path.exists():
+            return None
+
+        action = router.route_file(
+            source_file=file_path,
+            known_machine_dirs=self.known_machine_dirs,
+            workspace_roots=self._build_workspace_roots(),
+            remove_outer_source=True,
+            explicit_part_code=part,
+            explicit_source_type=source_type,
+        )
+        self.sync_summary.record(action)
+
+        if action.status in ("routed", "updated", "already_in_place") and action.target_dir is not None:
+            folder_label = self._format_routed_folder_label(action.target_dir)
+            fname = action.target_file.name if action.target_file else file_path.name
+            self.log_message.emit(
+                t("plm_download.worker_log_route_placed", folder=folder_label, filename=fname)
+            )
+            if action.archived_files:
+                arch_names = ", ".join(p.name for p in action.archived_files)
+                self.log_message.emit(
+                    t("plm_download.worker_log_route_archived", folder=folder_label, archived=arch_names)
+                )
+            if action.needs_bom_inheritance_update and action.existing_bom_output is not None:
+                self.log_message.emit(
+                    t(
+                        "plm_download.worker_log_route_needs_bom_update",
+                        part=part,
+                        bom_name=action.existing_bom_output.name,
+                    )
+                )
+        elif action.status == "unmatched":
+            self.log_message.emit(
+                t("plm_download.worker_log_route_unmatched", part=part, filename=file_path.name)
+            )
+        elif action.status == "error":
+            self.log_message.emit(
+                t("plm_download.worker_log_route_error", part=part, error=action.message)
+            )
+        return action
+
+    @staticmethod
+    def _is_browser_session_dead(exc: Exception) -> bool:
+        cls_name = type(exc).__name__.lower()
+        msg_low = str(exc).lower()
+        if "invalidsessionid" in cls_name or "webdriverexception" in cls_name:
+            if any(
+                tok in msg_low or tok in cls_name
+                for tok in (
+                    "invalidsessionid",
+                    "invalid session id",
+                    "session deleted",
+                    "disconnected",
+                    "not reachable",
+                    "target window already closed",
+                    "browser has closed",
+                    "failed to establish a new connection",
+                    "connection refused",
+                )
+            ):
+                return True
+        return any(
+            tok in msg_low
+            for tok in (
+                "invalid session id",
+                "session deleted",
+                "target window already closed",
+                "browser has closed",
+                "chrome not reachable",
+                "msedge not reachable",
+            )
+        )
+
+    def _close_tc_client_safely(self, tc_client: Any = None) -> None:
+        target = tc_client if tc_client is not None else self._active_tc_client
+        if target is not None:
+            try:
+                target.close()
+            except Exception:
+                pass
+        if target is self._active_tc_client or tc_client is None:
+            self._active_tc_client = None
+
+    def _ensure_tc_client(
+        self,
+        tc_client: Any,
+        download_scratch: Path,
+        tc_user: str,
+        tc_pass: str,
+        part: str,
+    ) -> Any:
+        from src.automation.tc2412.client import TC2412AutomationClient
+        from src.automation.tc2412.session import BrowserConfig, TC2412SessionManager
+
+        candidate = tc_client if tc_client is not None else self._active_tc_client
+        if candidate is not None:
+            try:
+                _ = candidate.driver.current_url
+                self._active_tc_client = candidate
+                return candidate
+            except Exception:
+                self._close_tc_client_safely(candidate)
+                candidate = None
+
+        self.log_message.emit(t("plm_download.worker_log_tc_init_browser", part=part))
+        config = BrowserConfig(
+            download_dir=download_scratch,
+            headless=True,
+        )
+        sm = TC2412SessionManager(config=config)
+        new_client = TC2412AutomationClient(session_manager=sm)
+
+        self.log_message.emit(t("plm_download.worker_log_tc_login_start", user=tc_user))
+        try:
+            new_client.login(username=tc_user, password=tc_pass)
+            self.log_message.emit(t("plm_download.worker_log_tc_login_ok"))
+        except Exception as login_err:
+            self.log_message.emit(
+                t("plm_download.worker_log_tc_login_failed", user=tc_user, error=login_err)
+            )
+            self._close_tc_client_safely(new_client)
+            raise RuntimeError(f"Teamcenter login failed for {tc_user}: {login_err}") from login_err
+
+        self._active_tc_client = new_client
+        return new_client
+
+    def _process_single_tc_part(
+        self,
+        part: str,
+        tc_client: Any,
+        download_scratch: Path,
+        tc_user: str,
+        tc_pass: str,
+        workspace_router: BOMWorkspaceRouter,
+    ) -> Any:
+        from selenium.common.exceptions import NoSuchElementException, StaleElementReferenceException
+        from selenium.webdriver.common.by import By
+        from selenium.webdriver.support import expected_conditions as EC
+        from selenium.webdriver.support.ui import WebDriverWait
+
+        from src.automation.tc2412.client import safe_trigger_export_to_excel
+
+        part_model = self.part_model_map.get(part)
+        if not part_model:
+            info = self._machine_dict.extract_and_lookup_material(part)
+            if info and info.machine_name:
+                part_model = info.machine_name
+            else:
+                part_model = self.model_name or "raw"
+
+        model_slug = re.sub(r"[^\w]+", "_", part_model.strip().lower()).strip("_")
+        bak_dir_name = f"backup_before_{model_slug}_filter"
+        bak_dir = self.dest_dir / bak_dir_name
+
+        raw_file = None
+        if bak_dir.exists() and (bak_dir / f"PLM_{part}.xlsx").exists():
+            raw_file = bak_dir / f"PLM_{part}.xlsx"
+        else:
+            for other_bak in self.dest_dir.glob("backup_before_*_filter"):
+                cand = other_bak / f"PLM_{part}.xlsx"
+                if cand.exists():
+                    raw_file = cand
+                    break
+
+        # Strictly validate cached backup (including mandatory Parts Text / KTCT_Trong columns)
+        if raw_file and raw_file.exists():
+            if not is_valid_raw_plm_excel(raw_file):
+                self.log_message.emit(
+                    t("plm_download.worker_log_tc_invalid_backup", name=raw_file.name)
+                )
+                raw_file = None
+
+        target_dest = self.dest_dir / f"PLM_{part}.xlsx"
+        part_scratch: Optional[Path] = None
+
+        try:
+            if raw_file and raw_file.exists():
+                self.log_message.emit(
+                    t("plm_download.worker_log_tc_found_backup", name=raw_file.name)
+                )
+                orig_c, final_c = standardize_plm_file(
+                    raw_file,
+                    target_dest,
+                    prune_electrical=self.tc_auto_standardize,
+                    validate_item_names=True,
+                )
+                self.log_message.emit(
+                    t(
+                        "plm_download.worker_log_tc_standardized_backup",
+                        orig=f"{orig_c:,}",
+                        final=f"{final_c:,}",
+                    )
+                )
+            else:
+                part_scratch = download_scratch / f"{part}_{int(time.time() * 1000)}"
+                part_scratch.mkdir(parents=True, exist_ok=True)
+
+                tc_client = self._ensure_tc_client(
+                    tc_client=tc_client,
+                    download_scratch=download_scratch,
+                    tc_user=tc_user,
+                    tc_pass=tc_pass,
+                    part=part,
+                )
+                driver = tc_client.driver
+                wait = WebDriverWait(
+                    driver, 25, ignored_exceptions=(NoSuchElementException, StaleElementReferenceException)
+                )
+
+                for cdp_cmd in ("Browser.setDownloadBehavior", "Page.setDownloadBehavior"):
+                    try:
+                        driver.execute_cdp_cmd(
+                            cdp_cmd,
+                            {"behavior": "allow", "downloadPath": str(part_scratch.resolve())},
+                        )
+                        break
+                    except Exception:
+                        continue
+
+                # Ensure any leftover right-hand command panel from a previous item is closed
+                try:
+                    close_btns = driver.find_elements(
+                        By.CSS_SELECTOR,
+                        "button[command-id='Awp0ClosePanel'], button.aw-commands-close",
+                    )
+                    for cb in close_btns:
+                        if cb.is_displayed():
+                            driver.execute_script("arguments[0].click();", cb)
+                            time.sleep(0.3)
+                except Exception:
+                    pass
+
+                # 1. Search item (allow up to 45s for heavy BOM queries)
+                self.log_message.emit(t("plm_download.worker_log_tc_search", part=part))
+                tc_client.search_item(part, timeout=45)
+                time.sleep(2.5)
+
+                # 2. Content tab: Actively locate and click the Content tab element
+                self.log_message.emit(t("plm_download.worker_log_tc_content_tab"))
+                content_tab_found = False
+                for _attempt in range(10):
+                    tabs = driver.find_elements(
+                        By.XPATH,
+                        "//a[normalize-space()='Content' or @title='Content' or @data-locator='tab-tc_xrt_Content']"
+                        " | //span[normalize-space()='Content' or @title='Content']"
+                        " | //li[contains(@class,'sw-tab')]//a[normalize-space()='Content']",
+                    )
+                    for tab_el in tabs:
+                        try:
+                            if tab_el.is_displayed():
+                                try:
+                                    tab_el.click()
+                                except Exception:
+                                    driver.execute_script("arguments[0].click();", tab_el)
+                                content_tab_found = True
+                                break
+                        except Exception:
+                            pass
+                    if content_tab_found:
+                        time.sleep(3)
+                        exp_test = driver.find_elements(
+                            By.CSS_SELECTOR,
+                            "button[button-id='Awb0Expand'], button.aw-commandId-Awb0Expand, button[command-id='Awb0Expand']",
+                        )
+                        if exp_test and any(b.is_displayed() for b in exp_test):
+                            break
+                    time.sleep(1)
+
+                # 3. Expand Below
+                exp_btn = wait.until(
+                    EC.element_to_be_clickable(
+                        (
+                            By.CSS_SELECTOR,
+                            "button[button-id='Awb0Expand'], button.aw-commandId-Awb0Expand, button[command-id='Awb0Expand']",
+                        )
+                    )
+                )
+                try:
+                    exp_btn.click()
+                except Exception:
+                    driver.execute_script(
+                        "var b = document.querySelector(\"button[button-id='Awb0Expand'], button.aw-commandId-Awb0Expand, [command-id='Awb0Expand']\"); if(b) b.click();"
+                    )
+                time.sleep(2)
+
+                cmds = wait.until(
+                    lambda d: d.find_elements(
+                        By.CSS_SELECTOR,
+                        "div.aw-widgets-cellListItem, [command-id='Awb0ExpandBelow'], button[button-id='Awb0ExpandBelow'], div.sw-popup div",
+                    )
+                )
+                exp_below = None
+                for c in cmds:
+                    try:
+                        txt = (c.text or "").lower()
+                        cid = (c.get_attribute("command-id") or "").lower()
+                        bid = (c.get_attribute("button-id") or "").lower()
+                        if "expand below" in txt or cid == "awb0expandbelow" or bid == "awb0expandbelow":
+                            exp_below = c
+                            break
+                    except StaleElementReferenceException:
+                        pass
+
+                if exp_below:
+                    try:
+                        exp_below.click()
+                    except Exception:
+                        driver.execute_script("arguments[0].click();", exp_below)
+                    self.log_message.emit(t("plm_download.worker_log_tc_expanding"))
+                    time.sleep(15)
+
+                # 5. Open Export to Excel
+                exp_imp_btn = wait.until(
+                    EC.element_to_be_clickable(
+                        (
+                            By.CSS_SELECTOR,
+                            "button[command-id='Arm0ExportImport'], button[button-id='Arm0ExportImport'], button.aw-commandId-Arm0ExportImport",
+                        )
+                    )
+                )
+                try:
+                    exp_imp_btn.click()
+                except Exception:
+                    driver.execute_script(
+                        "var b = document.querySelector(\"button[command-id='Arm0ExportImport'], button[button-id='Arm0ExportImport'], button.aw-commandId-Arm0ExportImport\"); if(b) b.click();"
+                    )
+                time.sleep(2)
+
+                popup_items = wait.until(
+                    lambda d: d.find_elements(
+                        By.CSS_SELECTOR, "div.aw-popup-commandListContainer, div.aw-popup, div.sw-popup"
+                    )
+                )
+                target_btn = None
+                for popup in popup_items:
+                    if popup.is_displayed():
+                        for it in popup.find_elements(By.CSS_SELECTOR, ".aw-command, .aw-widgets-cellListItem, button, a, div"):
+                            try:
+                                txt = (it.text or "").strip().lower()
+                                cid = (it.get_attribute("command-id") or "").lower()
+                                if "import" in txt or "import" in cid:
+                                    continue
+                                if "export to excel" in txt or cid == "awp0exporttoexcel":
+                                    target_btn = it
+                                    break
+                            except StaleElementReferenceException:
+                                pass
+                    if target_btn:
+                        break
+
+                if target_btn:
+                    try:
+                        target_btn.click()
+                    except Exception:
+                        driver.execute_script("arguments[0].click();", target_btn)
+                else:
+                    safe_trigger_export_to_excel(driver, timeout=10)
+                time.sleep(3)
+
+                # 6. Panel configuration: Fail-Closed KTCT_Trong validation (up to 3 retries)
+                panel = None
+                has_ktct = False
+                for ktct_try in range(1, 4):
+                    panel = wait.until(
+                        EC.presence_of_element_located(
+                            (By.CSS_SELECTOR, "form.sw-command-panel, div.sw-right-dialog form, form")
+                        )
+                    )
+                    has_ktct = ensure_ktct_trong_arrangement(driver, panel, wait)
+                    if has_ktct:
+                        break
+                    logger.warning("KTCT_Trong selection retry %d/3 failed for %s", ktct_try, part)
+                    time.sleep(1.5)
+
+                if not has_ktct or panel is None:
+                    self.log_message.emit(t("plm_download.worker_log_tc_ktct_failed", part=part))
+                    raise InvalidPLMExportColumnsError(
+                        t("plm_download.worker_err_tc_ktct_missing", part=part)
+                    )
+                self.log_message.emit(t("plm_download.worker_log_tc_ktct_ok"))
+
+                # Uncheck background for direct download
+                cbs = panel.find_elements(By.CSS_SELECTOR, "input[type='checkbox']")
+                for cb in cbs:
+                    try:
+                        parent_lbl = cb.find_element(
+                            By.XPATH, "./ancestor::label | ./ancestor::div[contains(@class,'checkbox')]"
+                        )
+                        if "background" in parent_lbl.text.lower():
+                            is_checked = (
+                                cb.is_selected()
+                                or cb.get_attribute("aria-checked") == "true"
+                                or "checked" in (cb.get_attribute("class") or "")
+                            )
+                            if is_checked:
+                                try:
+                                    cb.click()
+                                except Exception:
+                                    driver.execute_script("arguments[0].click();", cb)
+                                time.sleep(0.5)
+                    except Exception:
+                        pass
+
+                # Click Export button
+                export_btn = wait.until(
+                    EC.element_to_be_clickable(
+                        (By.XPATH, "//button[normalize-space()='Export' or @button-id='exportBtn']")
+                    )
+                )
+                export_click_ts = time.time()
+                driver.execute_script("arguments[0].click();", export_btn)
+                self.log_message.emit(t("plm_download.worker_log_tc_export_waiting"))
+
+                # Wait for download to complete and stabilize (isolated part_scratch + mtime fallback)
+                start_dl_wait = time.time()
+                downloaded_path = None
+                last_size = -1
+                stable_count = 0
+                while time.time() - start_dl_wait < 90:
+                    time.sleep(1.5)
+                    cr_files = (
+                        list(part_scratch.glob("*.crdownload"))
+                        + list(part_scratch.glob("*.tmp"))
+                        + list(part_scratch.glob("*.download"))
+                        + list(download_scratch.glob("*.crdownload"))
+                        + list(download_scratch.glob("*.tmp"))
+                        + list(download_scratch.glob("*.download"))
+                    )
+                    if cr_files:
+                        continue
+
+                    cand_files = [
+                        f for f in part_scratch.glob("*")
+                        if f.is_file()
+                        and not f.name.endswith(".crdownload")
+                        and not f.name.endswith(".tmp")
+                        and not f.name.endswith(".download")
+                        and not f.name.endswith(".pure.xlsx")
+                    ]
+                    if not cand_files:
+                        for f in download_scratch.iterdir():
+                            if (
+                                f.is_file()
+                                and not f.name.endswith((".crdownload", ".tmp", ".download", ".pure.xlsx"))
+                                and f.stat().st_mtime >= export_click_ts - 1.5
+                            ):
+                                moved_cand = part_scratch / f.name
+                                try:
+                                    shutil.move(str(f), str(moved_cand))
+                                    cand_files.append(moved_cand)
+                                except Exception:
+                                    pass
+                    if cand_files:
+                        cand = cand_files[0]
+                        curr_size = cand.stat().st_size
+                        if curr_size > 1000:
+                            if curr_size == last_size:
+                                stable_count += 1
+                            else:
+                                stable_count = 0
+                                last_size = curr_size
+
+                            if stable_count >= 1:
+                                try:
+                                    if zipfile.is_zipfile(cand):
+                                        with open(cand, "rb") as tf:
+                                            tf.seek(0)
+                                        downloaded_path = cand
+                                        break
+                                except Exception:
+                                    pass
+
+                if not downloaded_path:
+                    raise TimeoutError(t("plm_download.worker_err_tc_timeout", part=part))
+
+                if downloaded_path.suffix.lower() not in (".xlsx", ".xlsm", ".xltx", ".xltm"):
+                    ext_path = downloaded_path.with_suffix(".xlsx")
+                    shutil.move(downloaded_path, ext_path)
+                    downloaded_path = ext_path
+
+                clean_xlsx = part_scratch / f"PLM_{part}.pure.xlsx"
+                if is_macro_file(downloaded_path):
+                    self.log_message.emit(t("plm_download.worker_log_tc_macro_convert"))
+                    conv_ok = convert_to_pure_xlsx(downloaded_path, clean_xlsx)
+                    if conv_ok and clean_xlsx.exists() and clean_xlsx.stat().st_size > 0:
+                        raw_source = clean_xlsx
+                    else:
+                        self.log_message.emit(t("plm_download.worker_log_tc_macro_fallback"))
+                        raw_source = downloaded_path
+                else:
+                    raw_source = downloaded_path
+
+                # Validate exported Excel has mandatory KTCT_Trong / Parts Text columns BEFORE saving to backup cache
+                if not is_valid_raw_plm_excel(raw_source):
+                    diag_info = inspect_raw_plm_excel_diagnostics(raw_source)
+                    logger.warning("Rejected raw TC24 export for %s (%s)", part, diag_info)
+                    raise InvalidPLMExportColumnsError(
+                        t("plm_download.worker_err_tc_ktct_missing", part=part)
+                    )
+
+                bak_dir.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(raw_source, bak_dir / f"PLM_{part}.xlsx")
+                self.log_message.emit(
+                    t(
+                        "plm_download.worker_log_tc_saved_backup",
+                        bak_dir=bak_dir_name,
+                        part=part,
+                    )
+                )
+
+                orig_c, final_c = standardize_plm_file(
+                    raw_source,
+                    target_dest,
+                    prune_electrical=self.tc_auto_standardize,
+                    validate_item_names=True,
+                )
+                self.log_message.emit(
+                    t(
+                        "plm_download.worker_log_tc_download_ok",
+                        orig=f"{orig_c:,}",
+                        final=f"{final_c:,}",
+                    )
+                )
+
+                # Close Export command panel cleanly so session stays ready for the next part
+                try:
+                    close_btns = driver.find_elements(
+                        By.CSS_SELECTOR,
+                        "button[command-id='Awp0ClosePanel'], button.aw-commands-close, button[aria-label='Close'], button[title='Close']",
+                    )
+                    for cb in close_btns:
+                        if cb.is_displayed():
+                            driver.execute_script("arguments[0].click();", cb)
+                            time.sleep(0.5)
+                except Exception:
+                    pass
+
+            # Apply BolocBom model filtering if requested (honest reporting when 0 rules exist)
+            if self.apply_bolocbom and target_dest.exists() and self.tc_auto_standardize:
+                try:
+                    from src.core.model_pruner import ModelPruner
+
+                    self.log_message.emit(
+                        t("plm_download.worker_log_bolocbom_start", model=part_model)
+                    )
+                    pruner = ModelPruner()
+                    prune_res = pruner.prune_file(
+                        input_path=target_dest,
+                        output_path=target_dest,
+                        model_name=part_model,
+                        create_backup=False,
+                    )
+                    rules_applied = int(prune_res.get("rules_count", 0) or 0)
+                    pruned_rows = int(prune_res.get("final_rows", 0) or 0)
+                    if rules_applied > 0:
+                        self.log_message.emit(
+                            t(
+                                "plm_download.worker_log_bolocbom_ok",
+                                model=part_model,
+                                rows=f"{pruned_rows:,}",
+                            )
+                        )
+                    else:
+                        self.log_message.emit(
+                            t(
+                                "plm_download.worker_log_bolocbom_no_rules",
+                                model=part_model,
+                                rows=f"{pruned_rows:,}",
+                            )
+                        )
+                except Exception as prune_err:
+                    self.log_message.emit(
+                        t(
+                            "plm_download.worker_log_bolocbom_warn",
+                            model=part_model,
+                            error=prune_err,
+                        )
+                    )
+
+            # Smart Production Workspace Routing (flat & <Model>/<Stage>/<YYYY.MM>/<PartCode>/)
+            if target_dest.exists():
+                self._route_downloaded_file(
+                    router=workspace_router,
+                    file_path=target_dest,
+                    part=part,
+                    source_type="PLM",
+                )
+
+            return tc_client
+        finally:
+            if part_scratch is not None and part_scratch.exists():
+                try:
+                    shutil.rmtree(part_scratch, ignore_errors=True)
+                except Exception:
+                    pass
+
     def _execute_run(self, total_parts: int) -> None:
         self.dest_dir.mkdir(parents=True, exist_ok=True)
+        self.sync_summary = BOMSyncSummary()
+        workspace_router = BOMWorkspaceRouter(max_depth=4)
+
         plm_success = 0
         sap_success = 0
         error_messages: List[str] = []
@@ -775,7 +1471,7 @@ class UnifiedBOMDownloadWorker(QObject):
         self.log_message.emit(t("plm_download.worker_log_dest", path=self.dest_dir))
 
         # ---------------------------------------------------------------------
-        # 1. Teamcenter TC24 PLM Download (No date parameter needed)
+        # 1. Teamcenter TC24 PLM Download (Single reusable session + Auto-Retry Pass)
         # ---------------------------------------------------------------------
         if self.mode in (MODE_BOTH, MODE_PLM):
             self.log_message.emit(
@@ -783,13 +1479,8 @@ class UnifiedBOMDownloadWorker(QObject):
             )
             self.log_message.emit(t("plm_download.worker_log_step1_note"))
 
+            tc_client = None
             try:
-                from selenium.webdriver.common.by import By
-                from selenium.webdriver.support import expected_conditions as EC
-                from selenium.webdriver.support.ui import WebDriverWait
-
-                from src.automation.tc2412.client import TC2412AutomationClient, safe_trigger_export_to_excel
-                from src.automation.tc2412.session import BrowserConfig, TC2412SessionManager
                 from src.security.credentials import CredentialManager
 
                 download_scratch = Path("scratch/downloads").resolve()
@@ -803,6 +1494,9 @@ class UnifiedBOMDownloadWorker(QObject):
                         tc_pass = stored_creds.password
                 except Exception:
                     pass
+
+                failed_tc_items: List[BOMDownloadItem] = []
+                consecutive_login_failures = 0
 
                 for idx, item in enumerate(self.items, 1):
                     part = item.part_number
@@ -826,453 +1520,100 @@ class UnifiedBOMDownloadWorker(QObject):
                         )
                     )
 
-                    tc_client = None
-                    part_scratch = None
+                    if consecutive_login_failures >= 2:
+                        err_msg = t("plm_download.worker_err_tc_login_aborted", part=part)
+                        error_messages.append(f"TC24 ({part}): {err_msg}")
+                        self.log_message.emit(f"   [SKIP] {err_msg}")
+                        continue
+
                     try:
-                        part_model = self.part_model_map.get(part)
-                        if not part_model:
-                            info = self._machine_dict.extract_and_lookup_material(part)
-                            if info and info.machine_name:
-                                part_model = info.machine_name
-                            else:
-                                part_model = self.model_name or "raw"
-
-                        model_slug = re.sub(r"[^\w]+", "_", part_model.strip().lower()).strip("_")
-                        bak_dir_name = f"backup_before_{model_slug}_filter"
-                        bak_dir = self.dest_dir / bak_dir_name
-
-                        raw_file = None
-                        if bak_dir.exists() and (bak_dir / f"PLM_{part}.xlsx").exists():
-                            raw_file = bak_dir / f"PLM_{part}.xlsx"
-                        else:
-                            for other_bak in self.dest_dir.glob("backup_before_*_filter"):
-                                cand = other_bak / f"PLM_{part}.xlsx"
-                                if cand.exists():
-                                    raw_file = cand
-                                    break
-
-                        # Validate raw_file integrity - if corrupt or unexpanded (<10 rows), discard and download fresh
-                        if raw_file and raw_file.exists():
-                            is_valid_raw = False
-                            try:
-                                import zipfile
-                                if zipfile.is_zipfile(raw_file) and raw_file.stat().st_size > 15000:
-                                    wb_t = openpyxl.load_workbook(str(raw_file), read_only=True)
-                                    if wb_t.active.max_row and wb_t.active.max_row > 10:
-                                        is_valid_raw = True
-                                    wb_t.close()
-                            except Exception:
-                                is_valid_raw = False
-
-                            if not is_valid_raw:
-                                self.log_message.emit(
-                                    t("plm_download.worker_log_tc_invalid_backup", name=raw_file.name)
-                                )
-                                raw_file = None
-
-                        target_dest = self.dest_dir / f"PLM_{part}.xlsx"
-
-                        if raw_file and raw_file.exists():
-                            self.log_message.emit(
-                                t("plm_download.worker_log_tc_found_backup", name=raw_file.name)
-                            )
-                            orig_c, final_c = standardize_plm_file(
-                                raw_file,
-                                target_dest,
-                                prune_electrical=self.tc_auto_standardize,
-                            )
-                            self.log_message.emit(
-                                t(
-                                    "plm_download.worker_log_tc_standardized_backup",
-                                    orig=f"{orig_c:,}",
-                                    final=f"{final_c:,}",
-                                )
-                            )
-                            plm_success += 1
-                        else:
-                            # 0. Clean and isolate per-part download directory & browser session
-                            part_scratch = download_scratch / f"{part}_{int(time.time() * 1000)}"
-                            part_scratch.mkdir(parents=True, exist_ok=True)
-
-                            self.log_message.emit(
-                                t("plm_download.worker_log_tc_init_browser", part=part)
-                            )
-                            config = BrowserConfig(
-                                download_dir=part_scratch,
-                                headless=True,
-                            )
-                            sm = TC2412SessionManager(config=config)
-                            tc_client = TC2412AutomationClient(session_manager=sm)
-
-                            self.log_message.emit(
-                                t("plm_download.worker_log_tc_login_start", user=tc_user)
-                            )
-                            try:
-                                tc_client.login(username=tc_user, password=tc_pass)
-                                self.log_message.emit(t("plm_download.worker_log_tc_login_ok"))
-                            except Exception as login_err:
-                                self.log_message.emit(
-                                    t("plm_download.worker_log_tc_login_warn", error=login_err)
-                                )
-
-                            from selenium.common.exceptions import NoSuchElementException, StaleElementReferenceException
-                            driver = tc_client.driver
-                            wait = WebDriverWait(
-                                driver, 25, ignored_exceptions=(NoSuchElementException, StaleElementReferenceException)
-                            )
-
-                            try:
-                                driver.execute_cdp_cmd(
-                                    "Page.setDownloadBehavior",
-                                    {"behavior": "allow", "downloadPath": str(part_scratch.resolve())},
-                                )
-                            except Exception:
-                                pass
-
-                            # 1. Search item (allow up to 45s for heavy BOM queries)
-                            self.log_message.emit(
-                                t("plm_download.worker_log_tc_search", part=part)
-                            )
-                            tc_client.search_item(part, timeout=45)
-                            time.sleep(2.5)
-
-                            # 2. Content tab: Actively locate and click the Content tab element
-                            self.log_message.emit(t("plm_download.worker_log_tc_content_tab"))
-                            content_tab_found = False
-                            for attempt in range(10):
-                                tabs = driver.find_elements(
-                                    By.XPATH,
-                                    "//a[normalize-space()='Content' or @title='Content' or @data-locator='tab-tc_xrt_Content']"
-                                    " | //span[normalize-space()='Content' or @title='Content']"
-                                    " | //li[contains(@class,'sw-tab')]//a[normalize-space()='Content']",
-                                )
-                                for tab_el in tabs:
-                                    try:
-                                        if tab_el.is_displayed():
-                                            try:
-                                                tab_el.click()
-                                            except Exception:
-                                                driver.execute_script("arguments[0].click();", tab_el)
-                                            content_tab_found = True
-                                            break
-                                    except Exception:
-                                        pass
-                                if content_tab_found:
-                                    time.sleep(3)
-                                    exp_test = driver.find_elements(
-                                        By.CSS_SELECTOR,
-                                        "button[button-id='Awb0Expand'], button.aw-commandId-Awb0Expand, button[command-id='Awb0Expand']",
-                                    )
-                                    if exp_test and any(b.is_displayed() for b in exp_test):
-                                        break
-                                time.sleep(1)
-
-                            # 3. Expand Below
-                            exp_btn = wait.until(
-                                EC.element_to_be_clickable(
-                                    (
-                                        By.CSS_SELECTOR,
-                                        "button[button-id='Awb0Expand'], button.aw-commandId-Awb0Expand, button[command-id='Awb0Expand']",
-                                    )
-                                )
-                            )
-                            try:
-                                exp_btn.click()
-                            except Exception:
-                                driver.execute_script(
-                                    "var b = document.querySelector(\"button[button-id='Awb0Expand'], button.aw-commandId-Awb0Expand, [command-id='Awb0Expand']\"); if(b) b.click();"
-                                )
-                            time.sleep(2)
-
-                            cmds = wait.until(
-                                lambda d: d.find_elements(
-                                    By.CSS_SELECTOR,
-                                    "div.aw-widgets-cellListItem, [command-id='Awb0ExpandBelow'], button[button-id='Awb0ExpandBelow'], div.sw-popup div",
-                                )
-                            )
-                            exp_below = None
-                            for c in cmds:
-                                try:
-                                    txt = (c.text or "").lower()
-                                    cid = (c.get_attribute("command-id") or "").lower()
-                                    bid = (c.get_attribute("button-id") or "").lower()
-                                    if "expand below" in txt or cid == "awb0expandbelow" or bid == "awb0expandbelow":
-                                        exp_below = c
-                                        break
-                                except StaleElementReferenceException:
-                                    pass
-
-                            if exp_below:
-                                try:
-                                    exp_below.click()
-                                except Exception:
-                                    driver.execute_script("arguments[0].click();", exp_below)
-                                self.log_message.emit(t("plm_download.worker_log_tc_expanding"))
-                                time.sleep(15)
-
-                            # 5. Open Export to Excel
-                            exp_imp_btn = wait.until(
-                                EC.element_to_be_clickable(
-                                    (
-                                        By.CSS_SELECTOR,
-                                        "button[command-id='Arm0ExportImport'], button[button-id='Arm0ExportImport'], button.aw-commandId-Arm0ExportImport",
-                                    )
-                                )
-                            )
-                            try:
-                                exp_imp_btn.click()
-                            except Exception:
-                                driver.execute_script(
-                                    "var b = document.querySelector(\"button[command-id='Arm0ExportImport'], button[button-id='Arm0ExportImport'], button.aw-commandId-Arm0ExportImport\"); if(b) b.click();"
-                                )
-                            time.sleep(2)
-
-                            popup_items = wait.until(
-                                lambda d: d.find_elements(
-                                    By.CSS_SELECTOR, "div.aw-popup-commandListContainer, div.aw-popup, div.sw-popup"
-                                )
-                            )
-                            target_btn = None
-                            for popup in popup_items:
-                                if popup.is_displayed():
-                                    for it in popup.find_elements(By.CSS_SELECTOR, ".aw-command, .aw-widgets-cellListItem, button, a, div"):
-                                        try:
-                                            txt = (it.text or "").strip().lower()
-                                            cid = (it.get_attribute("command-id") or "").lower()
-                                            if "import" in txt or "import" in cid:
-                                                continue
-                                            if "export to excel" in txt or cid == "awp0exporttoexcel":
-                                                target_btn = it
-                                                break
-                                        except StaleElementReferenceException:
-                                            pass
-                                if target_btn:
-                                    break
-
-                            if target_btn:
-                                try:
-                                    target_btn.click()
-                                except Exception:
-                                    driver.execute_script("arguments[0].click();", target_btn)
-                            else:
-                                safe_trigger_export_to_excel(driver, timeout=10)
-                            time.sleep(3)
-
-                            # 6. Panel configuration
-                            panel = wait.until(
-                                EC.presence_of_element_located(
-                                    (By.CSS_SELECTOR, "form.sw-command-panel, div.sw-right-dialog form, form")
-                                )
-                            )
-                            has_ktct = ensure_ktct_trong_arrangement(driver, panel, wait)
-                            if has_ktct:
-                                self.log_message.emit(t("plm_download.worker_log_tc_ktct_ok"))
-                            else:
-                                self.log_message.emit(t("plm_download.worker_log_tc_ktct_warn"))
-
-                            # Uncheck background for direct download
-                            cbs = panel.find_elements(By.CSS_SELECTOR, "input[type='checkbox']")
-                            for cb in cbs:
-                                try:
-                                    parent_lbl = cb.find_element(
-                                        By.XPATH, "./ancestor::label | ./ancestor::div[contains(@class,'checkbox')]"
-                                    )
-                                    if "background" in parent_lbl.text.lower():
-                                        is_checked = cb.is_selected() or cb.get_attribute("aria-checked") == "true" or "checked" in (cb.get_attribute("class") or "")
-                                        if is_checked:
-                                            try:
-                                                cb.click()
-                                            except Exception:
-                                                driver.execute_script("arguments[0].click();", cb)
-                                            time.sleep(0.5)
-                                except Exception:
-                                    pass
-
-                            # Click Export button
-                            export_btn = wait.until(
-                                EC.element_to_be_clickable(
-                                    (By.XPATH, "//button[normalize-space()='Export' or @button-id='exportBtn']")
-                                )
-                            )
-                            driver.execute_script("arguments[0].click();", export_btn)
-                            self.log_message.emit(t("plm_download.worker_log_tc_export_waiting"))
-
-                            # Wait for download to complete and stabilize
-                            start_dl_wait = time.time()
-                            downloaded_path = None
-                            last_size = -1
-                            stable_count = 0
-                            while time.time() - start_dl_wait < 90:
-                                time.sleep(1.5)
-                                # Check if browser is actively downloading chunks
-                                cr_files = (
-                                    list(part_scratch.glob("*.crdownload"))
-                                    + list(part_scratch.glob("*.tmp"))
-                                    + list(part_scratch.glob("*.download"))
-                                    + list(download_scratch.glob("*.crdownload"))
-                                    + list(download_scratch.glob("*.tmp"))
-                                    + list(download_scratch.glob("*.download"))
-                                )
-                                if cr_files:
-                                    continue
-
-                                cand_files = [
-                                    f for f in (list(part_scratch.glob("*")) + list(download_scratch.glob("*")))
-                                    if f.is_file()
-                                    and not f.name.endswith(".crdownload")
-                                    and not f.name.endswith(".tmp")
-                                    and not f.name.endswith(".download")
-                                    and not f.name.endswith(".pure.xlsx")
-                                ]
-                                if cand_files:
-                                    cand = cand_files[0]
-                                    curr_size = cand.stat().st_size
-                                    if curr_size > 1000:
-                                        if curr_size == last_size:
-                                            stable_count += 1
-                                        else:
-                                            stable_count = 0
-                                            last_size = curr_size
-
-                                        # Verify file is completely written and unlocked
-                                        if stable_count >= 1:
-                                            try:
-                                                import zipfile
-                                                if zipfile.is_zipfile(cand):
-                                                    with open(cand, "rb") as tf:
-                                                        tf.seek(0)
-                                                    downloaded_path = cand
-                                                    break
-                                            except Exception:
-                                                pass
-
-                            if not downloaded_path:
-                                raise TimeoutError(t("plm_download.worker_err_tc_timeout", part=part))
-
-                            # Ensure downloaded file has .xlsx extension for openpyxl compatibility
-                            if downloaded_path.suffix.lower() not in (".xlsx", ".xlsm", ".xltx", ".xltm"):
-                                ext_path = downloaded_path.with_suffix(".xlsx")
-                                import shutil
-                                shutil.move(downloaded_path, ext_path)
-                                downloaded_path = ext_path
-
-                            # Convert macro-enabled Excel export to pure .xlsx
-                            clean_xlsx = part_scratch / f"PLM_{part}.pure.xlsx"
-                            if is_macro_file(downloaded_path):
-                                self.log_message.emit(t("plm_download.worker_log_tc_macro_convert"))
-                                conv_ok = convert_to_pure_xlsx(downloaded_path, clean_xlsx)
-                                if conv_ok and clean_xlsx.exists() and clean_xlsx.stat().st_size > 0:
-                                    raw_source = clean_xlsx
-                                else:
-                                    self.log_message.emit(t("plm_download.worker_log_tc_macro_fallback"))
-                                    raw_source = downloaded_path
-                            else:
-                                raw_source = downloaded_path
-
-                            # Backup raw
-                            bak_dir.mkdir(parents=True, exist_ok=True)
-                            import shutil
-                            shutil.copy2(raw_source, bak_dir / f"PLM_{part}.xlsx")
-                            self.log_message.emit(
-                                t(
-                                    "plm_download.worker_log_tc_saved_backup",
-                                    bak_dir=bak_dir_name,
-                                    part=part,
-                                )
-                            )
-
-                            # Standardize to 14 columns
-                            orig_c, final_c = standardize_plm_file(
-                                raw_source,
-                                target_dest,
-                                prune_electrical=self.tc_auto_standardize,
-                            )
-                            self.log_message.emit(
-                                t(
-                                    "plm_download.worker_log_tc_download_ok",
-                                    orig=f"{orig_c:,}",
-                                    final=f"{final_c:,}",
-                                )
-                            )
-                            plm_success += 1
-
-                            # Close Export command panel cleanly and clean up isolated scratch
-                            try:
-                                close_btns = driver.find_elements(
-                                    By.CSS_SELECTOR,
-                                    "button[command-id='Awp0ClosePanel'], button.aw-commands-close, button[aria-label='Close'], button[title='Close']",
-                                )
-                                for cb in close_btns:
-                                    if cb.is_displayed():
-                                        driver.execute_script("arguments[0].click();", cb)
-                                        time.sleep(0.5)
-                            except Exception:
-                                pass
-
-                        # Apply BolocBom model filtering if requested
-                        if self.apply_bolocbom and target_dest.exists() and self.tc_auto_standardize:
-                            try:
-                                from src.core.model_pruner import ModelPruner
-                                self.log_message.emit(
-                                    t("plm_download.worker_log_bolocbom_start", model=part_model)
-                                )
-                                pruner = ModelPruner()
-                                pruner.prune_excel_file(
-                                    input_path=target_dest,
-                                    output_path=target_dest,
-                                    model_name=part_model,
-                                )
-                                import openpyxl
-                                wb_p = openpyxl.load_workbook(str(target_dest), data_only=True)
-                                pruned_rows = wb_p.active.max_row
-                                wb_p.close()
-                                self.log_message.emit(
-                                    t(
-                                        "plm_download.worker_log_bolocbom_ok",
-                                        model=part_model,
-                                        rows=f"{pruned_rows:,}",
-                                    )
-                                )
-                            except Exception as prune_err:
-                                self.log_message.emit(
-                                    t(
-                                        "plm_download.worker_log_bolocbom_warn",
-                                        model=part_model,
-                                        error=prune_err,
-                                    )
-                                )
-
-                        # Sync to engineer subfolder if exists
-                        if self.dest_dir.exists():
-                            for d in self.dest_dir.iterdir():
-                                if d.is_dir() and d.name.upper().startswith(part.upper()):
-                                    import shutil
-                                    sub_file = d / f"PLM_{part}.xlsx"
-                                    shutil.copy2(target_dest, sub_file)
-                                    self.log_message.emit(
-                                        t("plm_download.worker_log_tc_sync_subfolder", folder=d.name)
-                                    )
-                                    break
-
+                        tc_client = self._process_single_tc_part(
+                            part=part,
+                            tc_client=tc_client,
+                            download_scratch=download_scratch,
+                            tc_user=tc_user,
+                            tc_pass=tc_pass,
+                            workspace_router=workspace_router,
+                        )
+                        consecutive_login_failures = 0
+                        plm_success += 1
                     except Exception as exc:
                         import traceback
-                        logger.error("TC24 error for %s: %s\n%s", part, exc, traceback.format_exc())
-                        error_messages.append(f"TC24 ({part}): {sanitize_error_for_user(exc)}")
-                        self.log_message.emit(
-                            t("plm_download.worker_log_tc_item_error", part=part, error=exc)
-                        )
-                    finally:
-                        if tc_client is not None:
-                            try:
-                                tc_client.close()
-                            except Exception:
-                                pass
+
+                        tc_client = tc_client if tc_client is not None else self._active_tc_client
+                        logger.warning("TC24 Pass 1 error for %s: %s\n%s", part, exc, traceback.format_exc())
+                        is_login_err = "teamcenter login failed" in str(exc).lower()
+                        if is_login_err:
+                            consecutive_login_failures += 1
+                            self._close_tc_client_safely(tc_client)
                             tc_client = None
-                        if part_scratch is not None and part_scratch.exists():
-                            try:
-                                shutil.rmtree(part_scratch, ignore_errors=True)
-                            except Exception:
-                                pass
+                        elif self._is_browser_session_dead(exc):
+                            self._close_tc_client_safely(tc_client)
+                            tc_client = None
+
+                        if consecutive_login_failures >= 2:
+                            error_messages.append(f"TC24 ({part}): {sanitize_error_for_user(exc)}")
+                            self.log_message.emit(
+                                t("plm_download.worker_log_tc_item_error", part=part, error=exc)
+                            )
+                        else:
+                            failed_tc_items.append(item)
+                            self.log_message.emit(
+                                t("plm_download.worker_log_tc_will_retry", part=part, error=exc)
+                            )
+
+                # Automatic Retry Pass with a clean browser session for transient TC24 failures
+                if failed_tc_items and consecutive_login_failures < 2:
+                    self._close_tc_client_safely(tc_client)
+                    tc_client = None
+                    self.log_message.emit(
+                        t("plm_download.worker_log_tc_retry_banner", count=len(failed_tc_items))
+                    )
+                    for r_idx, item in enumerate(failed_tc_items, 1):
+                        part = item.part_number
+                        self.log_message.emit(
+                            t(
+                                "plm_download.worker_log_tc_retry_item",
+                                idx=r_idx,
+                                total=len(failed_tc_items),
+                                part=part,
+                            )
+                        )
+                        try:
+                            tc_client = self._process_single_tc_part(
+                                part=part,
+                                tc_client=tc_client,
+                                download_scratch=download_scratch,
+                                tc_user=tc_user,
+                                tc_pass=tc_pass,
+                                workspace_router=workspace_router,
+                            )
+                            plm_success += 1
+                            self.log_message.emit(
+                                t("plm_download.worker_log_tc_retry_ok", part=part)
+                            )
+                        except Exception as retry_exc:
+                            import traceback
+
+                            tc_client = tc_client if tc_client is not None else self._active_tc_client
+                            logger.error(
+                                "TC24 Retry failed for %s: %s\n%s",
+                                part,
+                                retry_exc,
+                                traceback.format_exc(),
+                            )
+                            if self._is_browser_session_dead(retry_exc) or "teamcenter login failed" in str(retry_exc).lower():
+                                self._close_tc_client_safely(tc_client)
+                                tc_client = None
+                            error_messages.append(f"TC24 ({part}): {sanitize_error_for_user(retry_exc)}")
+                            self.log_message.emit(
+                                t("plm_download.worker_log_tc_item_error", part=part, error=retry_exc)
+                            )
+                elif failed_tc_items:
+                    for item in failed_tc_items:
+                        part = item.part_number
+                        err_msg = t("plm_download.worker_err_tc_login_aborted", part=part)
+                        error_messages.append(f"TC24 ({part}): {err_msg}")
 
             except Exception as outer_tc_exc:
                 error_messages.append(
@@ -1282,11 +1623,8 @@ class UnifiedBOMDownloadWorker(QObject):
                     t("plm_download.worker_log_tc_connect_error", error=outer_tc_exc)
                 )
             finally:
-                if tc_client is not None:
-                    try:
-                        tc_client.close()
-                    except Exception:
-                        pass
+                self._close_tc_client_safely(tc_client)
+                tc_client = None
 
         # ---------------------------------------------------------------------
         # 2. SAP R3 CS12 Multilevel BOM Download (Uses per-BOM or default date)
@@ -1395,6 +1733,17 @@ class UnifiedBOMDownloadWorker(QObject):
                                 )
                             )
                             sap_success += 1
+
+                            sap_out_file = export_result.file_path or params.target_file_path
+                            if not sap_out_file or not Path(sap_out_file).exists():
+                                sap_out_file = pick_latest_file(list(self.dest_dir.glob(f"R3_{part}*")))
+                            if sap_out_file and Path(sap_out_file).exists():
+                                self._route_downloaded_file(
+                                    router=workspace_router,
+                                    file_path=Path(sap_out_file),
+                                    part=part,
+                                    source_type="R3",
+                                )
                         else:
                             error_messages.append(f"SAP R3 ({part}): {export_result.error_message}")
                             self.log_message.emit(
@@ -1451,6 +1800,21 @@ class UnifiedBOMDownloadWorker(QObject):
             summary_lines.append(
                 t("plm_download.worker_summary_sap", success=sap_success, total=total_parts)
             )
+        if self.sync_summary.placed_count > 0:
+            summary_lines.append(
+                t("plm_download.worker_summary_routed", count=self.sync_summary.placed_count)
+            )
+        if self.sync_summary.unmatched_count > 0:
+            summary_lines.append(
+                t("plm_download.worker_summary_unmatched", count=self.sync_summary.unmatched_count)
+            )
+        if self.sync_summary.inheritance_update_targets:
+            summary_lines.append(
+                t(
+                    "plm_download.worker_summary_needs_update",
+                    count=len(self.sync_summary.inheritance_update_targets),
+                )
+            )
 
         full_summary = "\n".join(summary_lines)
 
@@ -1497,10 +1861,14 @@ class BOMScanDialog(QDialog):
         dest_dir: Path | None = None,
         project_parts: Optional[List[str]] = None,
         config_path: Path | None = None,
+        extra_roots: Optional[List[Path]] = None,
+        known_machine_dirs: Optional[Dict[str, Path]] = None,
     ) -> None:
         super().__init__(parent)
         self.dest_dir = Path(dest_dir or VIRGO_DIR)
         self.project_parts = [p.strip().upper() for p in (project_parts or []) if p.strip()]
+        self.extra_roots = list(extra_roots or [])
+        self.known_machine_dirs = dict(known_machine_dirs or {})
         self.config_path = config_path or (
             DEFAULT_CONFIG_PATH if DEFAULT_CONFIG_PATH.exists() else FALLBACK_CONFIG_PATH
         )
@@ -1614,6 +1982,16 @@ class BOMScanDialog(QDialog):
         )
         self.btn_sel_missing_plm.clicked.connect(self._select_missing_plm)
         filter_box.addWidget(self.btn_sel_missing_plm)
+
+        self.btn_sel_missing_both = QPushButton(t("plm_scan.btn_sel_missing_both_init"))
+        mb_bg = "#7F1D1D" if is_dark else "#FEE2E2"
+        mb_fg = "#FCA5A5" if is_dark else "#991B1B"
+        mb_bd = "#DC2626" if is_dark else "#FECACA"
+        self.btn_sel_missing_both.setStyleSheet(
+            f"background-color: {mb_bg}; color: {mb_fg}; border: 1px solid {mb_bd}; font-weight: bold; padding: 3px 8px; border-radius: 4px;"
+        )
+        self.btn_sel_missing_both.clicked.connect(self._select_missing_both)
+        filter_box.addWidget(self.btn_sel_missing_both)
 
         self.btn_sel_complete = QPushButton(t("plm_scan.btn_sel_complete_init"))
         cmp_bg = "#064E3B" if is_dark else "#DCFCE7"
@@ -1748,7 +2126,12 @@ class BOMScanDialog(QDialog):
 
     def _refresh_scan(self) -> None:
         extra = self.project_parts if self.rb_project.isChecked() else None
-        all_items = scan_bom_directory(self.dest_dir, extra_parts=extra)
+        all_items = scan_bom_directory(
+            self.dest_dir,
+            extra_parts=extra,
+            extra_roots=self.extra_roots,
+            known_machine_dirs=self.known_machine_dirs,
+        )
 
         if self.rb_project.isChecked() and self.project_parts:
             # Filter strictly to project parts
@@ -1762,6 +2145,7 @@ class BOMScanDialog(QDialog):
 
         count_missing_r3 = 0
         count_missing_plm = 0
+        count_missing_both = 0
         count_complete = 0
 
         for r, itm in enumerate(self._scanned_items):
@@ -1769,14 +2153,16 @@ class BOMScanDialog(QDialog):
                 count_missing_r3 += 1
             elif itm.needs_plm:
                 count_missing_plm += 1
+            elif itm.needs_both:
+                count_missing_both += 1
             elif itm.is_complete:
                 count_complete += 1
 
             # Col 0: Checkbox
             chk_item = QTableWidgetItem()
             chk_item.setFlags(Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled)
-            # Default check items that have missing parts, or all if empty
-            if itm.needs_r3 or itm.needs_plm:
+            # Default check items that have missing parts (R3, PLM, or newly added empty folders)
+            if itm.needs_r3 or itm.needs_plm or itm.needs_both:
                 chk_item.setCheckState(Qt.CheckState.Checked)
             else:
                 chk_item.setCheckState(Qt.CheckState.Unchecked)
@@ -1845,6 +2231,8 @@ class BOMScanDialog(QDialog):
         self.btn_sel_all.setText(t("plm_scan.btn_sel_all_count", count=len(self._scanned_items)))
         self.btn_sel_missing_r3.setText(t("plm_scan.btn_sel_missing_r3_count", count=count_missing_r3))
         self.btn_sel_missing_plm.setText(t("plm_scan.btn_sel_missing_plm_count", count=count_missing_plm))
+        self.btn_sel_missing_both.setText(t("plm_scan.btn_sel_missing_both_count", count=count_missing_both))
+        self.btn_sel_missing_both.setVisible(count_missing_both > 0)
         self.btn_sel_complete.setText(t("plm_scan.btn_sel_complete_count", count=count_complete))
 
         self._update_selected_count()
@@ -1897,6 +2285,16 @@ class BOMScanDialog(QDialog):
             it = self.table.item(r, 0)
             if it and r < len(self._scanned_items):
                 is_target = self._scanned_items[r].needs_plm
+                it.setCheckState(Qt.CheckState.Checked if is_target else Qt.CheckState.Unchecked)
+        self.table.blockSignals(False)
+        self._update_selected_count()
+
+    def _select_missing_both(self) -> None:
+        self.table.blockSignals(True)
+        for r in range(self.table.rowCount()):
+            it = self.table.item(r, 0)
+            if it and r < len(self._scanned_items):
+                is_target = self._scanned_items[r].needs_both
                 it.setCheckState(Qt.CheckState.Checked if is_target else Qt.CheckState.Unchecked)
         self.table.blockSignals(False)
         self._update_selected_count()
@@ -1959,6 +2357,8 @@ class PLMDownloadDialog(QDialog):
         initial_model: str | None = None,
         config_path: Path | None = None,
         project_parts: Optional[List[str]] = None,
+        known_machine_dirs: Optional[Dict[str, Path]] = None,
+        extra_workspace_roots: Optional[List[Path]] = None,
     ) -> None:
         super().__init__(parent)
         self._config_path = config_path or (
@@ -1968,8 +2368,17 @@ class PLMDownloadDialog(QDialog):
         self._initial_model = initial_model
         self._default_base_dir = default_dir.parent if default_dir else None
         self._project_parts = [p.strip().upper() for p in (project_parts or []) if p.strip()]
+        self._known_machine_dirs: Dict[str, Path] = {
+            str(k).strip().upper(): Path(v)
+            for k, v in (known_machine_dirs or {}).items()
+            if str(k).strip() and v
+        }
+        self._extra_workspace_roots: List[Path] = [Path(r) for r in (extra_workspace_roots or []) if r]
+        if default_dir and Path(default_dir) not in self._extra_workspace_roots:
+            self._extra_workspace_roots.append(Path(default_dir))
         self._suggestion_dismissed = False
         self._cached_scanned_parts: List[BOMPartStatus] = []
+        self.last_sync_summary: Optional[BOMSyncSummary] = None
 
         fallback_dir = Path(default_dir or VIRGO_DIR)
         self.dest_dir = get_persisted_download_dir(
@@ -2176,6 +2585,18 @@ class PLMDownloadDialog(QDialog):
         self.btn_scan.clicked.connect(self._open_scan_dialog)
         tools_layout.addWidget(self.btn_scan)
 
+        self.btn_sync_folders = QPushButton(t("plm_download.btn_sync_folders"))
+        self.btn_sync_folders.setIcon(theme_mgr.get_styled_icon("folder"))
+        sync_bg = "#064E3B" if is_dark else "#ECFDF5"
+        sync_fg = "#6EE7B7" if is_dark else "#047857"
+        sync_bd = "#059669" if is_dark else "#A7F3D0"
+        self.btn_sync_folders.setStyleSheet(
+            f"background-color: {sync_bg}; color: {sync_fg}; border: 1px solid {sync_bd}; padding: 4px 10px; font-weight: bold; border-radius: 4px;"
+        )
+        self.btn_sync_folders.setToolTip(t("plm_download.tooltip_sync_folders"))
+        self.btn_sync_folders.clicked.connect(self._on_sync_loose_files_clicked)
+        tools_layout.addWidget(self.btn_sync_folders)
+
         self.btn_paste = QPushButton(t("plm_download.btn_paste"))
         self.btn_paste.setIcon(theme_mgr.get_styled_icon("clipboard"))
         self.btn_paste.setStyleSheet("padding: 4px 10px; font-weight: bold;")
@@ -2261,6 +2682,14 @@ class PLMDownloadDialog(QDialog):
         )
         self.btn_banner_missing_plm.clicked.connect(self._on_banner_load_missing_plm)
         banner_btns.addWidget(self.btn_banner_missing_plm)
+
+        self.btn_banner_missing_both = QPushButton(t("plm_download.btn_banner_missing_both_init"))
+        self.btn_banner_missing_both.setStyleSheet(
+            "background-color: #DC2626; color: white; font-weight: bold; padding: 4px 10px; min-height: 0px; border-radius: 4px;"
+        )
+        self.btn_banner_missing_both.clicked.connect(self._on_banner_load_missing_both)
+        self.btn_banner_missing_both.setVisible(False)
+        banner_btns.addWidget(self.btn_banner_missing_both)
 
         self.btn_banner_all = QPushButton(t("plm_download.btn_banner_all_init"))
         self.btn_banner_all.setStyleSheet(
@@ -2600,6 +3029,9 @@ class PLMDownloadDialog(QDialog):
         self.chk_apply_bolocbom.setText(t("plm_download.chk_apply_bolocbom"))
         self.chk_apply_bolocbom.setToolTip(t("plm_download.tooltip_apply_bolocbom"))
         self.btn_scan.setText(t("plm_download.btn_scan"))
+        if hasattr(self, "btn_sync_folders"):
+            self.btn_sync_folders.setText(t("plm_download.btn_sync_folders"))
+            self.btn_sync_folders.setToolTip(t("plm_download.tooltip_sync_folders"))
         self.btn_paste.setText(t("plm_download.btn_paste"))
         self.btn_clear.setText(t("plm_download.btn_clear"))
         self.btn_banner_scan.setText(t("plm_download.btn_banner_details"))
@@ -2785,6 +3217,8 @@ class PLMDownloadDialog(QDialog):
             dest_dir=self.dest_dir,
             project_parts=self._project_parts,
             config_path=self._config_path,
+            extra_roots=self._extra_workspace_roots,
+            known_machine_dirs=self._known_machine_dirs,
         )
         if dlg.exec():
             chosen = dlg.get_selected_parts()
@@ -2807,7 +3241,12 @@ class PLMDownloadDialog(QDialog):
             self.banner_frame.setVisible(False)
             return
 
-        scanned = scan_bom_directory(self.dest_dir, extra_parts=self._project_parts)
+        scanned = scan_bom_directory(
+            self.dest_dir,
+            extra_parts=self._project_parts,
+            extra_roots=self._extra_workspace_roots,
+            known_machine_dirs=self._known_machine_dirs,
+        )
         if not scanned:
             self.banner_frame.setVisible(False)
             return
@@ -2816,28 +3255,36 @@ class PLMDownloadDialog(QDialog):
         total = len(scanned)
         missing_r3 = [p for p in scanned if p.needs_r3]
         missing_plm = [p for p in scanned if p.needs_plm]
+        missing_both = [p for p in scanned if p.needs_both]
         model_name = self.get_current_model_name()
 
-        if missing_r3 and not missing_plm:
+        if missing_both and not missing_r3 and not missing_plm:
+            msg = t(
+                "plm_download.banner_msg_new_folders_html",
+                total=total,
+                model=model_name,
+                missing_both=len(missing_both),
+            )
+        elif missing_r3 and not missing_plm and not missing_both:
             msg = t(
                 "plm_download.banner_msg_missing_r3_html",
                 total=total,
                 model=model_name,
                 missing=len(missing_r3),
             )
-        elif missing_plm and not missing_r3:
+        elif missing_plm and not missing_r3 and not missing_both:
             msg = t(
                 "plm_download.banner_msg_missing_plm_html",
                 total=total,
                 model=model_name,
                 missing=len(missing_plm),
             )
-        elif missing_r3 and missing_plm:
+        elif missing_r3 or missing_plm or missing_both:
             msg = t(
                 "plm_download.banner_msg_missing_both_html",
                 total=total,
-                missing_r3=len(missing_r3),
-                missing_plm=len(missing_plm),
+                missing_r3=len(missing_r3) + len(missing_both),
+                missing_plm=len(missing_plm) + len(missing_both),
             )
         else:
             msg = t(
@@ -2859,6 +3306,13 @@ class PLMDownloadDialog(QDialog):
                 t("plm_download.btn_banner_missing_plm", count=len(missing_plm))
             )
 
+        if hasattr(self, "btn_banner_missing_both"):
+            self.btn_banner_missing_both.setVisible(len(missing_both) > 0)
+            if len(missing_both) > 0:
+                self.btn_banner_missing_both.setText(
+                    t("plm_download.btn_banner_missing_both", count=len(missing_both))
+                )
+
         self.btn_banner_all.setText(t("plm_download.btn_banner_all", count=total))
         self.banner_frame.setVisible(True)
 
@@ -2871,6 +3325,11 @@ class PLMDownloadDialog(QDialog):
         missing_plm = [p.part_number for p in self._cached_scanned_parts if p.needs_plm]
         if missing_plm:
             self.txt_parts.setPlainText("\n".join(missing_plm))
+
+    def _on_banner_load_missing_both(self) -> None:
+        missing_both = [p.part_number for p in self._cached_scanned_parts if p.needs_both]
+        if missing_both:
+            self.txt_parts.setPlainText("\n".join(missing_both))
 
     def _on_banner_load_all(self) -> None:
         all_parts = [p.part_number for p in self._cached_scanned_parts]
@@ -3085,6 +3544,10 @@ class PLMDownloadDialog(QDialog):
         self.btn_browse.setEnabled(not busy)
         self.btn_paste.setEnabled(not busy)
         self.btn_clear.setEnabled(not busy)
+        if hasattr(self, "btn_scan"):
+            self.btn_scan.setEnabled(not busy)
+        if hasattr(self, "btn_sync_folders"):
+            self.btn_sync_folders.setEnabled(not busy)
         self.chk_custom_dates.setEnabled(not busy)
         if hasattr(self, "chk_standardize"):
             self.chk_standardize.setEnabled(not busy)
@@ -3193,6 +3656,8 @@ class PLMDownloadDialog(QDialog):
             sap_auto_logout=self.chk_sap_auto_logout.isChecked(),
             part_model_map=part_model_map,
             apply_bolocbom=self.chk_apply_bolocbom.isChecked() if hasattr(self, "chk_apply_bolocbom") else True,
+            known_machine_dirs=self._known_machine_dirs,
+            extra_workspace_roots=self._extra_workspace_roots,
         )
         self.worker.moveToThread(self.thread)
 
@@ -3227,13 +3692,16 @@ class PLMDownloadDialog(QDialog):
         successful_ops = 1 if success else 0
         total_ops = 1
         error_messages = []
+        sync_summary: Optional[BOMSyncSummary] = None
         if getattr(self, "worker", None) is not None:
             try:
                 successful_ops = getattr(self.worker, "successful_ops", successful_ops)
                 total_ops = getattr(self.worker, "total_ops", total_ops)
                 error_messages = getattr(self.worker, "error_messages", error_messages)
+                sync_summary = getattr(self.worker, "sync_summary", None)
             except RuntimeError:
                 pass
+        self.last_sync_summary = sync_summary
 
         # Automatically upload diagnostic telemetry report to shared LAN server whenever errors occur
         if successful_ops < total_ops or error_messages:
@@ -3370,6 +3838,145 @@ class PLMDownloadDialog(QDialog):
                 t("plm_download.msg_complete_title"),
                 t("plm_download.msg_complete_body", msg=msg),
             )
+
+        self._update_smart_suggestion()
+        if sync_summary and sync_summary.inheritance_update_targets:
+            self._prompt_bom_inheritance_update(sync_summary)
+
+    def _on_sync_loose_files_clicked(self) -> None:
+        """1-Click Sync: Route loose PLM_*/R3_* files from a chosen folder into workspace <PartCode> folders."""
+        start_dir = self.edit_dest.text().strip() or str(self.dest_dir)
+        chosen = QFileDialog.getExistingDirectory(
+            self,
+            t("plm_download.sync_pick_source_title"),
+            start_dir,
+        )
+        if not chosen:
+            return
+
+        source_dir = Path(chosen)
+        roots: List[Path] = []
+        dest_txt = self.edit_dest.text().strip()
+        if dest_txt:
+            self.dest_dir = Path(dest_txt)
+        if self.dest_dir:
+            roots.append(self.dest_dir)
+        for r in self._extra_workspace_roots:
+            if r and r not in roots:
+                roots.append(r)
+        if source_dir not in roots:
+            roots.append(source_dir)
+
+        router = BOMWorkspaceRouter(max_depth=4)
+        summary = router.sync_loose_files_in_directory(
+            source_dir=source_dir,
+            workspace_roots=roots,
+            known_machine_dirs=self._known_machine_dirs,
+            remove_outer_source=True,
+        )
+        self.last_sync_summary = summary
+
+        if hasattr(self, "log_box"):
+            self.log_box.append(t("plm_download.sync_log_banner", path=source_dir))
+            for act in summary.actions:
+                if act.status in ("routed", "updated", "already_in_place") and act.target_dir is not None:
+                    fname = act.target_file.name if act.target_file else act.source_file.name
+                    self.log_box.append(
+                        t("plm_download.worker_log_route_placed", folder=act.target_dir.name, filename=fname)
+                    )
+                    if act.archived_files:
+                        arch = ", ".join(p.name for p in act.archived_files)
+                        self.log_box.append(
+                            t("plm_download.worker_log_route_archived", folder=act.target_dir.name, archived=arch)
+                        )
+                elif act.status == "unmatched":
+                    self.log_box.append(
+                        t(
+                            "plm_download.worker_log_route_unmatched",
+                            part=act.part_code or "?",
+                            filename=act.source_file.name,
+                        )
+                    )
+                elif act.status == "error":
+                    self.log_box.append(
+                        t(
+                            "plm_download.worker_log_route_error",
+                            part=act.part_code or "?",
+                            error=act.message,
+                        )
+                    )
+
+        self._update_smart_suggestion()
+
+        if not summary.actions:
+            QMessageBox.information(
+                self,
+                t("plm_download.sync_result_title"),
+                t("plm_download.sync_result_empty", path=source_dir),
+            )
+            return
+
+        QMessageBox.information(
+            self,
+            t("plm_download.sync_result_title"),
+            t(
+                "plm_download.sync_result_body",
+                placed=summary.placed_count,
+                archived=len(summary.archived),
+                unmatched=summary.unmatched_count,
+                errors=len(summary.errors),
+            ),
+        )
+
+        if summary.inheritance_update_targets:
+            self._prompt_bom_inheritance_update(summary)
+
+    def _prompt_bom_inheritance_update(self, summary: BOMSyncSummary) -> None:
+        """Alert engineer when updated PLM/R3 landed in folders that already have BOM_<Part>.xlsx."""
+        seen_dirs: Dict[str, BOMRouteAction] = {}
+        for act in summary.inheritance_update_targets:
+            if act.target_dir is not None:
+                key = str(act.target_dir.resolve()).lower()
+                seen_dirs[key] = act
+
+        if not seen_dirs:
+            return
+
+        unique_actions = list(seen_dirs.values())
+        part_lines = "\n".join(
+            f"• {act.part_code}: {(act.existing_bom_output.name if act.existing_bom_output else act.target_dir.name)}"
+            for act in unique_actions[:8]
+        )
+        if len(unique_actions) > 8:
+            part_lines += f"\n... (+{len(unique_actions) - 8})"
+
+        msg_box = QMessageBox(self)
+        msg_box.setIcon(QMessageBox.Icon.Warning)
+        msg_box.setWindowTitle(t("plm_download.inheritance_prompt_title"))
+        msg_box.setText(
+            t(
+                "plm_download.inheritance_prompt_body",
+                count=len(unique_actions),
+                parts=part_lines,
+            )
+        )
+        btn_open = msg_box.addButton(
+            t("plm_download.btn_open_bom_update"),
+            QMessageBox.ButtonRole.AcceptRole,
+        )
+        msg_box.addButton(t("plm_download.btn_later"), QMessageBox.ButtonRole.RejectRole)
+        msg_box.exec()
+
+        if msg_box.clickedButton() == btn_open:
+            from src.gui.bom_update_dialog import BOMUpdateDialog
+
+            for act in unique_actions:
+                dlg = BOMUpdateDialog(
+                    parent=self,
+                    initial_dir=act.target_dir,
+                    initial_bom_file=act.existing_bom_output,
+                )
+                dlg.exec()
 
 
 # Backwards compatibility alias

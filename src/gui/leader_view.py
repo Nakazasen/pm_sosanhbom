@@ -75,6 +75,7 @@ from src.reporting.excel_generator import (
     ExcelReportGenerator,
 )
 from src.reporting.outlook_mailer import EmailPreview, OutlookMailer
+from src.services.bom_workspace_router import BOMSyncSummary, BOMWorkspaceRouter, pick_latest_file
 from src.services.machine_dict_service import MachineDictService, get_machine_dict_service
 from src.ui.i18n import get_date_display_format, get_i18n, sanitize_error_for_user, t
 
@@ -781,9 +782,9 @@ def inspect_machine_project_dir(
         "stage": inferred_stage,
         "folder_path": m_dir,
         "has_artifacts": has_artifacts,
-        "plm_file": plm_files[0] if plm_files else None,
-        "r3_file": r3_files[0] if r3_files else None,
-        "bom_file": bom_files[0] if bom_files else None,
+        "plm_file": pick_latest_file(plm_files),
+        "r3_file": pick_latest_file(r3_files),
+        "bom_file": pick_latest_file(bom_files),
         "is_filtered": bool(meta.get("is_filtered", False) or has_plm),
         "active_member_count": len(active_member_files),
         "archived_member_count": len(archived_member_files),
@@ -2673,20 +2674,33 @@ class Step1ProjectSetupWidget(QWidget):
             base_path = Path(base_dir)
             if (base_path / "config").exists() or "pytest" in str(base_path).lower() or "temp" in str(base_path).lower():
                 return base_path / "config" / "settings.json"
+        if "PYTEST_CURRENT_TEST" in os.environ:
+            if base_dir:
+                return Path(base_dir) / "config" / "settings.json"
+            import tempfile
+
+            return Path(tempfile.gettempdir()) / "ssbom_pytest_isolated" / "settings.json"
         cand_local = Path("config/settings.json")
         if cand_local.parent.exists():
             return cand_local
         return Path("config/settings.json")
 
+    def _is_registered_combo_model(self, model_name: str) -> bool:
+        """True only when model_name is an explicit item in model_combo (prevents per-keystroke pollution)."""
+        clean = model_name.strip()
+        if not clean:
+            return False
+        return self.model_combo.findText(clean, Qt.MatchFlag.MatchFixedString) >= 0
+
     def _save_project_config(self) -> None:
         model = self.model_combo.currentText().strip()
-        if model:
+        if model and self._is_registered_combo_model(model):
             self._save_project_config_for_model(model)
 
     def _save_project_config_for_model(self, model: str) -> None:
         if getattr(self, "_is_updating_machine_table", False):
             return
-        if not model:
+        if not model or not self._is_registered_combo_model(model):
             return
 
         stage = self.stage_combo.currentText().strip()
@@ -3247,6 +3261,8 @@ class Step1ProjectSetupWidget(QWidget):
 
         # Set as current model (triggers _on_model_changed)
         self.model_combo.setCurrentText(cleaned)
+        if getattr(self.state, "model_name", "") != cleaned:
+            self._on_model_changed(cleaned)
 
         QMessageBox.information(
             self,
@@ -3256,7 +3272,7 @@ class Step1ProjectSetupWidget(QWidget):
 
     def _on_model_changed(self, text: str) -> None:
         new_model = text.strip()
-        if not new_model:
+        if not new_model or not self._is_registered_combo_model(new_model):
             return
         if getattr(self, "_is_switching_model", False):
             return
@@ -4232,12 +4248,37 @@ class Step2DataSourcingWidget(QWidget):
         if row < len(active_machines):
             active_machines[row].custom_date = dt_str
 
-    def _auto_route_model_files_to_machine_dirs(self) -> None:
-        """Automatically route (pick/move) any PLM_* / R3_* BOM files placed outside machine folders into their matching <MachineCode> folders."""
+    def _resolve_existing_active_machine_dirs(self) -> dict[str, Path]:
+        """Resolve existing on-disk folders for active machines without creating empty directories."""
+        known_dirs: dict[str, Path] = {}
+        active_machines = [m for m in self.state.machines if not m.is_excluded]
+        for m in active_machines:
+            code_up = m.machine_code.strip().upper()
+            if not code_up:
+                continue
+            cand_dir: Path | None = None
+            if m.folder_path and m.folder_path.exists() and m.folder_path.is_dir():
+                cand_dir = m.folder_path
+            elif self.state.base_dir and self.state.base_dir.exists():
+                cand_dir = resolve_existing_machine_dir(
+                    self.state.base_dir,
+                    m.model_name or self.state.model_name,
+                    code_up,
+                    m.folder_path,
+                )
+            if cand_dir is not None and cand_dir.is_dir():
+                m.folder_path = cand_dir
+                known_dirs[code_up] = cand_dir
+        return known_dirs
+
+    def _auto_route_model_files_to_machine_dirs(self) -> BOMSyncSummary:
+        """Automatically route outer PLM_* / R3_* BOM files into existing <MachineCode> folders (archiving superseded copies to capnhat/old/)."""
+        summary = BOMSyncSummary()
         active_machines = [m for m in self.state.machines if not m.is_excluded]
         if not active_machines:
-            return
+            return summary
 
+        known_dirs = self._resolve_existing_active_machine_dirs()
         search_dirs: list[Path] = []
         if self.state.base_dir and self.state.base_dir.exists():
             search_dirs.append(self.state.base_dir)
@@ -4251,49 +4292,47 @@ class Step2DataSourcingWidget(QWidget):
                 if d.exists() and d not in search_dirs:
                     search_dirs.append(d)
 
-        for m in active_machines:
-            if m.folder_path and m.folder_path.parent.exists():
-                p_dir = m.folder_path.parent
-                if p_dir not in search_dirs:
-                    search_dirs.append(p_dir)
+        for m_dir in known_dirs.values():
+            if m_dir.parent.exists() and m_dir.parent not in search_dirs:
+                search_dirs.append(m_dir.parent)
+
+        workspace_roots: list[Path] = []
+        if self.state.base_dir and self.state.base_dir.exists():
+            workspace_roots.append(self.state.base_dir)
+        for d in search_dirs:
+            if d not in workspace_roots:
+                workspace_roots.append(d)
+
+        router = BOMWorkspaceRouter(max_depth=4)
+        machines_by_code = {m.machine_code.strip().upper(): m for m in active_machines}
 
         for s_dir in search_dirs:
-            if not s_dir.exists():
+            if not s_dir.exists() or not s_dir.is_dir():
                 continue
-            candidates = (
-                list(s_dir.glob("PLM_*.xlsx"))
-                + list(s_dir.glob("PLM_*.xlsm"))
-                + list(s_dir.glob("PLM_*.xls"))
-                + list(s_dir.glob("R3_*.xls*"))
+            dir_summary = router.sync_loose_files_in_directory(
+                source_dir=s_dir,
+                workspace_roots=workspace_roots,
+                known_machine_dirs=known_dirs,
+                remove_outer_source=True,
             )
-            for p in candidates:
-                if not p.is_file() or p.name.startswith("~$"):
-                    continue
-                fname = p.name.upper()
-                for m in active_machines:
-                    code_up = m.machine_code.strip().upper()
-                    core_7 = code_up[3:] if len(code_up) >= 10 and code_up.startswith(("110", "T10")) else code_up
-                    if code_up in fname or (len(core_7) >= 6 and core_7 in fname):
-                        mod_fallback = m.model_name or self.state.model_name
-                        target_dir = m.folder_path or (self.state.base_dir / mod_fallback / m.machine_code)
-                        target_dir.mkdir(parents=True, exist_ok=True)
-                        m.folder_path = target_dir
-                        dest = target_dir / p.name
-                        if p.resolve() != dest.resolve():
-                            shutil.copyfile(str(p), str(dest))
-                            if fname.startswith("PLM") or "PLM_" in fname:
-                                m.plm_file = dest
-                            elif fname.startswith("R3") or "R3_" in fname:
-                                m.r3_file = dest
-                            try:
-                                p.unlink()
-                            except Exception:
-                                pass
-                        break
+            for act in dir_summary.actions:
+                summary.record(act)
+                if act.status in ("routed", "updated", "already_in_place") and act.target_file is not None:
+                    m_obj = machines_by_code.get((act.part_code or "").upper())
+                    if m_obj is not None:
+                        if act.target_dir is not None:
+                            m_obj.folder_path = act.target_dir
+                        if act.source_type == "PLM":
+                            m_obj.plm_file = act.target_file
+                        elif act.source_type == "R3":
+                            m_obj.r3_file = act.target_file
+
+        return summary
 
     def refresh_sourcing_table(self) -> None:
         """Scan folder directories and update sourcing table rows."""
         self._auto_route_model_files_to_machine_dirs()
+        known_dirs = self._resolve_existing_active_machine_dirs()
         self.sourcing_table.setRowCount(0)
         active_machines = [m for m in self.state.machines if not m.is_excluded]
 
@@ -4343,15 +4382,28 @@ class Step2DataSourcingWidget(QWidget):
             self.sourcing_table.setCellWidget(r, 2, date_w)
             date_w.dateChanged.connect(lambda d, row=r: self._on_machine_custom_date_changed(row, d))
 
-            # PLM File Check
+            # PLM File Check (always pick newest mtime)
             plm_status = t("leader.step2.status_missing_file")
-            m_dir = m.folder_path or (self.state.base_dir / (m.model_name or self.state.model_name) / m.machine_code)
+            m_dir = known_dirs.get(m.machine_code.strip().upper()) or m.folder_path or (
+                self.state.base_dir / (m.model_name or self.state.model_name) / m.machine_code
+            )
+            m.plm_file = None
             if m_dir.exists():
-                plm_candidates = list(m_dir.glob(f"PLM_{m.machine_code}*.xlsx")) + list(m_dir.glob(f"PLM_{m.machine_code}*.xlsm"))
+                plm_candidates = [
+                    p for p in (
+                        list(m_dir.glob(f"PLM_{m.machine_code}*.xlsx"))
+                        + list(m_dir.glob(f"PLM_{m.machine_code}*.xlsm"))
+                    )
+                    if p.is_file() and not p.name.startswith("~$")
+                ]
                 if not plm_candidates:
-                    plm_candidates = list(m_dir.glob("PLM_*.xlsx")) + list(m_dir.glob("PLM_*.xlsm"))
-                if plm_candidates:
-                    m.plm_file = plm_candidates[0]
+                    plm_candidates = [
+                        p for p in (list(m_dir.glob("PLM_*.xlsx")) + list(m_dir.glob("PLM_*.xlsm")))
+                        if p.is_file() and not p.name.startswith("~$")
+                    ]
+                best_plm = pick_latest_file(plm_candidates)
+                if best_plm is not None:
+                    m.plm_file = best_plm
                     sz_kb = m.plm_file.stat().st_size // 1024
                     plm_status = t("leader.step2.status_ready_kb", size=sz_kb)
 
@@ -4366,14 +4418,22 @@ class Step2DataSourcingWidget(QWidget):
                 all_ready = False
             self.sourcing_table.setItem(r, 3, item_plm)
 
-            # R3 File Check
+            # R3 File Check (always pick newest mtime)
             r3_status = t("leader.step2.status_missing_file")
+            m.r3_file = None
             if m_dir.exists():
-                r3_candidates = list(m_dir.glob(f"R3_{m.machine_code}*.xls*"))
+                r3_candidates = [
+                    p for p in list(m_dir.glob(f"R3_{m.machine_code}*.xls*"))
+                    if p.is_file() and not p.name.startswith("~$")
+                ]
                 if not r3_candidates:
-                    r3_candidates = list(m_dir.glob("R3_*.xls*"))
-                if r3_candidates:
-                    m.r3_file = r3_candidates[0]
+                    r3_candidates = [
+                        p for p in list(m_dir.glob("R3_*.xls*"))
+                        if p.is_file() and not p.name.startswith("~$")
+                    ]
+                best_r3 = pick_latest_file(r3_candidates)
+                if best_r3 is not None:
+                    m.r3_file = best_r3
                     sz_kb = m.r3_file.stat().st_size // 1024
                     r3_status = t("leader.step2.status_ready_kb", size=sz_kb)
 
@@ -4400,22 +4460,27 @@ class Step2DataSourcingWidget(QWidget):
 
     def _open_download_dialog(self) -> None:
         from src.gui.plm_download_dialog import PLMDownloadDialog
+
+        known_dirs = self._resolve_existing_active_machine_dirs()
         target_dir = self.state.base_dir / self.state.model_name
         project_parts = [
             m.machine_code for m in getattr(self.state, "machines", []) if getattr(m, "machine_code", None)
         ]
+        extra_roots = [p for p in (self.state.base_dir, target_dir) if p is not None]
         dlg = PLMDownloadDialog(
             parent=self,
             default_dir=target_dir,
             initial_model=self.state.model_name,
             project_parts=project_parts,
+            known_machine_dirs=known_dirs,
+            extra_workspace_roots=extra_roots,
         )
-        if dlg.exec():
-            self._auto_route_model_files_to_machine_dirs()
-            self.refresh_sourcing_table()
+        dlg.exec()
+        self._auto_route_model_files_to_machine_dirs()
+        self.refresh_sourcing_table()
 
     def _import_local_bom_files(self) -> None:
-        """Allow user to select local PLM/R3 files and automatically route them."""
+        """Allow user to select local PLM/R3 files and safely route them into existing <PartCode> folders."""
         files, _ = QFileDialog.getOpenFileNames(
             self,
             t("leader.step2.dlg_import_files_title"),
@@ -4425,32 +4490,82 @@ class Step2DataSourcingWidget(QWidget):
         if not files:
             return
 
-        active_machines = [m for m in self.state.machines if not m.is_excluded]
+        known_dirs = self._resolve_existing_active_machine_dirs()
+        workspace_roots = [
+            p for p in (self.state.base_dir, self.state.base_dir / self.state.model_name)
+            if p and p.exists()
+        ]
+        router = BOMWorkspaceRouter(max_depth=4)
+        summary = BOMSyncSummary()
+        active_by_code = {
+            m.machine_code.strip().upper(): m
+            for m in self.state.machines
+            if not m.is_excluded
+        }
+
         for f_str in files:
             p = Path(f_str)
-            fname = p.name.upper()
-            matched_m: MachineTarget | None = None
-            for m in active_machines:
-                if m.machine_code.upper() in fname:
-                    matched_m = m
-                    break
-            if not matched_m and active_machines:
-                matched_m = active_machines[0]
-
-            if matched_m and matched_m.folder_path:
-                dest = matched_m.folder_path / p.name
-                shutil.copyfile(str(p), str(dest))
-                if "PLM" in fname:
-                    matched_m.plm_file = dest
-                elif "R3" in fname:
-                    matched_m.r3_file = dest
+            act = router.route_file(
+                source_file=p,
+                known_machine_dirs=known_dirs,
+                workspace_roots=workspace_roots,
+                remove_outer_source=False,
+            )
+            summary.record(act)
+            if act.status in ("routed", "updated", "already_in_place") and act.target_file is not None:
+                m_obj = active_by_code.get((act.part_code or "").upper())
+                if m_obj is not None:
+                    if act.target_dir is not None:
+                        m_obj.folder_path = act.target_dir
+                    if act.source_type == "PLM":
+                        m_obj.plm_file = act.target_file
+                    elif act.source_type == "R3":
+                        m_obj.r3_file = act.target_file
 
         self.refresh_sourcing_table()
         QMessageBox.information(
             self,
             t("leader.step2.msg_imported_title"),
-            t("leader.step2.msg_imported_body", count=len(files)),
+            t("leader.step2.msg_imported_body", count=summary.placed_count),
         )
+
+        if summary.inheritance_update_targets:
+            from src.gui.bom_update_dialog import BOMUpdateDialog
+
+            seen_dirs: dict[str, Any] = {}
+            for act in summary.inheritance_update_targets:
+                if act.target_dir is not None:
+                    seen_dirs[str(act.target_dir.resolve()).lower()] = act
+
+            unique_acts = list(seen_dirs.values())
+            part_lines = "\n".join(
+                f"• {a.part_code}: {(a.existing_bom_output.name if a.existing_bom_output else a.target_dir.name)}"
+                for a in unique_acts[:8]
+            )
+            msg_box = QMessageBox(self)
+            msg_box.setIcon(QMessageBox.Icon.Warning)
+            msg_box.setWindowTitle(t("plm_download.inheritance_prompt_title"))
+            msg_box.setText(
+                t(
+                    "plm_download.inheritance_prompt_body",
+                    count=len(unique_acts),
+                    parts=part_lines,
+                )
+            )
+            btn_open = msg_box.addButton(
+                t("plm_download.btn_open_bom_update"),
+                QMessageBox.ButtonRole.AcceptRole,
+            )
+            msg_box.addButton(t("plm_download.btn_later"), QMessageBox.ButtonRole.RejectRole)
+            msg_box.exec()
+            if msg_box.clickedButton() == btn_open:
+                for act in unique_acts:
+                    upd_dlg = BOMUpdateDialog(
+                        parent=self,
+                        initial_dir=act.target_dir,
+                        initial_bom_file=act.existing_bom_output,
+                    )
+                    upd_dlg.exec()
 
     def execute_bom_filtering(self) -> None:
         """Run DateFilter and ModelPruner on active PLM files with backup to backupTC14full/."""

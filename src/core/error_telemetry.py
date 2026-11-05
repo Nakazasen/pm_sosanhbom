@@ -144,14 +144,27 @@ def _read_sap_landscape_summary() -> List[str]:
     return found
 
 
+def _is_test_or_telemetry_disabled() -> bool:
+    """Return True when running inside pytest or when telemetry upload is explicitly disabled."""
+    if os.environ.get("SSBOM_DISABLE_TELEMETRY", "").strip().lower() in ("1", "true", "yes"):
+        return True
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return True
+    return "pytest" in sys.modules
+
+
 def _tail_app_log(max_lines: int = 150) -> str:
-    """Read the last N lines of logs/app.log."""
+    """Read the last N meaningful lines of logs/app.log (excluding repetitive QFont pointSize noise)."""
     try:
         from src.core.crash_handler import get_crash_logs_dir
         log_file = get_crash_logs_dir() / "app.log"
         if log_file.is_file():
-            lines = log_file.read_text(encoding="utf-8", errors="ignore").splitlines()
-            return "\n".join(lines[-max_lines:])
+            raw_lines = log_file.read_text(encoding="utf-8", errors="ignore").splitlines()
+            clean_lines = [
+                ln for ln in raw_lines
+                if "QFont::setPointSize" not in ln
+            ]
+            return "\n".join(clean_lines[-max_lines:])
     except Exception:
         pass
     return "(No app.log lines available)"
@@ -289,11 +302,20 @@ def write_diagnostic_report(
         logger.debug("Could not write local diagnostic report: %s", loc_err)
 
     # 2. Push to shared LAN folder (prefer FQDN \\fstvn01.kdtvn.local\... for CN/JP/VN access)
+    # Guard against pytest / automated test runs polluting production \\fstvn01 error_logs,
+    # while still permitting unit tests that monkeypatch LAN_ERROR_LOGS_* to a local tmp_path.
+    is_test_env = _is_test_or_telemetry_disabled()
     lan_candidates = [
         Path(LAN_ERROR_LOGS_FQDN) / date_folder,
         Path(LAN_ERROR_LOGS_SHORT) / date_folder,
     ]
     for lan_dir in lan_candidates:
+        if is_test_env and (
+            "fstvn01" in str(lan_dir).lower()
+            or os.environ.get("SSBOM_DISABLE_TELEMETRY", "").strip().lower() in ("1", "true", "yes")
+        ):
+            logger.debug("Skipping production LAN telemetry upload in test/disabled mode: %s", lan_dir)
+            continue
         try:
             lan_dir.mkdir(parents=True, exist_ok=True)
             lan_target = lan_dir / filename

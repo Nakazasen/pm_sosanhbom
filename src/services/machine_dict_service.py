@@ -489,6 +489,10 @@ class MachineDictService:
         return True
 
     def _get_local_settings_path(self) -> Path:
+        if "PYTEST_CURRENT_TEST" in os.environ:
+            import tempfile
+
+            return Path(tempfile.gettempdir()) / "ssbom_pytest_isolated" / "settings.json"
         cand = Path("config/settings.json")
         if cand.exists():
             return cand
@@ -524,12 +528,42 @@ class MachineDictService:
                     cfg = json.load(f)
                 for c in cfg.get("custom_models", []):
                     cleaned = re.sub(r"\s+", "", str(c).strip())
-                    if cleaned:
+                    if cleaned and "file://" not in cleaned.lower():
                         names.add(cleaned)
-                for p in cfg.get("project_configs", {}).keys():
-                    cleaned = re.sub(r"\s+", "", str(p).strip())
-                    if cleaned:
-                        names.add(cleaned)
+
+                proj_cfgs = cfg.get("project_configs", {})
+                if isinstance(proj_cfgs, dict):
+                    try:
+                        from src.core.model_pruner import DEFAULT_MODEL_RULES
+
+                        pruner_defaults = {re.sub(r"\s+", "", k).lower() for k in DEFAULT_MODEL_RULES.keys()}
+                    except Exception:
+                        pruner_defaults = set()
+
+                    known_low = {n.lower() for n in names} | pruner_defaults
+                    raw_proj_keys = [
+                        re.sub(r"\s+", "", str(p).strip())
+                        for p in proj_cfgs.keys()
+                        if str(p).strip()
+                    ]
+                    all_low = known_low | {pk.lower() for pk in raw_proj_keys if pk}
+                    for cleaned in raw_proj_keys:
+                        cl_low = cleaned.lower()
+                        if not cleaned or "file://" in cl_low:
+                            continue
+                        if cl_low in known_low:
+                            names.add(cleaned)
+                            continue
+                        if len(cleaned) <= 2 or cleaned.endswith("_"):
+                            continue
+                        # Skip keystroke-by-keystroke typing/backspace intermediates (e.g. 'Vir' -> 'Virgo', 'Libra235pp' -> 'Libra235ppm')
+                        is_staircase_prefix = any(
+                            other != cl_low and other.startswith(cl_low)
+                            for other in all_low
+                        )
+                        if not is_staircase_prefix:
+                            names.add(cleaned)
+
                 for d in cfg.get("deleted_models", []):
                     cleaned_d = re.sub(r"\s+", "", str(d).strip()).lower()
                     if cleaned_d:

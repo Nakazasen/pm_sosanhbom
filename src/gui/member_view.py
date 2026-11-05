@@ -1179,22 +1179,30 @@ class MemberWorkspaceView(QWidget):
         if not machine_dir.exists():
             return
 
-        plm_files = (
-            list(machine_dir.glob("PLM_*.xlsx"))
-            + list(machine_dir.glob("PLM_*.xlsm"))
-            + list(machine_dir.glob("PLM/*.xlsx"))
-        )
-        r3_files = (
-            list(machine_dir.glob("R3_*.xls"))
-            + list(machine_dir.glob("R3_*.xlsx"))
-            + list(machine_dir.glob("R3/*.xls"))
-        )
+        from src.services.bom_workspace_router import pick_latest_file
+
+        plm_files = [
+            p for p in (
+                list(machine_dir.glob("PLM_*.xlsx"))
+                + list(machine_dir.glob("PLM_*.xlsm"))
+                + list(machine_dir.glob("PLM/*.xlsx"))
+            )
+            if p.is_file() and not p.name.startswith("~$")
+        ]
+        r3_files = [
+            p for p in (
+                list(machine_dir.glob("R3_*.xls"))
+                + list(machine_dir.glob("R3_*.xlsx"))
+                + list(machine_dir.glob("R3/*.xls"))
+            )
+            if p.is_file() and not p.name.startswith("~$")
+        ]
 
         plm_found_name = ""
         r3_found_name = ""
 
-        if plm_files:
-            plm_file = plm_files[0]
+        plm_file = pick_latest_file(plm_files)
+        if plm_file is not None:
             plm_found_name = plm_file.name
             try:
                 df_plm = pd.read_excel(plm_file)
@@ -1206,8 +1214,8 @@ class MemberWorkspaceView(QWidget):
             except Exception as exc:
                 logger.warning("Error reading discovered PLM file %s: %s", plm_file, exc)
 
-        if r3_files:
-            r3_file = r3_files[0]
+        r3_file = pick_latest_file(r3_files)
+        if r3_file is not None:
             r3_found_name = r3_file.name
             try:
                 from src.automation.sap.parser import parse_r3_cs12_file

@@ -22,12 +22,18 @@ Columns A-N:
 from __future__ import annotations
 
 import os
+import zipfile
 from pathlib import Path
-from typing import Any, List, Optional, Tuple
+from typing import Any, List, Optional, Sequence, Tuple
 
 import openpyxl
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
+
+
+class InvalidPLMExportColumnsError(ValueError):
+    """Raised when a raw TC24 export lacks the required KTCT_Trong 'Parts Text / Item Name' column."""
+    pass
 
 CANONICAL_14_COLUMNS: List[str] = [
     "Home",
@@ -75,6 +81,136 @@ ALIGN_CENTER = Alignment(horizontal="center", vertical="center", wrap_text=False
 ALIGN_LEFT = Alignment(horizontal="left", vertical="center", wrap_text=False)
 
 
+def _find_header_index(headers: Sequence[Any], candidates: Sequence[str], default_idx: Optional[int]) -> Optional[int]:
+    """Find 0-based column index matching any candidate header label (case-insensitive)."""
+    cand_set = {c.lower() for c in candidates}
+    for idx, val in enumerate(headers):
+        if val is None:
+            continue
+        norm = str(val).strip().lower()
+        if norm in cand_set:
+            return idx
+    return default_idx
+
+
+def _is_canonical_14_header(headers: Sequence[Any]) -> bool:
+    if len(headers) < 11:
+        return False
+    first_4 = [str(c or "").strip().lower() for c in headers[:4]]
+    return first_4 == ["home", "level", "item type", "item id"]
+
+
+def _is_meaningful_part_name(val: Any) -> bool:
+    if val is None:
+        return False
+    txt = str(val).strip()
+    return bool(txt) and txt.lower() not in ("true", "false", "nan", "none")
+
+
+def _has_explicit_parts_text_header(headers: Sequence[Any]) -> bool:
+    return _find_header_index(headers, ("parts text", "item name"), None) is not None
+
+
+def _read_raw_plm_sample_rows(file_path: Path, max_sample_rows: int = 200) -> List[List[Any]]:
+    """Stream up to max_sample_rows from a TC24/PLM workbook, resetting TC24's <dimension ref='A1'/>."""
+    wb = openpyxl.load_workbook(str(file_path), read_only=True, data_only=True)
+    try:
+        ws = wb.active
+        if ws is None and wb.worksheets:
+            ws = wb.worksheets[0]
+        if ws is None:
+            return []
+        if hasattr(ws, "reset_dimensions"):
+            ws.reset_dimensions()
+        sample_rows: List[List[Any]] = []
+        for idx, row in enumerate(ws.iter_rows(values_only=True)):
+            sample_rows.append(list(row))
+            if idx + 1 >= max_sample_rows:
+                break
+        return sample_rows
+    finally:
+        wb.close()
+
+
+def inspect_raw_plm_excel_diagnostics(file_path: Path) -> str:
+    """Return compact structural summary for diagnostic logging when validation fails."""
+    try:
+        p = Path(file_path)
+        if not p.is_file():
+            return "file_missing"
+        size = p.stat().st_size
+        is_zip = zipfile.is_zipfile(p)
+        if not is_zip:
+            return f"size={size}, is_zip=False"
+        rows = _read_raw_plm_sample_rows(p, max_sample_rows=10)
+        headers = [str(c).strip() for c in (rows[0] if rows else []) if c is not None][:12]
+        return f"size={size}, sampled_rows={len(rows)}, cols={len(rows[0]) if rows else 0}, headers={headers}"
+    except Exception as exc:
+        return f"diag_err={exc}"
+
+
+def is_valid_raw_plm_excel(file_path: Path) -> bool:
+    """Verify a cached or freshly exported TC24 Excel file is structurally intact AND has Parts Text/Item Name.
+
+    Important: Siemens Teamcenter 2412 writes `<dimension ref="A1"/>` in worksheet XML even on
+    6,000-row exports, so `ws.reset_dimensions()` is mandatory before streaming rows in `read_only` mode.
+    Also supports valid sub-assembly / single-part BOMs with >= 1 data row.
+    """
+    try:
+        p = Path(file_path)
+        if not p.is_file() or p.stat().st_size < 1_000:
+            return False
+        if not zipfile.is_zipfile(p):
+            return False
+
+        sample_rows = _read_raw_plm_sample_rows(p, max_sample_rows=200)
+        if len(sample_rows) < 2:
+            return False
+
+        headers = sample_rows[0]
+        if len(headers) < 7:
+            return False
+
+        # Reject exports whose non-empty header row lacks any recognizable Item Name / Parts Text column
+        # unless it matches a known canonical / 24-col / 27-col layout with populated names.
+        has_explicit_pt = _has_explicit_parts_text_header(headers)
+        has_any_name_header = (
+            _is_canonical_14_header(headers)
+            or _find_header_index(headers, ("parts text", "item name", "description", "object name"), None) is not None
+        )
+        norm_non_empty = [str(c).strip().lower() for c in headers if c is not None and str(c).strip()]
+        if norm_non_empty and not has_any_name_header:
+            return False
+
+        rows_14 = transform_24_to_14_columns(sample_rows, prune_electrical=False)
+        if len(rows_14) < 2:
+            return False
+
+        data_rows = rows_14[1:]
+        has_any_item_id = any(
+            len(r) > 3 and r[3] is not None and str(r[3]).strip()
+            for r in data_rows
+        )
+        if not has_any_item_id:
+            return False
+
+        has_any_item_name = any(
+            len(r) > 10 and _is_meaningful_part_name(r[10])
+            for r in data_rows
+        )
+        if has_any_item_name:
+            return True
+
+        # Tiny component / sub-assembly BOM (1-4 data rows) where KTCT_Trong 'Parts Text' header
+        # is explicitly present in Row 1, even if Teamcenter leaves Parts Text blank on that item.
+        if has_explicit_pt and len(data_rows) <= 4:
+            return True
+
+        return False
+    except Exception:
+        return False
+
+
 def prune_mechanical_scope(raw_rows: List[List[Any]]) -> List[List[Any]]:
     """Prune electrical units and unneeded accessory sub-levels for PE Dept 2 (Mechanical).
 
@@ -87,12 +223,26 @@ def prune_mechanical_scope(raw_rows: List[List[Any]]) -> List[List[Any]]:
         return raw_rows
 
     headers = raw_rows[0]
-    norm_headers = [str(c).strip().lower() for c in headers if c is not None]
-    is_27_col = len(headers) >= 25 and ("revision name" in norm_headers or "assembly indicator" in norm_headers)
-
-    lvl_col = 0 if is_27_col else 1
-    pid_col = 3
-    pname_col = 4 if is_27_col else 7
+    if _is_canonical_14_header(headers):
+        lvl_col, pid_col, pname_col = 1, 3, 10
+    else:
+        norm_headers = [str(c).strip().lower() for c in headers if c is not None]
+        is_27_col = len(headers) >= 25 and ("revision name" in norm_headers or "assembly indicator" in norm_headers)
+        lvl_col = 0 if is_27_col else 1
+        pid_col = _find_header_index(
+            headers,
+            ("item id", "id", "part number", "parts no", "revision name"),
+            3,
+        )
+        if pid_col is None:
+            pid_col = 3
+        pname_col = _find_header_index(
+            headers,
+            ("parts text", "item name", "description", "object name"),
+            4 if is_27_col else 7,
+        )
+        if pname_col is None:
+            pname_col = 4 if is_27_col else 7
 
     res: List[List[Any]] = [raw_rows[0], raw_rows[1]]
 
@@ -150,18 +300,44 @@ def transform_24_to_14_columns(
     source_rows = prune_mechanical_scope(raw_rows) if prune_electrical else raw_rows
 
     headers = raw_rows[0]
+    if _is_canonical_14_header(headers):
+        res_14: List[List[Any]] = [CANONICAL_14_COLUMNS]
+        for idx in range(1, len(source_rows)):
+            r = list(source_rows[idx]) + [None] * max(0, 14 - len(source_rows[idx]))
+            r[0] = idx
+            res_14.append(r[:14])
+        return res_14
+
     norm_headers = [str(c).strip().lower() for c in headers if c is not None]
     is_27_col = len(headers) >= 25 and ("revision name" in norm_headers or "assembly indicator" in norm_headers)
 
-    lvl_col = 0 if is_27_col else 1
-    type_col = None if is_27_col else 2
-    pid_col = 3
-    qty_col = 7 if is_27_col else 5
-    flag_col = None if is_27_col else 6
-    name_col = 4 if is_27_col else 7
-    notice_col = None if is_27_col else 8
-    rev_col = 2 if is_27_col else 9
-    status_col = 25 if is_27_col and len(headers) > 25 else 10
+    lvl_col = _find_header_index(headers, ("level",), 0 if is_27_col else 1)
+    if lvl_col is None:
+        lvl_col = 0 if is_27_col else 1
+    type_col = None if is_27_col else _find_header_index(headers, ("item type", "type"), 2)
+    pid_col = _find_header_index(
+        headers,
+        ("item id", "id", "part number", "parts no", "revision name"),
+        3,
+    )
+    if pid_col is None:
+        pid_col = 3
+    qty_col = _find_header_index(headers, ("quantity", "qty"), 7 if is_27_col else 5)
+    if qty_col is None:
+        qty_col = 7 if is_27_col else 5
+    flag_col = None if is_27_col else _find_header_index(headers, ("2nd bom flag",), 6)
+    name_col = _find_header_index(
+        headers,
+        ("parts text", "item name", "description", "object name"),
+        4 if is_27_col else 7,
+    )
+    if name_col is None:
+        name_col = 4 if is_27_col else 7
+    notice_col = None if is_27_col else _find_header_index(headers, ("notice no", "ecn notice no"), 8)
+    rev_col = _find_header_index(headers, ("revision", "item revision"), 2 if is_27_col else 9)
+    if rev_col is None:
+        rev_col = 2 if is_27_col else 9
+    status_col = 25 if is_27_col and len(headers) > 25 else (_find_header_index(headers, ("release status", "item rev status"), 10) or 10)
 
     res: List[List[Any]] = [CANONICAL_14_COLUMNS]
 
@@ -303,6 +479,7 @@ def standardize_plm_file(
     src_file: Path,
     dest_file: Path,
     prune_electrical: bool = True,
+    validate_item_names: bool = True,
 ) -> Tuple[int, int]:
     """Standardize a single raw 24-column PLM BOM Excel file into 14-column format.
 
@@ -324,10 +501,42 @@ def standardize_plm_file(
     try:
         wb_in = openpyxl.load_workbook(actual_src, data_only=True)
         ws_in = wb_in.active
-        raw_rows = [list(row) for row in ws_in.iter_rows(values_only=True)]
+        if ws_in is None and wb_in.worksheets:
+            ws_in = wb_in.worksheets[0]
+        raw_rows = [list(row) for row in ws_in.iter_rows(values_only=True)] if ws_in is not None else []
         wb_in.close()
 
+        if validate_item_names and raw_rows:
+            raw_headers = raw_rows[0]
+            norm_non_empty = [str(c).strip().lower() for c in raw_headers if c is not None and str(c).strip()]
+            has_any_name_header = (
+                _is_canonical_14_header(raw_headers)
+                or _find_header_index(
+                    raw_headers,
+                    ("parts text", "item name", "description", "object name"),
+                    None,
+                )
+                is not None
+            )
+            if norm_non_empty and not has_any_name_header:
+                raise InvalidPLMExportColumnsError(
+                    f"Tệp PLM gốc '{src_file.name}' thiếu cột 'Parts Text / Item Name' "
+                    f"(chưa áp dụng mẫu cột KTCT_Trong)."
+                )
+
         rows_14 = transform_24_to_14_columns(raw_rows, prune_electrical=prune_electrical)
+        if validate_item_names and len(rows_14) >= 2:
+            data_rows = rows_14[1:]
+            has_any_name = any(
+                len(r) > 10 and _is_meaningful_part_name(r[10])
+                for r in data_rows
+            )
+            has_explicit_pt = bool(raw_rows) and _has_explicit_parts_text_header(raw_rows[0])
+            if not has_any_name and not (has_explicit_pt and len(data_rows) <= 4):
+                raise InvalidPLMExportColumnsError(
+                    f"Tệp PLM gốc '{src_file.name}' thiếu dữ liệu cột 'Parts Text / Item Name' "
+                    f"(chưa áp dụng mẫu cột KTCT_Trong)."
+                )
         write_14_column_workbook(rows_14, dest_file)
 
         orig_count = len(raw_rows)

@@ -44,7 +44,7 @@ Tài liệu có 3 ngôn ngữ (Tiếng Việt / 日本語 / 中文). Trong file 
 Chạy file cài đặt tại:
 
 ```
-\\fstvn01.kdtvn.local\Data\00_KDTVN Common(KDTVN共通)\⑤Production Engineering(製造技術)\Hang muc can luu\Vinh\Pm_sosanhBOM\SSBOM_Manager_Setup_1.1.4.exe
+\\fstvn01.kdtvn.local\Data\00_KDTVN Common(KDTVN共通)\⑤Production Engineering(製造技術)\Hang muc can luu\Vinh\Pm_sosanhBOM\SSBOM_Manager_Setup_1.1.5.exe
 ```
 
 Cài xong, mở phần mềm. Số phiên bản hiển thị ở góc dưới bên phải (v1.1.4).

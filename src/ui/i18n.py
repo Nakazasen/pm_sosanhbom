@@ -500,9 +500,18 @@ def sanitize_error_for_user(
     ):
         code = error_code or "ERR_SAP_COM"
         key = "msg.error.tech_sap"
-    elif "teamcenter" in lower or "tc14" in lower or "tc24" in lower:
+    elif "teamcenter" in lower or "tc14" in lower or "tc24" in lower or "ktct_trong" in lower:
         code = error_code or "ERR_TC_PLM"
         key = "msg.error.tech_plm"
+    elif (
+        "invalidsessionid" in exc_type_lower
+        or "webdriver" in exc_type_lower
+        or "invalid session id" in lower
+        or "session deleted" in lower
+        or "browser has closed" in lower
+    ):
+        code = error_code or "ERR_BROWSER_SESSION"
+        key = "msg.error.tech_browser_session"
     elif isinstance(exc_or_msg, TimeoutError) or "timed out" in lower or "timeout" in lower:
         code = error_code or "ERR_TIMEOUT"
         key = "msg.error.tech_timeout"

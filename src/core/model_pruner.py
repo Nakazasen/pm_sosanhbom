@@ -37,17 +37,19 @@ COMMON_MODELS: list[str] = ["Virgo", "Libra2", "Spica", "Iris2024", "Sirius2", "
 
 
 def normalize_model_name(name: str) -> str | None:
-    """Normalize model name for case-insensitive lookup."""
+    """Normalize model name for case-insensitive lookup without matching short prefixes."""
     if not name or not isinstance(name, str):
         return None
     cleaned = name.strip().lower()
+    if not cleaned:
+        return None
     for known in COMMON_MODELS:
         k_low = known.lower()
-        if k_low == cleaned or k_low.startswith(cleaned) or cleaned.startswith(k_low):
+        if k_low == cleaned or cleaned.startswith(k_low):
             return known
         k_alpha = re.sub(r"[^a-zA-Z0-9]", "", k_low)
         c_alpha = re.sub(r"[^a-zA-Z0-9]", "", cleaned)
-        if k_alpha and (k_alpha == c_alpha or c_alpha.startswith(k_alpha) or k_alpha.startswith(c_alpha)):
+        if k_alpha and (k_alpha == c_alpha or c_alpha.startswith(k_alpha)):
             return known
     return None
 
@@ -65,13 +67,16 @@ def auto_detect_model_from_path(file_path: str | Path) -> str | None:
         from src.core.bom_filter_manager import get_bom_filter_manager
         db_models = get_bom_filter_manager().get_all_models()
         for m in db_models:
-            if m not in models_to_check:
+            if m and len(m.strip()) >= 2 and "file://" not in m.lower() and m not in models_to_check:
                 models_to_check.append(m)
     except Exception:
         pass
 
+    # Check longer specific model names (e.g. Virgo2, Iris2024) before shorter base prefixes (Virgo)
+    ordered_models = sorted(models_to_check, key=lambda s: len(s), reverse=True)
+
     # 1. Direct match with registered models in stem or path
-    for known in models_to_check:
+    for known in ordered_models:
         pattern = re.compile(rf"(?<![a-zA-Z0-9]){re.escape(known)}(?![a-zA-Z0-9])", re.IGNORECASE)
         if pattern.search(stem) or pattern.search(full_str):
             return known
@@ -79,6 +84,14 @@ def auto_detect_model_from_path(file_path: str | Path) -> str | None:
         s_clean = re.sub(r"[^a-zA-Z0-9]", "", stem.lower())
         if k_clean and len(k_clean) >= 4 and k_clean in s_clean:
             return known
+
+    def _resolve_detected_model(raw_model: str) -> str:
+        clean_raw = raw_model.strip()
+        for m in ordered_models:
+            if m.lower() == clean_raw.lower():
+                return m
+        norm = normalize_model_name(clean_raw)
+        return norm or clean_raw
 
     # 2. Extract material / machine code and query MachineDictService
     try:
@@ -89,19 +102,15 @@ def auto_detect_model_from_path(file_path: str | Path) -> str | None:
         for code in codes_10:
             resolved = dict_svc.get_model_for_machine_code(code)
             if resolved:
-                norm = normalize_model_name(resolved)
-                if norm:
-                    return norm
+                return _resolve_detected_model(resolved)
 
         # Check discrete 4-character tokens (e.g. C0V4, 2YJ0, 02Y4)
         tokens = re.split(r"[-_\s.]+", stem)
-        for t in tokens:
-            if len(t) == 4 and any(c.isdigit() for c in t) and t.isalnum():
-                resolved = dict_svc.get_model_for_machine_code(t)
+        for tok in tokens:
+            if len(tok) == 4 and any(c.isdigit() for c in tok) and tok.isalnum():
+                resolved = dict_svc.get_model_for_machine_code(tok)
                 if resolved:
-                    norm = normalize_model_name(resolved)
-                    if norm:
-                        return norm
+                    return _resolve_detected_model(resolved)
     except Exception:
         pass
 
@@ -152,6 +161,7 @@ class ModelPruner:
             return self.rules_registry[model_name]
 
         # 1. Query dynamic rules from shared SQLite DB
+        normalized = normalize_model_name(model_name)
         if self.use_db:
             try:
                 if self.filter_manager is None:
@@ -160,6 +170,10 @@ class ModelPruner:
                 db_rules = self.filter_manager.get_model_rules_for_pruner(model_name)
                 if db_rules:
                     return db_rules
+                if normalized and normalized.lower() != model_name.strip().lower():
+                    db_norm_rules = self.filter_manager.get_model_rules_for_pruner(normalized)
+                    if db_norm_rules:
+                        return db_norm_rules
             except Exception as ex:
                 logger.warning("Could not load rules from DB for model %s: %s", model_name, ex)
 
@@ -173,7 +187,6 @@ class ModelPruner:
             if key.lower() == clean:
                 return self.rules_registry[key]
 
-        normalized = normalize_model_name(model_name)
         if normalized and normalized in self.rules_registry:
             return self.rules_registry[normalized]
         if self.strict:
@@ -183,6 +196,8 @@ class ModelPruner:
             )
         logger.warning("No decomposition rules found for model '%s'; skipping model pruning.", model_name)
         return []
+
+    normalize_model_name = staticmethod(normalize_model_name)
 
     def prune_tree(
         self,

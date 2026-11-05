@@ -648,72 +648,70 @@ class BOMUpdateDialog(QDialog):
             self._scan_folder(p)
 
     def _auto_pickup_outer_files(self, folder: Path) -> None:
-        """Automatically move outer PLM_* / R3_* files into their matching machine code folders."""
+        """Automatically route outer PLM_* / R3_* files into their matching machine code folders (archiving superseded copies to capnhat/old/)."""
         if not folder or not folder.is_dir():
             return
 
-        import shutil
+        from src.services.bom_workspace_router import BOMWorkspaceRouter
+
+        router = BOMWorkspaceRouter(max_depth=3)
+
         # Case A: 'folder' is an outer parent directory containing machine code sub-folders
-        subdirs = [d for d in folder.iterdir() if d.is_dir() and d.name.lower() not in ("capnhat", "old", "plm", "r3", "cttt", "reports")]
+        subdirs = [
+            d for d in folder.iterdir()
+            if d.is_dir() and d.name.lower() not in ("capnhat", "old", "plm", "r3", "cttt", "reports")
+        ]
         if subdirs:
-            outer_files = [
-                f for f in folder.iterdir()
-                if f.is_file() and f.name.upper().startswith(("PLM", "R3"))
-                and f.suffix.lower() in (".xlsx", ".xlsm", ".xls") and not f.name.startswith("~$")
-            ]
-            for p in outer_files:
-                fname = p.name.upper()
-                for sub_d in subdirs:
-                    code_up = sub_d.name.strip().upper()
-                    core_7 = code_up[3:] if len(code_up) >= 10 and code_up.startswith(("110", "T10")) else code_up
-                    if code_up in fname or (len(core_7) >= 6 and core_7 in fname):
-                        dest = sub_d / p.name
-                        if p.resolve() != dest.resolve():
-                            shutil.copyfile(str(p), str(dest))
-                            try:
-                                p.unlink()
-                            except Exception:
-                                pass
-                        break
+            router.sync_loose_files_in_directory(
+                source_dir=folder,
+                workspace_roots=[folder],
+                remove_outer_source=True,
+            )
 
         # Case B: 'folder' is a specific Machine Code folder (e.g. 1102YJ3NL0), check folder.parent
         code_up = folder.name.strip().upper()
         core_7 = code_up[3:] if len(code_up) >= 10 and code_up.startswith(("110", "T10")) else code_up
         if len(code_up) >= 6 and folder.parent and folder.parent.is_dir():
+            known_map = {code_up: folder}
             for search_d in (folder.parent, folder.parent / "PLM", folder.parent / "R3"):
                 if not search_d.is_dir():
                     continue
                 outer_files = [
                     f for f in search_d.iterdir()
-                    if f.is_file() and f.name.upper().startswith(("PLM", "R3"))
-                    and f.suffix.lower() in (".xlsx", ".xlsm", ".xls") and not f.name.startswith("~$")
+                    if f.is_file()
+                    and f.name.upper().startswith(("PLM", "R3"))
+                    and f.suffix.lower() in (".xlsx", ".xlsm", ".xls")
+                    and not f.name.startswith("~$")
                 ]
                 for p in outer_files:
                     fname = p.name.upper()
                     if code_up in fname or (len(core_7) >= 6 and core_7 in fname):
-                        dest = folder / p.name
-                        if p.resolve() != dest.resolve():
-                            shutil.copyfile(str(p), str(dest))
-                            try:
-                                p.unlink()
-                            except Exception:
-                                pass
+                        router.route_file(
+                            source_file=p,
+                            known_machine_dirs=known_map,
+                            workspace_roots=[folder.parent],
+                            remove_outer_source=True,
+                            explicit_part_code=code_up,
+                        )
 
     def _scan_folder(self, folder: Path) -> None:
         if not folder or not folder.is_dir():
             return
+        from src.services.bom_workspace_router import pick_latest_file
+
         self.current_dir = folder
         self.txt_log.appendPlainText(t("bom_update.log.scanning_folder", path=folder))
         self._auto_pickup_outer_files(folder)
 
-        # 1. Search for BOM file: BOM*.xlsx / xlsm
+        # 1. Search for BOM file: BOM*.xlsx / xlsm (pick newest mtime)
         bom_candidates = [
             f for f in folder.iterdir()
             if f.is_file() and f.name.upper().startswith("BOM") and f.suffix.lower() in (".xlsx", ".xlsm")
             and not f.name.startswith("~$")
         ]
-        if bom_candidates:
-            self.current_bom_file = bom_candidates[0]
+        latest_bom = pick_latest_file(bom_candidates)
+        if latest_bom is not None:
+            self.current_bom_file = latest_bom
             size_kb = self.current_bom_file.stat().st_size // 1024
             self.lbl_detected_bom.setText(
                 t("bom_update.status_file_found", name=self.current_bom_file.name, size_kb=size_kb)
@@ -724,14 +722,15 @@ class BOMUpdateDialog(QDialog):
             self.lbl_detected_bom.setText(t("bom_update.status_bom_not_found"))
             self.txt_log.appendPlainText(t("bom_update.log.bom_not_found"))
 
-        # 2. Search for PLM file: PLM*.xlsx / xlsm / xls
+        # 2. Search for PLM file: PLM*.xlsx / xlsm / xls (pick newest mtime)
         plm_candidates = [
             f for f in folder.iterdir()
             if f.is_file() and f.name.upper().startswith("PLM") and f.suffix.lower() in (".xlsx", ".xlsm", ".xls")
             and not f.name.startswith("~$")
         ]
-        if plm_candidates:
-            self.current_plm_file = plm_candidates[0]
+        latest_plm = pick_latest_file(plm_candidates)
+        if latest_plm is not None:
+            self.current_plm_file = latest_plm
             size_kb = self.current_plm_file.stat().st_size // 1024
             self.lbl_detected_plm.setText(
                 t("bom_update.status_file_found", name=self.current_plm_file.name, size_kb=size_kb)
@@ -741,14 +740,15 @@ class BOMUpdateDialog(QDialog):
             self.current_plm_file = None
             self.lbl_detected_plm.setText(t("bom_update.status_plm_not_found"))
 
-        # 3. Search for R3 file: R3*.xlsx / xlsm / xls
+        # 3. Search for R3 file: R3*.xlsx / xlsm / xls (pick newest mtime)
         r3_candidates = [
             f for f in folder.iterdir()
             if f.is_file() and f.name.upper().startswith("R3") and f.suffix.lower() in (".xlsx", ".xlsm", ".xls")
             and not f.name.startswith("~$")
         ]
-        if r3_candidates:
-            self.current_r3_file = r3_candidates[0]
+        latest_r3 = pick_latest_file(r3_candidates)
+        if latest_r3 is not None:
+            self.current_r3_file = latest_r3
             size_kb = self.current_r3_file.stat().st_size // 1024
             self.lbl_detected_r3.setText(
                 t("bom_update.status_file_found", name=self.current_r3_file.name, size_kb=size_kb)

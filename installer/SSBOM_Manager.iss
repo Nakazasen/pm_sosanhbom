@@ -4,7 +4,7 @@
 
 #define AppName "SSBOM Manager"
 #ifndef AppVersion
-  #define AppVersion "1.1.4"
+  #define AppVersion "1.1.6"
 #endif
 #define AppPublisher "Kyocera Document Technology Vietnam - Production Engineering"
 #define LauncherExe "SSBOM_Launcher.exe"
@@ -38,7 +38,8 @@ Source: "..\current.json"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\update_sources.default.json"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\assets\*"; DestDir: "{app}\assets"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "..\locales\*"; DestDir: "{app}\locales"; Flags: ignoreversion recursesubdirs createallsubdirs
-Source: "..\config\*"; DestDir: "{app}\config"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "..\config\*"; Excludes: "settings.json,*.tmp"; DestDir: "{app}\config"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "..\config\settings.json"; DestDir: "{app}\config"; Flags: onlyifdoesntexist
 Source: "..\apps\{#AppVersion}\*"; DestDir: "{app}\apps\{#AppVersion}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
@@ -53,4 +54,3 @@ Filename: "{app}\{#LauncherExe}"; Description: "Khởi chạy {#AppName}"; Flags
 
 [UninstallDelete]
 Type: filesandordirs; Name: "{app}\.staging"
-

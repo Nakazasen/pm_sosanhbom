@@ -44,7 +44,7 @@ HTML 版では、ページ上部の言語切替ボタンと**左側のメニュ�
 次のインストーラーを実行します。
 
 ```
-\\fstvn01.kdtvn.local\Data\00_KDTVN Common(KDTVN共通)\⑤Production Engineering(製造技術)\Hang muc can luu\Vinh\Pm_sosanhBOM\SSBOM_Manager_Setup_1.1.4.exe
+\\fstvn01.kdtvn.local\Data\00_KDTVN Common(KDTVN共通)\⑤Production Engineering(製造技術)\Hang muc can luu\Vinh\Pm_sosanhBOM\SSBOM_Manager_Setup_1.1.5.exe
 ```
 
 インストール後にソフトを起動します。バージョンは画面右下に表示されます（v1.1.4）。
