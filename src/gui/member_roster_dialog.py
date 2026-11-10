@@ -316,6 +316,13 @@ class MemberRosterDialog(QDialog):
         self.combo_dept_filter.currentTextChanged.connect(self._apply_filters)
         filter_bar.addWidget(self.combo_dept_filter, stretch=1)
 
+        self.lbl_model_filter = QLabel(t("member_roster.lbl_model_filter"))
+        filter_bar.addWidget(self.lbl_model_filter)
+        self.combo_model_filter = QComboBox()
+        self.combo_model_filter.addItem(t("member_roster.model_all"), "__ALL__")
+        self.combo_model_filter.currentTextChanged.connect(self._apply_filters)
+        filter_bar.addWidget(self.combo_model_filter, stretch=1)
+
         self.chk_active_only = QCheckBox(t("member_roster.chk_active_only"))
         self.chk_active_only.setChecked(False)
         self.chk_active_only.toggled.connect(self._apply_filters)
@@ -340,8 +347,12 @@ class MemberRosterDialog(QDialog):
         self.member_table.setShowGrid(True)
         self.member_table.setAlternatingRowColors(True)
         self.member_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.member_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        self.member_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.member_table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.member_table.setEditTriggers(
+            QAbstractItemView.EditTrigger.DoubleClicked
+            | QAbstractItemView.EditTrigger.SelectedClicked
+            | QAbstractItemView.EditTrigger.EditKeyPressed
+        )
 
         setup_interactive_table(
             self.member_table,
@@ -351,6 +362,7 @@ class MemberRosterDialog(QDialog):
         )
 
         self.member_table.itemSelectionChanged.connect(self._on_table_selection_changed)
+        self.member_table.itemChanged.connect(self._on_table_item_changed)
         left_layout.addWidget(self.member_table)
         splitter.addWidget(left_widget)
 
@@ -358,6 +370,12 @@ class MemberRosterDialog(QDialog):
         self.right_group = QGroupBox(t("member_roster.form_group_title"))
         right_layout = QVBoxLayout(self.right_group)
         right_layout.setSpacing(10)
+
+        # Single Member Edit Widget
+        self.single_form_widget = QWidget()
+        single_form_layout = QVBoxLayout(self.single_form_widget)
+        single_form_layout.setContentsMargins(0, 0, 0, 0)
+        single_form_layout.setSpacing(8)
 
         form_layout = QFormLayout()
         form_layout.setSpacing(8)
@@ -412,8 +430,8 @@ class MemberRosterDialog(QDialog):
         self.lbl_form_notes = QLabel(t("member_roster.lbl_notes"))
         form_layout.addRow(self.lbl_form_notes, self.txt_notes)
 
-        right_layout.addLayout(form_layout)
-        right_layout.addSpacing(6)
+        single_form_layout.addLayout(form_layout)
+        single_form_layout.addSpacing(6)
 
         # Action buttons
         self.btn_add = QPushButton(t("member_roster.btn_add"))
@@ -422,7 +440,7 @@ class MemberRosterDialog(QDialog):
             "background-color: #2563EB; color: white; font-weight: bold; padding: 6px 12px; border-radius: 4px;"
         )
         self.btn_add.clicked.connect(self._on_add_member)
-        right_layout.addWidget(self.btn_add)
+        single_form_layout.addWidget(self.btn_add)
 
         self.btn_update = QPushButton(t("member_roster.btn_update"))
         self.btn_update.setIcon(self.theme_mgr.get_styled_icon("save", color="#FFFFFF"))
@@ -430,7 +448,7 @@ class MemberRosterDialog(QDialog):
             "background-color: #059669; color: white; font-weight: bold; padding: 6px 12px; border-radius: 4px;"
         )
         self.btn_update.clicked.connect(self._on_update_member)
-        right_layout.addWidget(self.btn_update)
+        single_form_layout.addWidget(self.btn_update)
 
         self.btn_delete = QPushButton(t("member_roster.btn_delete"))
         self.btn_delete.setIcon(self.theme_mgr.get_styled_icon("trash-2", color="#FFFFFF"))
@@ -438,12 +456,90 @@ class MemberRosterDialog(QDialog):
             "background-color: #DC2626; color: white; font-weight: bold; padding: 6px 12px; border-radius: 4px;"
         )
         self.btn_delete.clicked.connect(self._on_delete_member)
-        right_layout.addWidget(self.btn_delete)
+        single_form_layout.addWidget(self.btn_delete)
 
         self.btn_clear_form = QPushButton(t("member_roster.btn_clear_form"))
         self.btn_clear_form.setIcon(self.theme_mgr.get_styled_icon("rotate-ccw"))
         self.btn_clear_form.clicked.connect(self._clear_form)
-        right_layout.addWidget(self.btn_clear_form)
+        single_form_layout.addWidget(self.btn_clear_form)
+
+        right_layout.addWidget(self.single_form_widget)
+
+        # Batch Multi-Row Edit Widget
+        self.batch_form_widget = QWidget()
+        self.batch_form_widget.setVisible(False)
+        batch_layout = QVBoxLayout(self.batch_form_widget)
+        batch_layout.setContentsMargins(0, 0, 0, 0)
+        batch_layout.setSpacing(8)
+
+        self.lbl_batch_info = QLabel()
+        self.lbl_batch_info.setWordWrap(True)
+        self.lbl_batch_info.setStyleSheet("font-weight: bold; color: #2563EB;")
+        batch_layout.addWidget(self.lbl_batch_info)
+
+        batch_form = QFormLayout()
+        batch_form.setSpacing(8)
+
+        self.combo_batch_dept = QComboBox()
+        self.combo_batch_dept.addItem(t("member_roster.batch_no_change"), "__NO_CHANGE__")
+        self.combo_batch_dept.addItems(depts if depts else [t("member_roster.dept_co1"), t("member_roster.dept_co2"), t("member_roster.dept_co3")])
+        batch_form.addRow(t("member_roster.lbl_dept"), self.combo_batch_dept)
+
+        self.combo_batch_subunit = QComboBox()
+        self.combo_batch_subunit.addItem(t("member_roster.batch_no_change"), "__NO_CHANGE__")
+        self.combo_batch_subunit.addItems(STANDARD_SUB_UNITS)
+        batch_form.addRow(t("member_roster.lbl_sub_unit"), self.combo_batch_subunit)
+
+        batch_mach_row = QHBoxLayout()
+        self.txt_batch_machines = MultiTokenLineEdit(self.known_models)
+        self.txt_batch_machines.setPlaceholderText(t("member_roster.placeholder_machine"))
+        batch_mach_row.addWidget(self.txt_batch_machines, stretch=1)
+        self.btn_batch_pick_machines = QPushButton(t("member_roster.btn_pick_machines"))
+        self.btn_batch_pick_machines.clicked.connect(self._open_batch_machine_selector)
+        batch_mach_row.addWidget(self.btn_batch_pick_machines)
+        batch_form.addRow(t("member_roster.lbl_machine"), batch_mach_row)
+
+        self.chk_batch_append_machine = QCheckBox(t("member_roster.batch_append_machine"))
+        self.chk_batch_append_machine.setChecked(True)
+        batch_form.addRow("", self.chk_batch_append_machine)
+
+        self.combo_batch_status = QComboBox()
+        self.combo_batch_status.addItem(t("member_roster.batch_no_change"), "__NO_CHANGE__")
+        self.combo_batch_status.addItem(t("member_roster.status_active"), "ACTIVE")
+        self.combo_batch_status.addItem(t("member_roster.status_inactive"), "INACTIVE")
+        batch_form.addRow(t("member_roster.lbl_status"), self.combo_batch_status)
+
+        self.txt_batch_notes = QLineEdit()
+        self.txt_batch_notes.setPlaceholderText("(Để trống nếu không đổi ghi chú)")
+        batch_form.addRow(t("member_roster.lbl_notes"), self.txt_batch_notes)
+
+        batch_layout.addLayout(batch_form)
+
+        self.btn_batch_apply = QPushButton(t("member_roster.btn_batch_apply"))
+        self.btn_batch_apply.setIcon(self.theme_mgr.get_styled_icon("check-square", color="#FFFFFF"))
+        self.btn_batch_apply.setStyleSheet(
+            "background-color: #2563EB; color: white; font-weight: bold; padding: 7px 14px; border-radius: 4px;"
+        )
+        self.btn_batch_apply.clicked.connect(self._on_batch_apply_clicked)
+        batch_layout.addWidget(self.btn_batch_apply)
+
+        self.btn_batch_cancel = QPushButton("Hủy chọn nhiều dòng")
+        self.btn_batch_cancel.setIcon(self.theme_mgr.get_styled_icon("x"))
+        self.btn_batch_cancel.clicked.connect(lambda: self.member_table.clearSelection())
+        batch_layout.addWidget(self.btn_batch_cancel)
+
+        right_layout.addWidget(self.batch_form_widget)
+
+        # Batch Save All Changes Button
+        right_layout.addSpacing(6)
+        self.btn_save_all = QPushButton(t("member_roster.btn_save_all", count=0))
+        self.btn_save_all.setIcon(self.theme_mgr.get_styled_icon("save", color="#FFFFFF"))
+        self.btn_save_all.setStyleSheet(
+            "background-color: #059669; color: white; font-weight: bold; font-size: 11px; padding: 7px 12px; border-radius: 4px;"
+        )
+        self.btn_save_all.setEnabled(False)
+        self.btn_save_all.clicked.connect(self._on_save_all_clicked)
+        right_layout.addWidget(self.btn_save_all)
 
         right_layout.addStretch()
         splitter.addWidget(self.right_group)
@@ -462,6 +558,15 @@ class MemberRosterDialog(QDialog):
         self.btn_sync.setIcon(self.theme_mgr.get_styled_icon("refresh"))
         self.btn_sync.clicked.connect(self._load_roster_data)
         bottom_bar.addWidget(self.btn_sync)
+
+        self.btn_save_all_bottom = QPushButton(t("member_roster.btn_save_all", count=0))
+        self.btn_save_all_bottom.setIcon(self.theme_mgr.get_styled_icon("save", color="#FFFFFF"))
+        self.btn_save_all_bottom.setStyleSheet(
+            "background-color: #059669; color: white; font-weight: bold; padding: 6px 14px; border-radius: 4px;"
+        )
+        self.btn_save_all_bottom.setEnabled(False)
+        self.btn_save_all_bottom.clicked.connect(self._on_save_all_clicked)
+        bottom_bar.addWidget(self.btn_save_all_bottom)
 
         self.btn_import_excel = QPushButton(t("member_roster.btn_import_excel"))
         self.btn_import_excel.setIcon(self.theme_mgr.get_styled_icon("file-spreadsheet"))
@@ -540,6 +645,10 @@ class MemberRosterDialog(QDialog):
         self.btn_open_excel.setText(t("member_roster.btn_open_excel"))
         self.btn_open_excel.setToolTip(t("member_roster.tooltip_open_excel"))
         self.btn_close.setText(t("common.close"))
+        self.lbl_model_filter.setText(t("member_roster.lbl_model_filter"))
+        if self.combo_model_filter.count() > 0:
+            self.combo_model_filter.setItemText(0, t("member_roster.model_all"))
+        self._update_save_all_btn()
         self._load_roster_data()
 
     def _open_machine_selector(self) -> None:
@@ -552,6 +661,17 @@ class MemberRosterDialog(QDialog):
         if dlg.exec() == QDialog.DialogCode.Accepted:
             selected = dlg.get_selected()
             self.txt_machine_names.setText(normalize_machine_tokens(", ".join(selected)))
+
+    def _open_batch_machine_selector(self) -> None:
+        """Open modal dialog to check/select multiple machine models for batch update."""
+        current_text = self.txt_batch_machines.text()
+        current_tokens = [" ".join(t.strip().split()) for t in current_text.split(",") if t.strip()]
+        if not self.known_models:
+            self.known_models = self.dict_service.get_model_names()
+        dlg = SelectMachinesDialog(self.known_models, current_tokens, self)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            selected = dlg.get_selected()
+            self.txt_batch_machines.setText(normalize_machine_tokens(", ".join(selected)))
 
     def _reload_departments(self) -> None:
         """Reload department lists in filter combo and form combo from database."""
@@ -576,6 +696,45 @@ class MemberRosterDialog(QDialog):
         if curr_form_dept:
             self.combo_dept.setEditText(curr_form_dept)
         self.combo_dept.blockSignals(False)
+
+        if hasattr(self, "combo_batch_dept"):
+            curr_b_dept = self.combo_batch_dept.currentText()
+            self.combo_batch_dept.blockSignals(True)
+            self.combo_batch_dept.clear()
+            self.combo_batch_dept.addItem(t("member_roster.batch_no_change"), "__NO_CHANGE__")
+            self.combo_batch_dept.addItems(depts if depts else [t("member_roster.dept_co1"), t("member_roster.dept_co2"), t("member_roster.dept_co3")])
+            b_idx = self.combo_batch_dept.findText(curr_b_dept)
+            if b_idx >= 0:
+                self.combo_batch_dept.setCurrentIndex(b_idx)
+            else:
+                self.combo_batch_dept.setCurrentIndex(0)
+            self.combo_batch_dept.blockSignals(False)
+
+    def _reload_models_filter(self) -> None:
+        """Reload unique machine models into combo_model_filter."""
+        curr_text = self.combo_model_filter.currentText()
+        models_set: set[str] = set()
+        for m_name in self.known_models:
+            if m_name and m_name.strip():
+                models_set.add(m_name.strip())
+        for r in getattr(self, "_all_records", []):
+            raw_mach = getattr(r, "machine_names", "") or ""
+            for tok in raw_mach.split(","):
+                c = tok.strip()
+                if c and not c.startswith("("):
+                    models_set.add(c)
+        sorted_models = sorted(models_set, key=lambda s: s.lower())
+
+        self.combo_model_filter.blockSignals(True)
+        self.combo_model_filter.clear()
+        self.combo_model_filter.addItem(t("member_roster.model_all"), "__ALL__")
+        self.combo_model_filter.addItems(sorted_models)
+        idx = self.combo_model_filter.findText(curr_text)
+        if idx >= 0:
+            self.combo_model_filter.setCurrentIndex(idx)
+        else:
+            self.combo_model_filter.setCurrentIndex(0)
+        self.combo_model_filter.blockSignals(False)
 
     def _on_import_excel_clicked(self) -> None:
         """Import roster data from Danhsachthanhvien.xlsx / .xlsm."""
