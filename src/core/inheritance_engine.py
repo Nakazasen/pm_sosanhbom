@@ -342,6 +342,8 @@ class InheritanceEngine:
                     if v is not None:
                         ws.cell(row=i + 2, column=c).value = v
             wb.save(wb_path)
+            from src.reporting.excel_generator import ensure_valid_xlsm_file
+            ensure_valid_xlsm_file(wb_path)
         finally:
             wb.close()
 

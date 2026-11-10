@@ -784,6 +784,128 @@ class MemberDatabaseManager:
         fallback_note = " (Đã lưu vào bộ nhớ tạm cục bộ do CSDL mạng bận)" if used_fallback else ""
         return True, f"Đã cập nhật thông tin thành viên '{new_acc_id}' thành công.{fallback_note}{excel_note}"
 
+    def update_members_batch(
+        self, members: list[MemberRecord], sync_to_excel: bool = False
+    ) -> tuple[int, list[str]]:
+        """Update multiple member records in a single atomic transaction.
+
+        Returns:
+            (success_count, error_messages)
+        """
+        if not members:
+            return 0, []
+
+        now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+        def _do_batch_update(conn: sqlite3.Connection) -> int:
+            cursor = conn.cursor()
+            updated_count = 0
+            for member in members:
+                new_acc_id = member.account_id.strip() if member.account_id else ""
+                if not new_acc_id:
+                    continue
+                raw_mach = getattr(member, "machine_names", "") or ""
+                clean_mach = ", ".join([" ".join(t.strip().split()) for t in raw_mach.split(",") if t.strip()])
+                full_name = member.full_name.strip() if member.full_name else new_acc_id
+
+                if member.id is not None:
+                    cursor.execute(
+                        """
+                        UPDATE members SET
+                            account_id = ?,
+                            full_name = ?,
+                            department = ?,
+                            default_sub_unit = ?,
+                            machine_names = ?,
+                            is_active = ?,
+                            notes = ?,
+                            updated_at = ?
+                        WHERE id = ?;
+                        """,
+                        (
+                            new_acc_id,
+                            full_name,
+                            member.department.strip(),
+                            member.default_sub_unit.strip(),
+                            clean_mach,
+                            1 if member.is_active else 0,
+                            member.notes.strip(),
+                            now_str,
+                            member.id,
+                        ),
+                    )
+                    if cursor.rowcount == 0:
+                        cursor.execute(
+                            """
+                            UPDATE members SET
+                                full_name = ?,
+                                department = ?,
+                                default_sub_unit = ?,
+                                machine_names = ?,
+                                is_active = ?,
+                                notes = ?,
+                                updated_at = ?
+                            WHERE account_id = ?;
+                            """,
+                            (
+                                full_name,
+                                member.department.strip(),
+                                member.default_sub_unit.strip(),
+                                clean_mach,
+                                1 if member.is_active else 0,
+                                member.notes.strip(),
+                                now_str,
+                                new_acc_id,
+                            ),
+                        )
+                else:
+                    cursor.execute(
+                        """
+                        UPDATE members SET
+                            full_name = ?,
+                            department = ?,
+                            default_sub_unit = ?,
+                            machine_names = ?,
+                            is_active = ?,
+                            notes = ?,
+                            updated_at = ?
+                        WHERE account_id = ?;
+                        """,
+                        (
+                            full_name,
+                            member.department.strip(),
+                            member.default_sub_unit.strip(),
+                            clean_mach,
+                            1 if member.is_active else 0,
+                            member.notes.strip(),
+                            now_str,
+                            new_acc_id,
+                        ),
+                    )
+                if cursor.rowcount > 0:
+                    updated_count += 1
+            return updated_count
+
+        ok, result, used_fallback = self._execute_dual_write(
+            _do_batch_update, operation_name="cập nhật hàng loạt thành viên"
+        )
+        errors: list[str] = []
+        if not ok:
+            errors.append(str(result))
+            return 0, errors
+
+        count = int(result) if isinstance(result, (int, float)) else len(members)
+
+        if sync_to_excel and count > 0:
+            try:
+                ok_ex, ex_msg = self.export_to_excel()
+                if not ok_ex:
+                    logger.warning("Could not sync batch updated members to Excel: %s", ex_msg)
+            except Exception as ex_err:
+                logger.warning("Could not sync batch updated members to Excel: %s", ex_err)
+
+        return count, errors
+
     def delete_member(self, account_id: str, member_id: int | None = None, sync_to_excel: bool = False) -> tuple[bool, str]:
         """Delete member by member_id or account_id via fast dual-write micro-transaction."""
         acc_id = account_id.strip() if account_id else ""

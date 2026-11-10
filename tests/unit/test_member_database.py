@@ -140,3 +140,28 @@ class TestMemberDatabaseManager:
         # Query for nonexistent machine -> None matches
         none_members = mgr.get_members_for_machine("UnknownMachine")
         assert len(none_members) == 0
+
+    def test_update_members_batch(self, tmp_path: Path) -> None:
+        """Verify updating multiple members in a single atomic batch transaction."""
+        mgr = MemberDatabaseManager(base_dir=tmp_path / "app", remote_db_path=tmp_path / "remote.db")
+        members = mgr.get_members()[:5]
+        assert len(members) == 5
+
+        for i, m in enumerate(members):
+            m.department = "Cơ 2"
+            m.machine_names = f"Leo PRT, Leo MFP, Leo {i}"
+            m.notes = f"Batch updated {i}"
+
+        count, errors = mgr.update_members_batch(members)
+        assert count == 5
+        assert len(errors) == 0
+
+        # Verify in DB
+        reloaded = mgr.get_members()
+        for i, m in enumerate(members):
+            found = next((x for x in reloaded if x.account_id == m.account_id), None)
+            assert found is not None
+            assert found.department == "Cơ 2"
+            assert "Leo PRT" in found.machine_names
+            assert f"Batch updated {i}" in found.notes
+

@@ -451,9 +451,9 @@ class TestMachineCodePersistence:
         wb.save(eng_file)
         wb.close()
 
-        # Consolidate at Step 3 (moves eng_file into mach_dir / "phutrach")
+        # Consolidate at Step 3 (with archive_files=True to test archived phutrach/ resume)
         view1.switch_to_step(2)
-        view1.step3_widget.execute_consolidation()
+        view1.step3_widget.execute_consolidation(archive_files=True)
         assert view1.state.step3_completed is True
         assert (mach_dir / "phutrach" / f"{eng_name}.xlsm").exists()
         assert len(view1.state.consolidated_cttt) >= 1
@@ -466,5 +466,163 @@ class TestMachineCodePersistence:
         assert view2.state.submissions[0].is_submitted_ok is True
         assert len(view2.state.consolidated_cttt) >= 1
         assert any(r.get("MÃ LINH KIỆN") == "302NR94020" for r in view2.state.consolidated_cttt)
+
+    def test_project_manager_filters_junk_and_supports_delete(
+        self, qapp, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """discover_existing_projects hides junk/backup/sample_data by default and supports deletion."""
+        from src.gui.leader_view import (
+            ResumeProjectDialog,
+            delete_project_from_disk_and_settings,
+            discover_existing_projects,
+            save_machine_project_state,
+        )
+
+        # 1. Valid project
+        valid_dir = tmp_path / "VIRGO2" / "T10C4B2US0"
+        valid_dir.mkdir(parents=True)
+        save_machine_project_state(
+            valid_dir,
+            {"machine_code": "T10C4B2US0", "model_name": "VIRGO2", "stage": "DMT"},
+        )
+
+        # 2. Junk / backup / repo folders
+        backup_dir = tmp_path / "VIRGO2" / "BACKUP_BEFORE_VIRGO2_FILTER"
+        backup_dir.mkdir(parents=True)
+        (backup_dir / "PLM_T10C4B2US0.xlsx").write_bytes(b"dummy")
+
+        sample_dir = tmp_path / "sample_data" / "RUN"
+        sample_dir.mkdir(parents=True)
+        save_machine_project_state(
+            sample_dir,
+            {"machine_code": "RUN", "model_name": "sample_data", "stage": "MP"},
+        )
+
+        scratch_dir = tmp_path / "scratch" / "REPRO_USER"
+        scratch_dir.mkdir(parents=True)
+        (scratch_dir / "PLM_REPRO.xlsx").write_bytes(b"dummy")
+
+        # Default scan excludes junk/repo dirs
+        clean_list = discover_existing_projects(tmp_path, include_junk=False)
+        codes_clean = [p["machine_code"] for p in clean_list]
+        assert "T10C4B2US0" in codes_clean
+        assert "BACKUP_BEFORE_VIRGO2_FILTER" not in codes_clean
+        assert "RUN" not in codes_clean
+        assert "REPRO_USER" not in codes_clean
+
+        # Scan with include_junk=True includes backup folder (while still skipping repo system dirs)
+        all_list = discover_existing_projects(tmp_path, include_junk=True)
+        codes_all = [p["machine_code"] for p in all_list]
+        assert "T10C4B2US0" in codes_all
+        assert "BACKUP_BEFORE_VIRGO2_FILTER" in codes_all
+
+        # Dialog UI has management buttons, search box, and hide-junk checkbox
+        dlg = ResumeProjectDialog(base_dir=tmp_path)
+        assert hasattr(dlg, "btn_add_project")
+        assert hasattr(dlg, "btn_open_dir")
+        assert hasattr(dlg, "btn_delete_project")
+        assert hasattr(dlg, "btn_cleanup_junk")
+        assert hasattr(dlg, "edit_search")
+        assert hasattr(dlg, "chk_hide_junk")
+        assert dlg.chk_hide_junk.isChecked() is True
+        assert dlg.project_table.rowCount() == 1
+
+        # Unchecking hide_junk reveals BACKUP_BEFORE_VIRGO2_FILTER
+        dlg.chk_hide_junk.setChecked(False)
+        assert dlg.project_table.rowCount() == 2
+
+        # Search box filters rows live
+        dlg.edit_search.setText("BACKUP")
+        assert dlg.project_table.rowCount() == 1
+        dlg.edit_search.setText("")
+
+        # Delete backup folder via helper
+        ok = delete_project_from_disk_and_settings(
+            backup_dir,
+            machine_code="BACKUP_BEFORE_VIRGO2_FILTER",
+            model_name="VIRGO2",
+        )
+        assert ok is True
+        assert not backup_dir.exists()
+
+    def test_multi_machine_project_container_detection_and_resume(
+        self, qapp, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Verifies multi-machine project container (e.g. LEO/DMT_BOM) is inspected, discovered, and resumed with all machines."""
+        from PyQt6.QtWidgets import QMessageBox
+        from src.gui.leader_view import (
+            LeaderWorkspaceView,
+            detect_machine_subdirectories,
+            discover_existing_projects,
+            inspect_project_path,
+            save_machine_project_state,
+        )
+
+        monkeypatch.setattr(QMessageBox, "information", lambda *a, **k: None)
+
+        # 1. Setup multi-machine folder structure: LEO/DMT_BOM/ with 3 machine subfolders
+        proj_root = tmp_path / "LEO" / "DMT_BOM"
+        m1_dir = proj_root / "T10C172US1"
+        m2_dir = proj_root / "T10C2D2US1"
+        m3_dir = proj_root / "T10C2F9JP1"
+        for d, code in [(m1_dir, "T10C172US1"), (m2_dir, "T10C2D2US1"), (m3_dir, "T10C2F9JP1")]:
+            d.mkdir(parents=True)
+            save_machine_project_state(
+                d,
+                {"machine_code": code, "model_name": "LEO", "stage": "DMT", "step1_completed": True},
+            )
+            (d / "Son_mecha1.xlsm").write_bytes(b"dummy")
+
+        # System subfolder that should NOT be detected as a machine
+        (proj_root / "PLM").mkdir()
+        (proj_root / "PLM" / "test.xlsx").write_bytes(b"dummy")
+
+        # 2. Test detect_machine_subdirectories
+        sub_dirs = detect_machine_subdirectories(proj_root)
+        sub_names = [d.name for d in sub_dirs]
+        assert len(sub_dirs) == 3
+        assert "T10C172US1" in sub_names
+        assert "T10C2D2US1" in sub_names
+        assert "T10C2F9JP1" in sub_names
+        assert "PLM" not in sub_names
+
+        # 3. Test inspect_project_path on container
+        info = inspect_project_path(proj_root)
+        assert info.get("is_container") is True
+        assert info.get("model_name") == "LEO"
+        assert info.get("stage") == "DMT"
+        assert len(info.get("machines", [])) == 3
+
+        # 4. Test discover_existing_projects finds all 3 machines
+        discovered = discover_existing_projects(tmp_path, include_junk=False)
+        disc_codes = [p["machine_code"] for p in discovered]
+        assert "T10C172US1" in disc_codes
+        assert "T10C2D2US1" in disc_codes
+        assert "T10C2F9JP1" in disc_codes
+        assert "DMT_BOM" not in disc_codes  # Container itself must NOT be treated as a single machine
+
+        # 5. Test resume_project_from_folder populates ALL 3 machines and updates base_dir
+        view = LeaderWorkspaceView(base_dir=tmp_path / "old_nonexistent_base")
+        view.resume_project_from_folder(proj_root, target_step=1)
+
+        # Verify Table 1.2 has all 3 machines
+        assert view.step1_widget.machine_table.rowCount() == 3
+        table_codes = [
+            view.step1_widget.machine_table.item(r, 1).text()
+            for r in range(view.step1_widget.machine_table.rowCount())
+        ]
+        assert sorted(table_codes) == ["T10C172US1", "T10C2D2US1", "T10C2F9JP1"]
+
+        # Verify Model and Stage were restored
+        assert view.step1_widget.model_combo.currentText() == "LEO"
+        assert "DMT" in view.step1_widget.stage_combo.currentText()
+
+        # Verify base_dir was updated to the project parent path (LEO)
+        assert Path(view.step1_widget.edit_base_dir.text()).resolve() == (tmp_path / "LEO").resolve()
+
+        # Verify Step 2 sourcing table has all 3 machines
+        assert view.step2_widget.sourcing_table.rowCount() == 3
+
+
 
 

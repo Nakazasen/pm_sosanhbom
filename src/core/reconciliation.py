@@ -160,7 +160,15 @@ def _extract_plm_summary(plm_data: Any) -> pd.DataFrame:
 
     # Resolve part code column
     code_col = None
-    for candidate in ["item_id", "MÃ LINH KIỆN", "part_code", "Part Code", "Part Number"]:
+    for candidate in [
+        "item_id",
+        "Item Id",
+        "Item ID",
+        "MÃ LINH KIỆN",
+        "part_code",
+        "Part Code",
+        "Part Number",
+    ]:
         if candidate in df_plm.columns:
             code_col = candidate
             break
@@ -169,14 +177,14 @@ def _extract_plm_summary(plm_data: Any) -> pd.DataFrame:
 
     # Resolve quantity column
     qty_col = None
-    for candidate in ["quantity", "SỐ LƯỢNG", "qty", "plm_qty", "Quantity"]:
+    for candidate in ["quantity", "Quantity", "SỐ LƯỢNG", "qty", "plm_qty"]:
         if candidate in df_plm.columns:
             qty_col = candidate
             break
 
     # Resolve revision column
     rev_col = None
-    for candidate in ["revision", "Rev PLM", "rev", "item_rev", "Revision"]:
+    for candidate in ["revision", "Revision", "Rev PLM", "rev", "item_rev"]:
         if candidate in df_plm.columns:
             rev_col = candidate
             break
@@ -432,14 +440,28 @@ def detect_missing_parts(
         return df_plm
 
     # Resolve PLM part code column
-    plm_code_col = next((c for c in ["item_id", "MÃ LINH KIỆN", "part_code", "Part Code"] if c in df_plm.columns), None)
+    plm_code_col = next(
+        (
+            c
+            for c in ["item_id", "Item Id", "Item ID", "MÃ LINH KIỆN", "part_code", "Part Code"]
+            if c in df_plm.columns
+        ),
+        None,
+    )
     if plm_code_col is None:
         plm_code_col = df_plm.columns[0]
 
     # Resolve CTTT part code column
     cttt_codes: set[str] = set()
     if not df_cttt.empty:
-        cttt_code_col = next((c for c in ["MÃ LINH KIỆN", "part_code", "item_id", "Part Code"] if c in df_cttt.columns), None)
+        cttt_code_col = next(
+            (
+                c
+                for c in ["MÃ LINH KIỆN", "part_code", "item_id", "Item Id", "Part Code"]
+                if c in df_cttt.columns
+            ),
+            None,
+        )
         if cttt_code_col is None:
             cttt_code_col = df_cttt.columns[0]
         cttt_codes = set(df_cttt[cttt_code_col].apply(_clean_part_code))
@@ -447,16 +469,17 @@ def detect_missing_parts(
 
     # Optionally filter to leaf parts only
     filtered_plm = df_plm
-    if only_leaves and "has_children" in df_plm.columns:
+    has_child_col = next((c for c in ["has_children", "Has Children"] if c in df_plm.columns), None)
+    if only_leaves and has_child_col:
         # has_children can be boolean or string ('True'/'False')
-        is_leaf_mask = df_plm["has_children"].apply(
+        is_leaf_mask = df_plm[has_child_col].apply(
             lambda x: False if x in (True, 1, "True", "true", "1") else True
         )
         filtered_plm = df_plm[is_leaf_mask]
 
-    # Missing check
+    # Missing check (also ignore blank part code rows such as Level 0 header if empty)
     norm_plm_codes = filtered_plm[plm_code_col].apply(_clean_part_code)
-    missing_mask = ~norm_plm_codes.isin(cttt_codes)
+    missing_mask = (norm_plm_codes != "") & (~norm_plm_codes.isin(cttt_codes))
 
     return filtered_plm[missing_mask].copy()
 
@@ -498,8 +521,11 @@ def aggregate_cross_station(
         return pd.DataFrame(columns=standard_cols)
 
     # Resolve CTTT columns
-    code_col = next((c for c in ["MÃ LINH KIỆN", "part_code", "item_id", "Part Code"] if c in df_cttt.columns), None)
+    code_col = next((c for c in ["MÃ LINH KIỆN", "part_code", "item_id", "Item Id", "Part Code"] if c in df_cttt.columns), None)
     qty_col = next((c for c in ["SỐ LƯỢNG", "quantity", "qty", "cttt_qty"] if c in df_cttt.columns), None)
+    name_col = next((c for c in ["TÊN LINH KIỆN", "item_name", "part_name", "Part Name"] if c in df_cttt.columns), None)
+    pic_col = next((c for c in ["PHỤ TRÁCH", "phu_trach", "person_in_charge", "person", "Person"] if c in df_cttt.columns), None)
+    exp_col = next((c for c in ["Giải thích", "giai_thich", "explanation", "note"] if c in df_cttt.columns), None)
     if code_col is None:
         code_col = df_cttt.columns[0]
 
@@ -515,6 +541,23 @@ def aggregate_cross_station(
     grouped = df_cttt.groupby("_norm_code", as_index=False)["_clean_qty"].sum()
     grouped.rename(columns={"_norm_code": "MÃ LINH KIỆN", "_clean_qty": "CTTT_SUM_QTY"}, inplace=True)
 
+    # Collect part_name, person, explanation per part code
+    meta_map: dict[str, dict[str, str]] = {}
+    for code_val, grp_df in df_cttt.groupby("_norm_code"):
+        p_name = ""
+        if name_col and name_col in grp_df.columns:
+            names = [str(v).strip() for v in grp_df[name_col] if v is not None and pd.notna(v) and str(v).strip() and str(v).strip().lower() != "nan"]
+            p_name = names[0] if names else ""
+        p_person = ""
+        if pic_col and pic_col in grp_df.columns:
+            persons = list(dict.fromkeys(str(v).strip() for v in grp_df[pic_col] if v is not None and pd.notna(v) and str(v).strip() and str(v).strip().lower() != "nan"))
+            p_person = ", ".join(persons)
+        p_exp = ""
+        if exp_col and exp_col in grp_df.columns:
+            exps = list(dict.fromkeys(str(v).strip() for v in grp_df[exp_col] if v is not None and pd.notna(v) and str(v).strip() and str(v).strip().lower() != "nan"))
+            p_exp = "; ".join(exps)
+        meta_map[str(code_val)] = {"part_name": p_name, "person": p_person, "explanation": p_exp}
+
     # Process R3 totals
     r3_summary = _extract_r3_summary(df_r3)
     r3_summary.rename(columns={"r3_qty": "r3_total_qty"}, inplace=True)
@@ -529,11 +572,17 @@ def aggregate_cross_station(
     # If part not in R3, default part_code to MÃ LINH KIỆN and r3_total_qty to 0.0
     merged["part_code"] = merged["part_code"].fillna(merged["MÃ LINH KIỆN"])
     merged["r3_total_qty"] = pd.to_numeric(merged["r3_total_qty"], errors="coerce").fillna(0.0)
+    merged["cttt_total_qty"] = merged["CTTT_SUM_QTY"]
+    merged["diff_qty"] = merged["CTTT_SUM_QTY"] - merged["r3_total_qty"]
+    merged["part_name"] = merged["MÃ LINH KIỆN"].map(lambda c: meta_map.get(str(c), {}).get("part_name", ""))
+    merged["person"] = merged["MÃ LINH KIỆN"].map(lambda c: meta_map.get(str(c), {}).get("person", ""))
+    merged["explanation"] = merged["MÃ LINH KIỆN"].map(lambda c: meta_map.get(str(c), {}).get("explanation", ""))
 
     merged["STATUS"] = merged.apply(
         lambda r: "OK" if abs(r["CTTT_SUM_QTY"] - r["r3_total_qty"]) < tolerance else "NG",
         axis=1,
     )
+    merged["comp_r3_total"] = merged["STATUS"]
     # Convenience programmatic alias
     merged["status"] = merged["STATUS"]
     return merged
@@ -570,7 +619,7 @@ def migrate_annotations(
     # Determine key columns independently for new and old sheets
     new_key = key_column
     if new_key is None or new_key not in df_new_plm.columns:
-        for candidate in ["part_code", "item_id", "MÃ LINH KIỆN", "Part Code"]:
+        for candidate in ["part_code", "item_id", "Item Id", "Item ID", "MÃ LINH KIỆN", "Part Code"]:
             if candidate in df_new_plm.columns:
                 new_key = candidate
                 break
@@ -579,7 +628,7 @@ def migrate_annotations(
 
     old_key = key_column
     if old_key is None or old_key not in df_old_plm.columns:
-        for candidate in ["part_code", "item_id", "MÃ LINH KIỆN", "Part Code"]:
+        for candidate in ["part_code", "item_id", "Item Id", "Item ID", "MÃ LINH KIỆN", "Part Code"]:
             if candidate in df_old_plm.columns:
                 old_key = candidate
                 break

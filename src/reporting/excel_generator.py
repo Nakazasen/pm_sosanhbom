@@ -18,7 +18,10 @@ Applies exact conditional formatting and color vectors matching legacy VBA:
 from __future__ import annotations
 
 import datetime
+import io
 import logging
+import math
+import zipfile
 from pathlib import Path
 from typing import Any
 
@@ -32,6 +35,128 @@ from src.core.models import BOMNode, BOMTree
 from src.core.reconciliation import ReconciliationResult
 
 logger = logging.getLogger(__name__)
+
+
+def _safe_str(val: Any, default: str = "") -> str:
+    """Convert cell/dict value to clean string, treating None/NaN as default."""
+    if val is None:
+        return default
+    try:
+        if pd.isna(val):
+            return default
+    except Exception:
+        pass
+    s = str(val).strip()
+    if s.lower() == "nan":
+        return default
+    return s
+
+
+def _safe_float(val: Any, default: float = 0.0) -> float:
+    """Convert cell/dict value to float safely, treating None/NaN/invalid as default."""
+    if val is None:
+        return default
+    try:
+        if pd.isna(val):
+            return default
+    except Exception:
+        pass
+    if isinstance(val, str):
+        val = val.strip().replace(",", ".")
+        if not val:
+            return default
+    try:
+        f = float(val)
+        return f if math.isfinite(f) else default
+    except (ValueError, TypeError):
+        return default
+
+
+def _first_val(record: dict[str, Any], keys: list[str], default: Any = "") -> Any:
+    """Return the first non-None/non-NaN value from record matching keys."""
+    for k in keys:
+        if k in record:
+            v = record[k]
+            if v is None:
+                continue
+            try:
+                if pd.isna(v):
+                    continue
+            except Exception:
+                pass
+            return v
+    return default
+
+
+def _attach_vba_archive_if_available(wb: openpyxl.Workbook, dest_path: Path) -> None:
+    """Attach a minimal valid vba_archive from form_ssbom.xlsm / formnguoidung.xlsm when saving as .xlsm."""
+    if dest_path.suffix.lower() != ".xlsm":
+        return
+    if getattr(wb, "vba_archive", None) is not None:
+        return
+
+    candidates: list[Path] = []
+    if dest_path.exists():
+        candidates.append(dest_path)
+    candidates.extend([
+        Path("form_ssbom.xlsm"),
+        Path("formnguoidung.xlsm"),
+        dest_path.parent / "form_ssbom.xlsm",
+        dest_path.parent.parent / "form_ssbom.xlsm",
+        dest_path.parent.parent / "formnguoidung.xlsm",
+    ])
+    try:
+        from src.core.path_utils import get_app_base_dir
+        base = get_app_base_dir()
+        candidates.extend([base / "form_ssbom.xlsm", base / "formnguoidung.xlsm"])
+    except Exception:
+        pass
+
+    vba_entries = ["[Content_Types].xml", "_rels/.rels", "xl/workbook.xml", "xl/_rels/workbook.xml.rels", "xl/vbaProject.bin"]
+    for cand in candidates:
+        try:
+            if not cand.exists() or not cand.is_file():
+                continue
+            with zipfile.ZipFile(cand, "r") as zin:
+                names = set(zin.namelist())
+                if "xl/vbaProject.bin" not in names or "_rels/.rels" not in names:
+                    continue
+                buf = io.BytesIO()
+                with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zout:
+                    for item_name in vba_entries:
+                        if item_name in names:
+                            zout.writestr(item_name, zin.read(item_name))
+                buf.seek(0)
+                wb.vba_archive = zipfile.ZipFile(buf, "r")
+                return
+        except Exception:
+            continue
+
+
+def ensure_valid_xlsm_file(file_path: str | Path) -> None:
+    """Guarantee that a .xlsm file on disk has macroEnabled ContentType so Excel never blocks opening it."""
+    p = Path(file_path)
+    if p.suffix.lower() != ".xlsm" or not p.exists():
+        return
+    try:
+        xlsx_ct = b"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"
+        xlsm_ct = b"application/vnd.ms-excel.sheet.macroEnabled.main+xml"
+        with zipfile.ZipFile(p, "r") as zin:
+            if "[Content_Types].xml" not in zin.namelist():
+                return
+            ct_bytes = zin.read("[Content_Types].xml")
+            if xlsx_ct not in ct_bytes:
+                return
+            tmp_path = p.with_suffix(".xlsm.tmp_fix")
+            with zipfile.ZipFile(tmp_path, "w", zipfile.ZIP_DEFLATED) as zout:
+                for info in zin.infolist():
+                    data = zin.read(info.filename)
+                    if info.filename == "[Content_Types].xml":
+                        data = data.replace(xlsx_ct, xlsm_ct)
+                    zout.writestr(info, data)
+        tmp_path.replace(p)
+    except Exception as exc:
+        logger.warning("Could not normalize .xlsm Content_Types for %s: %s", p, exc)
 
 # Exact VBA Color Vector Constants
 COLOR_RED_BGR: int = 255          # VBA integer 255: RGB(255, 0, 0)
@@ -152,6 +277,7 @@ class ExcelReportGenerator:
 
         # Build Workbook
         wb = openpyxl.Workbook()
+        _attach_vba_archive_if_available(wb, dest_path)
 
         # Sheet 1: Tongket
         ws_tongket = wb.active
@@ -192,6 +318,7 @@ class ExcelReportGenerator:
         self._build_sheet_cttt_total(ws_total, df_totals=df_totals, df_cttt=df_cttt)
 
         wb.save(dest_path)
+        ensure_valid_xlsm_file(dest_path)
         logger.info("Successfully generated consolidated report at: %s", dest_path)
         return dest_path
 
@@ -633,7 +760,7 @@ class ExcelReportGenerator:
         missing_parts_set = set()
         if df_missing is not None and not df_missing.empty:
             for mr in df_missing.to_dict(orient="records"):
-                p = str(mr.get("part_code", mr.get("Item Id", ""))).strip().upper()
+                p = _safe_str(_first_val(mr, ["part_code", "item_id", "Item Id", "Item ID", "MÃ LINH KIỆN"])).upper()
                 if p:
                     missing_parts_set.add(p)
 
@@ -641,23 +768,28 @@ class ExcelReportGenerator:
 
         if not source_df.empty:
             for r in source_df.to_dict(orient="records"):
-                ws.cell(row=row, column=1, value=r.get("level", 1)).alignment = self.align_center
-                ws.cell(row=row, column=2, value=str(r.get("item_type", "Part")))
-                part_id = str(r.get("item_id", r.get("part_code", ""))).strip().upper()
+                lvl_raw = _first_val(r, ["level", "Level"], 1)
+                try:
+                    lvl_val = int(float(lvl_raw))
+                except (ValueError, TypeError):
+                    lvl_val = _safe_str(lvl_raw, "1")
+                ws.cell(row=row, column=1, value=lvl_val).alignment = self.align_center
+                ws.cell(row=row, column=2, value=_safe_str(_first_val(r, ["item_type", "Item Type"], "Part"), "Part"))
+                part_id = _safe_str(_first_val(r, ["item_id", "Item Id", "Item ID", "part_code", "MÃ LINH KIỆN"])).upper()
                 c_id = ws.cell(row=row, column=3, value=part_id)
-                ws.cell(row=row, column=4, value=str(r.get("has_children", "False"))).alignment = self.align_center
-                ws.cell(row=row, column=5, value=float(r.get("quantity", 1.0))).alignment = self.align_right
-                ws.cell(row=row, column=6, value=str(r.get("first_parts", "")))
-                ws.cell(row=row, column=7, value=str(r.get("second_bom_flag", "")))
-                ws.cell(row=row, column=8, value=str(r.get("occurrence_effectivities", "")))
-                ws.cell(row=row, column=9, value=str(r.get("item_revision_projects_list", "")))
-                ws.cell(row=row, column=10, value=str(r.get("item_name", "")))
-                ws.cell(row=row, column=11, value=str(r.get("notice_no", "")))
-                ws.cell(row=row, column=12, value=str(r.get("revision", ""))).alignment = self.align_center
-                ws.cell(row=row, column=13, value=str(r.get("item_rev_status", "")))
+                ws.cell(row=row, column=4, value=_safe_str(_first_val(r, ["has_children", "Has Children"], "False"), "False")).alignment = self.align_center
+                ws.cell(row=row, column=5, value=_safe_float(_first_val(r, ["quantity", "Quantity"], 1.0), 1.0)).alignment = self.align_right
+                ws.cell(row=row, column=6, value=_safe_str(_first_val(r, ["first_parts", "1st Parts"])))
+                ws.cell(row=row, column=7, value=_safe_str(_first_val(r, ["second_bom_flag", "2nd BOM Flag"])))
+                ws.cell(row=row, column=8, value=_safe_str(_first_val(r, ["occurrence_effectivities", "Occurrence Effectivities"])))
+                ws.cell(row=row, column=9, value=_safe_str(_first_val(r, ["item_revision_projects_list", "Item Revision Projects List", "Item Revision Project List"])))
+                ws.cell(row=row, column=10, value=_safe_str(_first_val(r, ["item_name", "Item Name", "part_name"])))
+                ws.cell(row=row, column=11, value=_safe_str(_first_val(r, ["notice_no", "Notice No"])))
+                ws.cell(row=row, column=12, value=_safe_str(_first_val(r, ["revision", "Revision"]))).alignment = self.align_center
+                ws.cell(row=row, column=13, value=_safe_str(_first_val(r, ["item_rev_status", "Item Rev Status"])))
 
                 # Reverse check value
-                is_missing = part_id in missing_parts_set or (df_plm.empty and df_missing is not None and not df_missing.empty)
+                is_missing = bool(part_id) and (part_id in missing_parts_set or (df_plm.empty and df_missing is not None and not df_missing.empty))
                 check_val = "#N/A (Thiếu CTTT)" if is_missing else "OK"
                 c_check = ws.cell(row=row, column=14, value=check_val)
                 c_check.alignment = self.align_center
@@ -707,15 +839,16 @@ class ExcelReportGenerator:
         row = 2
         if not df_r3.empty:
             for r in df_r3.to_dict(orient="records"):
-                ws.cell(row=row, column=1, value=r.get("level", r.get("Level", 1))).alignment = self.align_center
-                ws.cell(row=row, column=2, value=str(r.get("material", r.get("part_code", r.get("Component", "")))))
-                ws.cell(row=row, column=3, value=str(r.get("description", r.get("part_name", r.get("Object Description", "")))))
-                c_qty = ws.cell(row=row, column=4, value=float(r.get("quantity", r.get("Component Quantity", 0.0))))
+                lvl_raw = _first_val(r, ["level", "Level", "item_num"], 1)
+                ws.cell(row=row, column=1, value=_safe_str(lvl_raw, "1")).alignment = self.align_center
+                ws.cell(row=row, column=2, value=_safe_str(_first_val(r, ["material", "part_code", "Component", "Material"])))
+                ws.cell(row=row, column=3, value=_safe_str(_first_val(r, ["description", "part_name", "Object Description"])))
+                c_qty = ws.cell(row=row, column=4, value=_safe_float(_first_val(r, ["quantity", "Component Quantity", "r3_qty"], 0.0), 0.0))
                 c_qty.alignment = self.align_right
-                ws.cell(row=row, column=5, value=str(r.get("uom", r.get("Unit of Measure", "PC")))).alignment = self.align_center
-                ws.cell(row=row, column=6, value=str(r.get("revision", r.get("RevLev", "")))).alignment = self.align_center
-                ws.cell(row=row, column=7, value=str(r.get("valid_from", r.get("Valid From", "")))).alignment = self.align_center
-                ws.cell(row=row, column=8, value=str(r.get("valid_to", r.get("Valid To", "")))).alignment = self.align_center
+                ws.cell(row=row, column=5, value=_safe_str(_first_val(r, ["uom", "Unit of Measure"], "PC"), "PC")).alignment = self.align_center
+                ws.cell(row=row, column=6, value=_safe_str(_first_val(r, ["revision", "rev_r3", "RevLev", "Revision"]))).alignment = self.align_center
+                ws.cell(row=row, column=7, value=_safe_str(_first_val(r, ["valid_from", "Valid From"]))).alignment = self.align_center
+                ws.cell(row=row, column=8, value=_safe_str(_first_val(r, ["valid_to", "Valid To"]))).alignment = self.align_center
 
                 for c in range(1, 9):
                     ws.cell(row=row, column=c).border = self.border_thin
@@ -754,29 +887,33 @@ class ExcelReportGenerator:
         row = 2
         if not df_totals.empty:
             for r in df_totals.to_dict(orient="records"):
-                ws.cell(row=row, column=1, value=str(r.get("part_code", r.get("Row Labels", ""))))
+                p_code = _safe_str(_first_val(r, ["part_code", "MÃ LINH KIỆN", "Row Labels"]))
+                ws.cell(row=row, column=1, value=p_code)
 
-                c_cttt = ws.cell(row=row, column=2, value=float(r.get("cttt_total_qty", r.get("CTTT_TOTAL", 0.0))))
+                cttt_tot = _safe_float(_first_val(r, ["cttt_total_qty", "CTTT_SUM_QTY", "CTTT_TOTAL"], 0.0), 0.0)
+                c_cttt = ws.cell(row=row, column=2, value=cttt_tot)
                 c_cttt.alignment = self.align_right
 
-                c_r3 = ws.cell(row=row, column=3, value=float(r.get("r3_total_qty", r.get("R3_TOTAL", 0.0))))
+                r3_tot = _safe_float(_first_val(r, ["r3_total_qty", "R3_TOTAL"], 0.0), 0.0)
+                c_r3 = ws.cell(row=row, column=3, value=r3_tot)
                 c_r3.alignment = self.align_right
 
-                diff = float(r.get("diff_qty", r.get("DIFF", 0.0)))
+                diff_val = _first_val(r, ["diff_qty", "DIFF"], None)
+                diff = _safe_float(diff_val, cttt_tot - r3_tot) if diff_val is not None else (cttt_tot - r3_tot)
                 c_diff = ws.cell(row=row, column=4, value=diff)
                 c_diff.alignment = self.align_right
 
-                comp = str(r.get("comp_r3_total", r.get("STATUS", "OK"))).upper()
+                comp = _safe_str(_first_val(r, ["comp_r3_total", "STATUS", "status"], "OK"), "OK").upper()
                 c_comp = ws.cell(row=row, column=5, value=comp)
                 c_comp.alignment = self.align_center
 
-                status = str(r.get("STATUS", comp)).upper()
+                status = _safe_str(_first_val(r, ["STATUS", "status"], comp), comp).upper()
                 c_status = ws.cell(row=row, column=6, value=status)
                 c_status.alignment = self.align_center
 
-                ws.cell(row=row, column=7, value=str(r.get("explanation", "")))
-                ws.cell(row=row, column=8, value=str(r.get("part_name", "")))
-                ws.cell(row=row, column=9, value=str(r.get("person", "")))
+                ws.cell(row=row, column=7, value=_safe_str(_first_val(r, ["explanation", "Giải thích"])))
+                ws.cell(row=row, column=8, value=_safe_str(_first_val(r, ["part_name", "TÊN LINH KIỆN"])))
+                ws.cell(row=row, column=9, value=_safe_str(_first_val(r, ["person", "PHỤ TRÁCH"])))
 
                 for c in range(1, 10):
                     ws.cell(row=row, column=c).border = self.border_thin

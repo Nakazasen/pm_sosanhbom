@@ -568,7 +568,7 @@ class TestLeaderWizardStep3:
         step3.scan_submissions()
         assert step3.btn_consolidate.isEnabled() is True
 
-        success = step3.execute_consolidation()
+        success = step3.execute_consolidation(archive_files=True)
         assert success is True
         assert view.state.step3_completed is True
 
@@ -717,7 +717,7 @@ class TestLeaderWizardStep4:
         qapp: QApplication,
         tmp_path: Path,
     ) -> None:
-        """Tier 1 contains 18 check points; Tier 2 contains management confirmation."""
+        '''Tier 1 and Tier 2 match sheet Mail of tonghop_new12052026_ma1.xlsm and support expand/popup.'''
         view = LeaderWorkspaceView(base_dir=tmp_path)
         step4 = view.step4_widget
 
@@ -725,15 +725,24 @@ class TestLeaderWizardStep4:
 
         # Tier 1 Preview
         p1 = step4._build_tier1_preview()
-        assert "18 Điểm Kiểm Tra" in p1.subject
-        assert "CTTT!Q2 = 'OK'" in p1.html_body
-        for pt in CHECKLIST_18_POINTS[:3]:
-            assert pt in p1.html_body
+        assert "BOM" in p1.subject and "Virgo" in p1.subject
+        assert "Dear all," in p1.html_body
+        assert "18" in p1.html_body
+        assert "Link so s" in p1.html_body
 
         # Tier 2 Preview
         p2 = step4._build_tier2_preview()
-        assert "Báo cáo Hoàn tất Đối soát BOM" in p2.subject
-        assert "100% OK" in p2.html_body
+        assert "BOM" in p2.subject and "Virgo" in p2.subject
+        assert "Dear" in p2.html_body
+        assert "Link so s" in p2.html_body
+
+        # Expand / Collapse toggle
+        assert step4.toggle_mail_expand() is True
+        assert step4.comp_group.isHidden() is True
+        assert step4.jig_group.isHidden() is True
+        assert step4.toggle_mail_expand() is False
+        assert step4.comp_group.isHidden() is False
+        assert step4.jig_group.isHidden() is False
 
     def test_update_action_buttons_exist(
         self,

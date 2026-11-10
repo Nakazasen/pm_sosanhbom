@@ -245,17 +245,19 @@ class MemberRosterDialog(QDialog):
         self.known_models = self.dict_service.get_model_names()
         self.theme_mgr = get_theme_manager()
         self._selected_member: MemberRecord | None = None
+        self._dirty_records: dict[str, MemberRecord] = {}
+        self._is_rendering_table: bool = False
 
         self._init_ui()
         self._apply_theme_styles()
         self._is_compact = apply_smart_dialog_geometry(
             self,
-            ideal_w=1060,
-            ideal_h=640,
-            min_w=750,
-            min_h=400,
-            max_w_ratio=0.94,
-            max_h_ratio=0.86,
+            ideal_w=1080,
+            ideal_h=660,
+            min_w=780,
+            min_h=420,
+            max_w_ratio=0.95,
+            max_h_ratio=0.88,
             margin_bottom=20,
         )
         self._load_roster_data()

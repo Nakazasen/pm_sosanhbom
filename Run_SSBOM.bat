@@ -1,4 +1,4 @@
 @echo off
 cd /d "%~dp0"
-call "Khoi_Dong_SSBOM.bat" %*
+call "Mo_SSBOM_Moi_Nhat.bat" %*
 
