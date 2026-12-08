@@ -1,11 +1,11 @@
-"""Dual-Distribution Packaging & LAN Auto-Update Builder for SSBOM Manager.
+"""Dual-Distribution Packaging & LAN Delta Auto-Update Builder for SSBOM Manager.
 
-Strictly follows the packaging & update standard from:
-D:\\Sandbox\\pm_sosanhbom\\huongdansetup_autoupdate.md
-
-Produces:
-1. Inno Setup installer: SSBOM_Manager_Setup_<version>.exe
-2. Deterministic LAN update package: SSBOM_Manager-<version>.mpupdate + latest.json
+Strictly follows D:\\Sandbox\\pm_sosanhbom\\huongdansetup_autoupdate.md and TIER 3 Rules:
+1. Unpacked PyInstaller build (noarchive=True) for individual .pyc CAS blobs.
+2. Pre-packaging isolated --health-check on SSBOM_Portable.exe and SSBOM_Launcher.exe.
+3. Differential .mpdelta packages against recent installed versions + full .mpupdate fallback + latest.json.
+4. Inno Setup 6 Windows installer: SSBOM_Manager_Setup_<version>.exe.
+5. Atomic .part publish + SHA-256 read-back verification to LAN.
 """
 
 from __future__ import annotations
@@ -15,13 +15,15 @@ import hashlib
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 logging.basicConfig(
     level=logging.INFO,
@@ -30,12 +32,13 @@ logging.basicConfig(
 logger = logging.getLogger("package_app")
 
 APP_NAME = "SSBOM_Manager"
-APP_VERSION = "1.1.6"
+APP_VERSION = "1.2.7"
 DEFAULT_MIN_APP_VERSION = "1.0.0"
 
-# Verified Inno Setup compiler search locations
 KNOWN_ISCC_PATHS = [
     Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "Inno Setup 6" / "ISCC.exe",
+    Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "Antigravity IDE" / "resources" / "app" / "node_modules" / "innosetup" / "bin" / "ISCC.exe",
+    Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "Antigravity" / "resources" / "app" / "node_modules" / "innosetup" / "bin" / "ISCC.exe",
     Path(r"C:\Users\Admin\AppData\Local\Programs\Inno Setup 6\ISCC.exe"),
     Path(r"C:\Program Files (x86)\Inno Setup 6\ISCC.exe"),
     Path(r"C:\Program Files\Inno Setup 6\ISCC.exe"),
@@ -51,12 +54,21 @@ def compute_sha256(file_path: Path) -> str:
     return hasher.hexdigest().lower()
 
 
+def _parse_ver_tuple(v_str: str) -> Tuple[int, ...]:
+    clean = re.sub(r"[^\d.]", "", (v_str or "").strip())
+    if not clean:
+        return (0,)
+    try:
+        return tuple(int(p) for p in clean.split(".") if p)
+    except ValueError:
+        return (0,)
+
+
 def find_iscc_compiler() -> Optional[Path]:
     """Find Inno Setup compiler executable on the host system."""
     for iscc in KNOWN_ISCC_PATHS:
         if iscc.is_file():
             return iscc
-    # Check system PATH
     found = shutil.which("ISCC.exe") or shutil.which("iscc")
     if found:
         return Path(found)
@@ -64,13 +76,12 @@ def find_iscc_compiler() -> Optional[Path]:
 
 
 class PackageBuilder:
-    """Builds Inno Setup staging directory, launcher, and deterministic .mpupdate package."""
+    """Builds Inno Setup staging directory, launcher, and deterministic .mpupdate/.mpdelta packages."""
 
     def __init__(self, root_dir: Path, version: Optional[str] = None) -> None:
         self.root_dir = root_dir.resolve()
         self.release_json_path = self.root_dir / "release.json"
 
-        # Determine version and release notes from release.json if not specified
         self.notes = ""
         self.version = version or APP_VERSION
         if self.release_json_path.is_file():
@@ -87,6 +98,7 @@ class PackageBuilder:
         self.release_artifacts_dir = self.root_dir / "release_artifacts"
         self.release_update_dir = self.root_dir / "release_update"
         self.apps_dir = self.root_dir / "apps" / self.version
+        self._last_deltas_map: Dict[str, Any] = {}
 
     def validate_clean_settings_template(self) -> None:
         """Fail-closed check ensuring config/settings.json contains no developer/pytest temp paths before packaging."""
@@ -155,8 +167,8 @@ class PackageBuilder:
         return launcher_exe
 
     def build_portable_executable(self) -> Path:
-        """Build standalone onedir SSBOM_Portable distribution via PyInstaller."""
-        logger.info("Building standalone onedir SSBOM_Portable via PyInstaller...")
+        """Build standalone unpacked (noarchive=True) onedir SSBOM_Portable distribution."""
+        logger.info("Building standalone unpacked onedir SSBOM_Portable via PyInstaller...")
         spec_path = self.root_dir / "pm_sosanhbom.spec"
         cmd = [
             sys.executable,
@@ -182,7 +194,6 @@ class PackageBuilder:
         """Assemble standalone onedir portable application payload into apps/<version>/."""
         logger.info("Assembling standalone onedir app bundle into %s...", self.apps_dir)
 
-        # Clear apps/<version>/
         if self.apps_dir.exists():
             shutil.rmtree(self.apps_dir)
         self.apps_dir.mkdir(parents=True, exist_ok=True)
@@ -191,7 +202,6 @@ class PackageBuilder:
         if not (dist_app / "SSBOM_Portable.exe").is_file():
             dist_app = self.build_portable_executable()
 
-        # Copy all files and folders from dist/SSBOM_Portable/ to apps/<version>/
         for item in dist_app.iterdir():
             dest = self.apps_dir / item.name
             if item.is_dir():
@@ -199,19 +209,22 @@ class PackageBuilder:
             else:
                 shutil.copy2(item, dest)
 
-        # Copy release.json into apps/<version>/ if not present
         if self.release_json_path.is_file():
             shutil.copy2(self.release_json_path, self.apps_dir / "release.json")
 
-        # Create manifest.json with sha256 of all files
+        update_src = self.root_dir / "update_sources.default.json"
+        if update_src.is_file():
+            shutil.copy2(update_src, self.apps_dir / "update_sources.default.json")
+
         manifest_files: Dict[str, Any] = {}
-        for p in self.apps_dir.rglob("*"):
-            if p.is_file() and p.name != "manifest.json":
+        for p in sorted(self.apps_dir.rglob("*")):
+            if p.is_file():
                 rel_path = p.relative_to(self.apps_dir).as_posix()
-                manifest_files[rel_path] = {
-                    "sha256": compute_sha256(p),
-                    "size": p.stat().st_size,
-                }
+                if rel_path != "manifest.json":
+                    manifest_files[rel_path] = {
+                        "sha256": compute_sha256(p),
+                        "size": p.stat().st_size,
+                    }
 
         manifest_data = {
             "schema": 1,
@@ -232,7 +245,6 @@ class PackageBuilder:
 
         manifest_sha = compute_sha256(manifest_path)
 
-        # Create/Update current.json pointer at root
         current_data = {
             "active_version": self.version,
             "entrypoint": f"apps/{self.version}/SSBOM_Portable.exe",
@@ -242,14 +254,135 @@ class PackageBuilder:
         with open(self.root_dir / "current.json", "w", encoding="utf-8") as fp:
             json.dump(current_data, fp, indent=2)
 
-        logger.info("Created current.json with manifest SHA256: %s", manifest_sha)
+        logger.info(
+            "Assembled %d files into %s (manifest SHA256: %s)",
+            len(manifest_files),
+            self.apps_dir,
+            manifest_sha,
+        )
+
+    def run_pre_package_health_check(self) -> None:
+        """Execute isolated --health-check on assembled bundle via portable exe and launcher."""
+        portable_exe = self.apps_dir / "SSBOM_Portable.exe"
+        launcher_exe = self.root_dir / "SSBOM_Launcher.exe"
+        if not portable_exe.is_file():
+            raise FileNotFoundError(f"Portable executable missing for health-check: {portable_exe}")
+
+        with tempfile.TemporaryDirectory() as tmp_appdata:
+            child_env = {
+                **os.environ,
+                "LOCALAPPDATA": tmp_appdata,
+                "PYTHONIOENCODING": "utf-8",
+            }
+            for label, cmd in (
+                ("SSBOM_Portable", [str(portable_exe), "--health-check"]),
+                (
+                    "SSBOM_Launcher",
+                    [str(launcher_exe), "--health-check"]
+                    if launcher_exe.is_file()
+                    else [sys.executable, str(self.root_dir / "scripts" / "update_launcher.py"), "--health-check"],
+                ),
+            ):
+                logger.info("Running pre-package health-check (%s): %s", label, " ".join(cmd))
+                res = subprocess.run(
+                    cmd,
+                    cwd=str(self.root_dir),
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    env=child_env,
+                    timeout=60,
+                )
+                if res.returncode != 0:
+                    raise RuntimeError(
+                        f"Pre-package health-check failed for {label} (code={res.returncode}): "
+                        f"{(res.stderr or res.stdout or '').strip()}"
+                    )
+                logger.info("%s health-check passed: %s", label, (res.stdout or "").strip())
+
+    def create_mpdelta_package(
+        self,
+        base_version: str,
+        base_apps_dir: Optional[Path] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Create deterministic .mpdelta differential package from base_version -> self.version."""
+        src_base_dir = Path(base_apps_dir or (self.root_dir / "apps" / base_version)).resolve()
+        base_manifest_path = src_base_dir / "manifest.json"
+        target_manifest_path = self.apps_dir / "manifest.json"
+        if not base_manifest_path.is_file() or not target_manifest_path.is_file():
+            logger.warning("Skipping delta from %s: manifest.json missing.", base_version)
+            return None
+
+        base_manifest = json.loads(base_manifest_path.read_text(encoding="utf-8"))
+        target_manifest = json.loads(target_manifest_path.read_text(encoding="utf-8"))
+        base_files: Dict[str, Any] = base_manifest.get("files") or {}
+        target_files: Dict[str, Any] = target_manifest.get("files") or {}
+
+        delta_files: List[str] = []
+        unchanged_files: List[str] = []
+        for rel_path, t_meta in sorted(target_files.items()):
+            b_meta = base_files.get(rel_path)
+            if (
+                isinstance(b_meta, dict)
+                and b_meta.get("sha256") == t_meta.get("sha256")
+                and b_meta.get("size") == t_meta.get("size")
+            ):
+                unchanged_files.append(rel_path)
+            else:
+                delta_files.append(rel_path)
+
+        delta_filename = f"{APP_NAME}-{base_version}_to_{self.version}.mpdelta"
+        delta_path = self.release_update_dir / delta_filename
+        delta_meta = {
+            "schema": 1,
+            "package_type": "delta",
+            "base_version": base_version,
+            "target_version": self.version,
+            "delta_files": delta_files,
+            "unchanged_file_count": len(unchanged_files),
+            "created_at": datetime.now(timezone.utc).isoformat() + "Z",
+        }
+
+        logger.info(
+            "Creating Delta package %s (%d changed/new files, %d unchanged reused)...",
+            delta_filename,
+            len(delta_files),
+            len(unchanged_files),
+        )
+        with zipfile.ZipFile(delta_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.write(target_manifest_path, arcname="manifest.json")
+            zf.writestr("delta_meta.json", json.dumps(delta_meta, ensure_ascii=False, indent=2))
+            for rel_path in delta_files:
+                zf.write(self.apps_dir / rel_path, arcname=rel_path)
+
+        delta_sha = compute_sha256(delta_path)
+        delta_size = delta_path.stat().st_size
+        logger.info(
+            "Built Delta package %s: %.2f MB (SHA256: %s)",
+            delta_filename,
+            delta_size / (1024 * 1024),
+            delta_sha,
+        )
+        return {
+            "base_version": base_version,
+            "package": delta_filename,
+            "package_name": delta_filename,
+            "sha256": delta_sha,
+            "package_sha256": delta_sha,
+            "size": delta_size,
+            "package_size": delta_size,
+            "changed_files": len(delta_files),
+        }
 
     def create_mpupdate_package(
         self,
         min_app_version: str = DEFAULT_MIN_APP_VERSION,
         release_notes: str = "Bản phát hành chính thức hệ thống So Sánh BOM tự động (TC14 & SAP R3).",
+        delta_from_versions: Optional[List[str]] = None,
     ) -> Path:
-        """Create deterministic .mpupdate zip package for LAN auto-update."""
+        """Create deterministic .mpupdate full archive + recent .mpdelta archives + latest.json."""
+        notes_trimmed = (release_notes or self.notes or "")[:2000]
         mpupdate_filename = f"{APP_NAME}-{self.version}.mpupdate"
         mpupdate_path = self.release_update_dir / mpupdate_filename
 
@@ -263,8 +396,31 @@ class PackageBuilder:
         package_sha256 = compute_sha256(mpupdate_path)
         package_size = mpupdate_path.stat().st_size
 
-        # Create latest.json catalog
-        latest_data = {
+        # Build .mpdelta packages against up to 3 most recent prior versions (+ explicit --delta-from)
+        discovered_priors: List[str] = []
+        apps_parent = self.root_dir / "apps"
+        t_curr = _parse_ver_tuple(self.version)
+        if apps_parent.is_dir():
+            for sub in apps_parent.iterdir():
+                if sub.is_dir() and sub.name != self.version and (sub / "manifest.json").is_file():
+                    t_prev = _parse_ver_tuple(sub.name)
+                    if t_prev < t_curr:
+                        discovered_priors.append(sub.name)
+        discovered_priors.sort(key=_parse_ver_tuple, reverse=True)
+
+        candidate_bases: List[str] = list(delta_from_versions or [])
+        for prior_ver in discovered_priors[:3]:
+            if prior_ver not in candidate_bases:
+                candidate_bases.append(prior_ver)
+
+        deltas_map: Dict[str, Any] = {}
+        for base_v in candidate_bases:
+            d_info = self.create_mpdelta_package(base_version=base_v)
+            if d_info:
+                deltas_map[base_v] = d_info
+        self._last_deltas_map = deltas_map
+
+        latest_data: Dict[str, Any] = {
             "schema": 1,
             "channel": "stable",
             "policy": "HASH_ONLY_LAN",
@@ -278,17 +434,22 @@ class PackageBuilder:
             "published_at": datetime.now(timezone.utc).isoformat() + "Z",
             "min_app_version": min_app_version,
             "min_launcher_version": "1.0.0",
-            "notes": release_notes,
-            "release_notes": release_notes,
+            "notes": notes_trimmed,
+            "release_notes": notes_trimmed,
+            "deltas": deltas_map,
         }
 
         latest_json_path = self.release_update_dir / "latest.json"
         tmp_latest = self.release_update_dir / "latest.json.tmp"
         with open(tmp_latest, "w", encoding="utf-8") as fp:
-            json.dump(latest_data, fp, indent=2)
+            json.dump(latest_data, fp, ensure_ascii=False, indent=2)
         tmp_latest.replace(latest_json_path)
 
-        logger.info("Published latest.json atomically with SHA256: %s", package_sha256)
+        logger.info(
+            "Published latest.json atomically (SHA256=%s, deltas=%d)",
+            package_sha256,
+            len(deltas_map),
+        )
         return mpupdate_path
 
     def compile_inno_setup(self) -> Path:
@@ -322,6 +483,20 @@ class PackageBuilder:
         )
         return setup_exe
 
+    @staticmethod
+    def _atomic_copy_verified(src_file: Path, dest_dir: Path) -> Tuple[str, int]:
+        """Copy file to dest_dir/<name>.part, verify SHA-256 & size, then atomically rename."""
+        local_sha = compute_sha256(src_file)
+        local_size = src_file.stat().st_size
+        part_target = dest_dir / f"{src_file.name}.part"
+        shutil.copy2(src_file, part_target)
+        if compute_sha256(part_target) != local_sha or part_target.stat().st_size != local_size:
+            part_target.unlink(missing_ok=True)
+            raise RuntimeError(f"Integrity check failed while copying {src_file.name} to {dest_dir}")
+        final_target = dest_dir / src_file.name
+        part_target.replace(final_target)
+        return local_sha, local_size
+
     def publish_to_lan(
         self,
         publish_dir_str: str,
@@ -329,45 +504,43 @@ class PackageBuilder:
         release_notes: str,
         min_app_version: str = DEFAULT_MIN_APP_VERSION,
         setup_dir_str: Optional[str] = None,
+        deltas_map: Optional[Dict[str, Any]] = None,
     ) -> None:
-        """Publish update package and catalog atomically to LAN folder, and optional Setup installer.
-        
-        Quy trình chuẩn HASH_ONLY_LAN:
-        1. Copy local package tới <package>.part trong publish directory.
-        2. So SHA-256 của .part và local package.
-        3. Rename atomically .part thành .mpupdate.
-        4. Tạo catalog latest.json.part.
-        5. Rename atomically thành latest.json sau cùng.
-        6. Nếu setup_dir_str được truyền: copy Setup installer và tài liệu HDSD.
-        """
+        """Publish .mpdelta + .mpupdate + latest.json atomically to LAN folder, and optional Setup."""
         dest_dir = Path(publish_dir_str).resolve()
         dest_dir.mkdir(parents=True, exist_ok=True)
 
-        local_sha256 = compute_sha256(mpupdate_path)
-        local_size = mpupdate_path.stat().st_size
+        notes_trimmed = (release_notes or self.notes or "")[:2000]
+        eff_deltas: Dict[str, Any] = dict(deltas_map if deltas_map is not None else self._last_deltas_map)
+
+        # Fallback: load deltas metadata from local latest.json if caller did not pass them
+        if not eff_deltas:
+            local_latest = self.release_update_dir / "latest.json"
+            if local_latest.is_file():
+                try:
+                    loaded = json.loads(local_latest.read_text(encoding="utf-8"))
+                    if loaded.get("version") == self.version and isinstance(loaded.get("deltas"), dict):
+                        eff_deltas = loaded["deltas"]
+                except Exception:
+                    pass
+
+        # Step 1: Publish all .mpdelta files atomically BEFORE latest.json
+        for base_v, d_info in list(eff_deltas.items()):
+            d_pkg_name = str(d_info.get("package") or "")
+            local_delta = mpupdate_path.parent / d_pkg_name
+            if local_delta.is_file():
+                self._atomic_copy_verified(local_delta, dest_dir)
+                logger.info("Atomically promoted delta %s on LAN.", d_pkg_name)
+            else:
+                logger.warning("Local delta file missing for %s; omitting from LAN catalog.", base_v)
+                eff_deltas.pop(base_v, None)
+
+        # Step 2: Publish full .mpupdate atomically BEFORE latest.json
+        local_sha256, local_size = self._atomic_copy_verified(mpupdate_path, dest_dir)
         pkg_name = mpupdate_path.name
-
-        logger.info("Publishing update package %s to LAN directory: %s...", pkg_name, dest_dir)
-
-        # Step 1: Copy to .part
-        part_target = dest_dir / f"{pkg_name}.part"
-        shutil.copy2(mpupdate_path, part_target)
-
-        # Step 2: Verify SHA-256 and size
-        part_sha256 = compute_sha256(part_target)
-        part_size = part_target.stat().st_size
-        if part_sha256 != local_sha256 or part_size != local_size:
-            part_target.unlink(missing_ok=True)
-            raise RuntimeError(
-                f"Integrity check failed while copying package to LAN! Hash or size mismatch."
-            )
-
-        # Step 3: Atomic rename .part -> final .mpupdate
-        final_mpupdate = dest_dir / pkg_name
-        part_target.replace(final_mpupdate)
         logger.info("Atomically promoted %s on LAN.", pkg_name)
 
-        # Step 4: Write latest.json.part
+        # Step 3: Write latest.json.part and rename atomically LAST
         catalog_data = {
             "schema": 1,
             "channel": "stable",
@@ -382,20 +555,18 @@ class PackageBuilder:
             "published_at": datetime.now(timezone.utc).isoformat() + "Z",
             "min_app_version": min_app_version,
             "min_launcher_version": "1.0.0",
-            "notes": release_notes,
-            "release_notes": release_notes,
+            "notes": notes_trimmed,
+            "release_notes": notes_trimmed,
+            "deltas": eff_deltas,
         }
 
         catalog_part = dest_dir / "latest.json.part"
         with open(catalog_part, "w", encoding="utf-8") as fp:
-            json.dump(catalog_data, fp, indent=2)
+            json.dump(catalog_data, fp, ensure_ascii=False, indent=2)
+        catalog_part.replace(dest_dir / "latest.json")
+        logger.info("Atomically published latest.json catalog to LAN (deltas=%d)!", len(eff_deltas))
 
-        # Step 5: Atomic rename latest.json.part -> latest.json
-        final_catalog = dest_dir / "latest.json"
-        catalog_part.replace(final_catalog)
-        logger.info("Atomically published latest.json catalog to LAN!")
-
-        # Step 6: Publish Inno Setup installer & User Manual if setup_dir_str specified
+        # Step 4: Publish Inno Setup installer & archive superseded setups on LAN base directory
         if setup_dir_str:
             setup_dir = Path(setup_dir_str).resolve()
             setup_dir.mkdir(parents=True, exist_ok=True)
@@ -404,11 +575,10 @@ class PackageBuilder:
             setup_name = f"SSBOM_Manager_Setup_{self.version}.exe"
             local_setup = self.release_artifacts_dir / setup_name
             if local_setup.is_file():
-                logger.info("Publishing Inno Setup installer %s to LAN: %s...", setup_name, setup_dir)
-                shutil.copy2(local_setup, setup_dir / setup_name)
-                logger.info("Successfully copied %s to LAN base directory.", setup_name)
+                logger.info("Publishing Inno Setup installer %s atomically to LAN: %s...", setup_name, setup_dir)
+                local_setup_sha, _ = self._atomic_copy_verified(local_setup, setup_dir)
+                logger.info("Atomically published %s to LAN (SHA256: %s).", setup_name, local_setup_sha)
 
-            # Move older setup installers and .bak files into setup_dir / "old"
             for item in setup_dir.iterdir():
                 if not item.is_file():
                     continue
@@ -424,7 +594,6 @@ class PackageBuilder:
                     except Exception as exc:
                         logger.warning("Could not archive %s to old/: %s", item.name, exc)
 
-            # Copy User Manual files (VI / JA / ZH / HTML)
             for guide_name in (
                 "HUONG_DAN_SU_DUNG.html",
                 "HUONG_DAN_SU_DUNG.md",
@@ -434,22 +603,19 @@ class PackageBuilder:
                 guide_file = self.root_dir / "docs" / guide_name
                 if guide_file.is_file():
                     shutil.copy2(guide_file, setup_dir / guide_name)
-                    logger.info("Published %s to LAN.", guide_name)
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Package SSBOM Manager and build LAN updates.")
+    parser = argparse.ArgumentParser(description="Package SSBOM Manager and build LAN delta updates.")
     parser.add_argument("--version", help="Override build version (default from release.json)")
-    parser.add_argument("--build-update", action="store_true", help="Build .mpupdate LAN package")
+    parser.add_argument("--skip-build", action="store_true", help="Skip PyInstaller build and reuse apps/<ver>")
+    parser.add_argument("--build-update", action="store_true", help="Build .mpupdate & .mpdelta LAN packages")
     parser.add_argument("--compile-installer", action="store_true", help="Compile Inno Setup installer")
     parser.add_argument("--publish-dir", help="Publish atomically to specified LAN release_update folder")
     parser.add_argument("--setup-dir", help="Publish Inno Setup installer and User Guide to LAN base folder")
+    parser.add_argument("--delta-from", action="append", default=[], help="Explicit base version(s) in apps/ for .mpdelta")
     parser.add_argument("--min-app-version", default=DEFAULT_MIN_APP_VERSION, help="Minimum compatible app version")
-    parser.add_argument(
-        "--release-notes",
-        default=None,
-        help="Release notes text (max 2000 chars)",
-    )
+    parser.add_argument("--release-notes", default=None, help="Release notes text (max 2000 chars)")
 
     args = parser.parse_args()
     root = Path(__file__).resolve().parent.parent
@@ -459,21 +625,21 @@ def main() -> None:
 
     rel_notes = args.release_notes or builder.notes or "Bản phát hành chính thức hệ thống So Sánh BOM tự động (TC14 & SAP R3)."
 
-    # Always ensure launcher and bundle are assembled
-    builder.build_launcher_executable()
-    builder.build_portable_executable()
-    builder.assemble_app_bundle()
+    if not args.skip_build:
+        builder.build_launcher_executable()
+        builder.build_portable_executable()
+        builder.assemble_app_bundle()
 
-    # Build update package if requested or by default
+    builder.run_pre_package_health_check()
+
     mpupdate_path = builder.create_mpupdate_package(
         min_app_version=args.min_app_version,
         release_notes=rel_notes,
+        delta_from_versions=args.delta_from,
     )
 
-    # Inno Setup compilation
     builder.compile_inno_setup()
 
-    # Publish to LAN if requested
     if args.publish_dir or args.setup_dir:
         builder.publish_to_lan(
             publish_dir_str=args.publish_dir or str(builder.release_update_dir),
@@ -481,20 +647,23 @@ def main() -> None:
             release_notes=rel_notes,
             min_app_version=args.min_app_version,
             setup_dir_str=args.setup_dir,
+            deltas_map=builder._last_deltas_map,
         )
 
     print("\n=======================================================")
-    print("[OK] SSBOM Dual-Distribution Packaging Completed!")
-    print(f"[OK] App Version:       {builder.version}")
-    print(f"[OK] Portable Bundle:   {builder.apps_dir}")
+    print("[OK] SSBOM Dual-Distribution & Delta Packaging Completed!")
+    print(f"[OK] App Version:         {builder.version}")
+    print(f"[OK] Portable Bundle:     {builder.apps_dir}")
     print(f"[OK] Launcher Executable: {builder.root_dir / 'SSBOM_Launcher.exe'}")
-    print(f"[OK] Inno Setup Output: {builder.release_artifacts_dir / f'SSBOM_Manager_Setup_{builder.version}.exe'}")
-    print(f"[OK] LAN Update Package: {mpupdate_path}")
-    print(f"[OK] Update Catalog:    {builder.release_update_dir / 'latest.json'}")
+    print(f"[OK] Inno Setup Output:   {builder.release_artifacts_dir / f'SSBOM_Manager_Setup_{builder.version}.exe'}")
+    print(f"[OK] LAN Update Package:  {mpupdate_path}")
+    for base_v, d_info in builder._last_deltas_map.items():
+        print(f"[OK] Delta Update ({base_v}): {d_info['package']} ({d_info['size']:,} bytes, {d_info['changed_files']} files)")
+    print(f"[OK] Update Catalog:      {builder.release_update_dir / 'latest.json'}")
     if args.publish_dir:
-        print(f"[OK] Published Update:  {args.publish_dir}")
+        print(f"[OK] Published Update:    {args.publish_dir}")
     if args.setup_dir:
-        print(f"[OK] Published Setup:   {args.setup_dir}")
+        print(f"[OK] Published Setup:     {args.setup_dir}")
     print("=======================================================\n")
 
 

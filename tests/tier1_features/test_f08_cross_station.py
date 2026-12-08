@@ -94,3 +94,52 @@ class TestF08CrossStation:
         totals = aggregate_cross_station(cttt, r3)
         assert totals.iloc[0]["CTTT_SUM_QTY"] == 1.0
         assert totals.iloc[0]["STATUS"] == "OK"
+
+    def test_f08_three_way_plm_sumif_and_or_discrepancy_logic(self) -> None:
+        """Test 6: Reconcile cross-station CTTT totals against BOTH R3 and active PLM totals."""
+        cttt = pd.DataFrame([
+            # Part A: CTTT=5 (2+3), R3=5, PLM=5 (2+3) -> BOTH OK -> Check='OK'
+            {"MÃ LINH KIỆN": "302YJ00001", "SUB": "LSU", "SỐ LƯỢNG": 2.0, "TÊN LINH KIỆN": "SCREW A", "PHỤ TRÁCH": "Hai"},
+            {"MÃ LINH KIỆN": "302YJ00001", "SUB": "FUSER", "SỐ LƯỢNG": 3.0, "TÊN LINH KIỆN": "SCREW A", "PHỤ TRÁCH": "Son"},
+            # Part B: CTTT=4, R3=4 (OK), PLM=2 (NG) -> Check='NG'
+            {"MÃ LINH KIỆN": "302YJ00002", "SUB": "LSU", "SỐ LƯỢNG": 4.0, "TÊN LINH KIỆN": "BRACKET B", "PHỤ TRÁCH": "Hai"},
+            # Part C: CTTT=4, R3=3 (NG), PLM=4 (OK) -> Check='NG'
+            {"MÃ LINH KIỆN": "302YJ00003", "SUB": "FRAME", "SỐ LƯỢNG": 4.0, "TÊN LINH KIỆN": "GEAR C", "PHỤ TRÁCH": "Duy"},
+            # Part D: CTTT=2, R3=2 (OK), Missing in PLM (#N/A) -> Check='NG'
+            {"MÃ LINH KIỆN": "302YJ00004", "SUB": "ISU", "SỐ LƯỢNG": 2.0, "TÊN LINH KIỆN": "CLIP D", "PHỤ TRÁCH": "Nam"},
+        ])
+        r3 = pd.DataFrame([
+            {"part_code": "302YJ00001", "r3_total_qty": 5.0},
+            {"part_code": "302YJ00002", "r3_total_qty": 4.0},
+            {"part_code": "302YJ00003", "r3_total_qty": 3.0},
+            {"part_code": "302YJ00004", "r3_total_qty": 2.0},
+        ])
+        plm = pd.DataFrame([
+            {"item_id": "302YJ00001", "quantity": 2.0, "revision": "A"},
+            {"item_id": "302YJ00001", "quantity": 3.0, "revision": "A"},
+            {"item_id": "302YJ00002", "quantity": 1.0, "revision": "A"},
+            {"item_id": "302YJ00002", "quantity": 1.0, "revision": "A"},
+            {"item_id": "302YJ00003", "quantity": 4.0, "revision": "A"},
+        ])
+
+        totals = aggregate_cross_station(cttt, r3, plm_totals=plm).set_index("MÃ LINH KIỆN")
+
+        assert totals.loc["302YJ00001", "plm_total_qty"] == 5.0
+        assert totals.loc["302YJ00001", "comp_r3_total"] == "OK"
+        assert totals.loc["302YJ00001", "comp_plm_total"] == "OK"
+        assert totals.loc["302YJ00001", "Check"] == "OK"
+        assert totals.loc["302YJ00001", "STATUS"] == "OK"
+
+        assert totals.loc["302YJ00002", "plm_total_qty"] == 2.0
+        assert totals.loc["302YJ00002", "comp_r3_total"] == "OK"
+        assert totals.loc["302YJ00002", "comp_plm_total"] == "NG"
+        assert totals.loc["302YJ00002", "Check"] == "NG"
+        assert totals.loc["302YJ00002", "STATUS"] == "NG"
+
+        assert totals.loc["302YJ00003", "comp_r3_total"] == "NG"
+        assert totals.loc["302YJ00003", "comp_plm_total"] == "OK"
+        assert totals.loc["302YJ00003", "Check"] == "NG"
+
+        assert totals.loc["302YJ00004", "comp_r3_total"] == "OK"
+        assert totals.loc["302YJ00004", "comp_plm_total"] == "#N/A"
+        assert totals.loc["302YJ00004", "Check"] == "NG"

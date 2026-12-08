@@ -527,15 +527,25 @@ class TC2412AutomationClient:
                 ]
                 candidate_pool = matching_items if matching_items else visible_items
 
-                # Prioritize Revision or MBC_ over PBA-/RBA-
+                # Prioritize exact delimited Revision or MBC_ over PBA-/RBA-
                 chosen = None
                 if part_rev:
                     rev_clean = part_rev.strip().lower()
                     for it, t in candidate_pool:
-                        if rev_clean in t.lower():
+                        t_low = t.lower()
+                        if any(
+                            f"{sep}{rev_clean}" in t_low
+                            for sep in ("/", "-", ";", " ")
+                        ):
                             chosen = it
                             resolved_rev = part_rev
                             break
+                    if chosen is None:
+                        for it, t in candidate_pool:
+                            if rev_clean in t.lower():
+                                chosen = it
+                                resolved_rev = part_rev
+                                break
 
                 if chosen is None:
                     for it, t in candidate_pool:
@@ -1141,4 +1151,226 @@ class TC2412AutomationClient:
 
     def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
         self.close()
+
+
+_EXPAND_BELOW_PRIMARY_CSS = (
+    "[command-id='Awb0ExpandBelow'], "
+    "button[button-id='Awb0ExpandBelow'], "
+    "button.aw-commandId-Awb0ExpandBelow, "
+    ".aw-commandId-Awb0ExpandBelow, "
+    "li[data-locator*='ExpandBelow'], "
+    "button[data-locator*='ExpandBelow']"
+)
+_EXPAND_BELOW_POPUP_LEAF_CSS = (
+    "div.sw-popup li, div.sw-popup button, div.sw-popup [role='menuitem'], "
+    "div.aw-popup li, div.aw-popup button, div.aw-popup [role='menuitem'], "
+    "div.sw-popupContent li, div.sw-popupContent button, div.sw-popupContent [role='menuitem']"
+)
+
+
+def _select_occ_tree_root_row(driver: Any) -> bool:
+    """Best-effort selection of the root BOM row in Active Workspace `occTreeTable`."""
+    selectors = (
+        TC2412Selectors.ROOT_ROW[1],
+        "div.aw-splm-tableRow div.aw-splm-tableCellText, div.aw-splm-tableRow",
+    )
+    for css in selectors:
+        try:
+            rows = driver.find_elements(By.CSS_SELECTOR, css)
+        except Exception:
+            continue
+        for row_el in rows:
+            try:
+                if not row_el.is_displayed():
+                    continue
+                try:
+                    row_el.click()
+                except Exception:
+                    driver.execute_script("arguments[0].click();", row_el)
+                time.sleep(0.3)
+                return True
+            except StaleElementReferenceException:
+                continue
+            except Exception:
+                continue
+    return False
+
+
+def _find_visible_expand_below_item(driver: Any) -> Any | None:
+    """Locate a visible, enabled leaf command item for `Awb0ExpandBelow`."""
+    def _is_usable(el: Any) -> bool:
+        if not el.is_displayed():
+            return False
+        enabled_fn = getattr(el, "is_enabled", None)
+        if callable(enabled_fn) and not enabled_fn():
+            return False
+        aria_dis = (el.get_attribute("aria-disabled") or "").strip().lower()
+        if aria_dis == "true":
+            return False
+        return True
+
+    def _norm_text(raw: Any) -> str:
+        return " ".join(str(raw or "").strip().lower().split())
+
+    try:
+        primary_items = driver.find_elements(By.CSS_SELECTOR, _EXPAND_BELOW_PRIMARY_CSS)
+    except Exception:
+        primary_items = []
+    for el in primary_items:
+        try:
+            if not _is_usable(el):
+                continue
+            cid = (el.get_attribute("command-id") or "").strip().lower()
+            bid = (el.get_attribute("button-id") or "").strip().lower()
+            cls_attr = (el.get_attribute("class") or "").strip().lower()
+            dloc = (el.get_attribute("data-locator") or "").strip().lower()
+            txt = _norm_text(el.text)
+            if (
+                cid == "awb0expandbelow"
+                or bid == "awb0expandbelow"
+                or "aw-commandid-awb0expandbelow" in cls_attr
+                or "expandbelow" in dloc
+                or txt == "expand below"
+            ):
+                return el
+        except StaleElementReferenceException:
+            continue
+
+    try:
+        popup_items = driver.find_elements(By.CSS_SELECTOR, _EXPAND_BELOW_POPUP_LEAF_CSS)
+    except Exception:
+        popup_items = []
+    for el in popup_items:
+        try:
+            if not _is_usable(el):
+                continue
+            cid = (el.get_attribute("command-id") or "").strip().lower()
+            bid = (el.get_attribute("button-id") or "").strip().lower()
+            txt = _norm_text(el.text)
+            aria = _norm_text(el.get_attribute("aria-label"))
+            title = _norm_text(el.get_attribute("title"))
+            if (
+                cid == "awb0expandbelow"
+                or bid == "awb0expandbelow"
+                or txt == "expand below"
+                or aria == "expand below"
+                or title == "expand below"
+            ):
+                return el
+        except StaleElementReferenceException:
+            continue
+
+    return None
+
+
+def click_tc24_expand_below(
+    driver: Any,
+    wait: Any,
+    expand_wait_sec: float = 15.0,
+    max_attempts: int = 3,
+    poll_retries: int = 6,
+    poll_interval_sec: float = 0.5,
+    on_clicked: Optional[Callable[[], None]] = None,
+) -> bool:
+    """Select the root BOM row and reliably trigger `Awb0Expand` -> `Awb0ExpandBelow`.
+
+    Avoids broad container selectors (`div.sw-popup div`, `div.aw-widgets-cellListItem`),
+    enforces `is_displayed()` + `is_enabled()`, and retries opening the dropdown when the
+    Active Workspace popup renders asynchronously.
+
+    Returns:
+        True if `Expand Below` was successfully clicked, False otherwise.
+    """
+    attempts = max(1, max_attempts)
+    expand_btn_css = TC2412Selectors.EXPAND_TOOLBAR_BTN[1]
+
+    for attempt in range(1, attempts + 1):
+        _select_occ_tree_root_row(driver)
+
+        try:
+            exp_btn = wait.until(
+                EC.element_to_be_clickable((By.CSS_SELECTOR, expand_btn_css))
+            )
+        except Exception as exc:
+            logger.warning(
+                "TC24 Awb0Expand button wait failed on attempt %d/%d: %s",
+                attempt,
+                attempts,
+                exc,
+            )
+            if attempt < attempts:
+                time.sleep(0.5)
+            continue
+
+        try:
+            exp_btn.click()
+        except Exception:
+            try:
+                driver.execute_script("arguments[0].click();", exp_btn)
+            except Exception as click_exc:
+                logger.debug(
+                    "TC24 Awb0Expand click failed on attempt %d/%d: %s",
+                    attempt,
+                    attempts,
+                    click_exc,
+                )
+                if attempt < attempts:
+                    time.sleep(0.5)
+                continue
+
+        exp_below = None
+        for _poll in range(max(1, poll_retries)):
+            exp_below = _find_visible_expand_below_item(driver)
+            if exp_below is not None:
+                break
+            if poll_interval_sec > 0:
+                time.sleep(poll_interval_sec)
+
+        if exp_below is not None:
+            clicked_ok = False
+            try:
+                exp_below.click()
+                clicked_ok = True
+            except Exception:
+                try:
+                    driver.execute_script("arguments[0].click();", exp_below)
+                    clicked_ok = True
+                except Exception as below_exc:
+                    logger.debug(
+                        "TC24 Awb0ExpandBelow click became stale/failed on attempt %d/%d: %s",
+                        attempt,
+                        attempts,
+                        below_exc,
+                    )
+            if clicked_ok:
+                if on_clicked is not None:
+                    on_clicked()
+                if expand_wait_sec > 0:
+                    time.sleep(expand_wait_sec)
+                return True
+
+        logger.debug(
+            "TC24 Awb0ExpandBelow popup item not ready on attempt %d/%d; reopening menu.",
+            attempt,
+            attempts,
+        )
+        if attempt < attempts:
+            try:
+                active = driver.switch_to.active_element
+                if active is not None:
+                    active.send_keys(Keys.ESCAPE)
+            except Exception:
+                try:
+                    driver.execute_script("arguments[0].click();", exp_btn)
+                except Exception:
+                    pass
+            time.sleep(0.5)
+
+    logger.warning(
+        "TC24 Awb0ExpandBelow command could not be triggered after %d attempts; "
+        "continuing with RoundTripExport customXml filtering.",
+        attempts,
+    )
+    return False
+
 

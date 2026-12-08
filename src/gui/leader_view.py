@@ -20,7 +20,7 @@ import subprocess
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, Sequence
 
 from PyQt6.QtCore import QDate, QObject, QPoint, QSize, Qt, QThread, QTimer, pyqtSignal, pyqtSlot
 from PyQt6.QtGui import QColor, QFont, QIcon, QKeySequence, QShortcut
@@ -29,6 +29,7 @@ from PyQt6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
     QComboBox,
+    QCompleter,
     QDateEdit,
     QDialog,
     QFileDialog,
@@ -56,7 +57,24 @@ from PyQt6.QtWidgets import (
 
 from src.core.date_filter import DateFilter
 from src.core.model_pruner import ModelPruner
-from src.core.path_utils import get_app_base_dir, is_unc_path_accessible, safe_exists
+from src.core.path_utils import (
+    get_app_base_dir,
+    get_canonical_default_workspace_dir,
+    get_default_settings_path,
+    get_persisted_workspace_base_dir,
+    is_canonical_so_sanh_root,
+    is_incomplete_unc_path,
+    is_unc_path,
+    is_unc_path_accessible,
+    normalize_cross_factory_unc_path,
+    resolve_accessible_unc_path,
+    safe_dialog_start_dir,
+    safe_exists,
+    safe_is_dir,
+    safe_is_file,
+    save_persisted_workspace_base_dir,
+)
+from src.gui.async_scan import GenerationalScanController, should_run_async
 from src.core.reconciliation import ReconciliationEngine, ReconciliationResult
 from src.gui.styles import (
     apply_smart_dialog_geometry,
@@ -75,8 +93,22 @@ from src.reporting.excel_generator import (
     ExcelReportGenerator,
     ensure_valid_xlsm_file,
 )
+from src.reporting.form_ssbom_builder import (
+    DEFAULT_UNC_FORM_SSBOM_PATH,
+    FormSsbomBatchSession,
+    FormSsbomTemplateBuilder,
+    resolve_form_ssbom_template,
+)
 from src.reporting.outlook_mailer import EmailPreview, OutlookMailer
-from src.services.bom_workspace_router import BOMSyncSummary, BOMWorkspaceRouter, pick_latest_file
+from src.gui.bom_undo_dialog import BomSourceUndoDialog
+from src.services.bom_source_undo import UndoBatchResult, discover_undo_machine_dirs
+from src.services.bom_workspace_router import (
+    BOMSyncSummary,
+    BOMWorkspaceRouter,
+    SKIP_TRAVERSAL_DIRS,
+    extract_part_code_from_text,
+    pick_latest_file,
+)
 from src.services.machine_dict_service import MachineDictService, get_machine_dict_service
 from src.ui.i18n import get_date_display_format, get_i18n, sanitize_error_for_user, t
 
@@ -216,15 +248,43 @@ class MemberSubmissionStatus:
 
 
 def _get_default_leader_base_dir() -> Path:
-    unc_path = Path(
-        r"\\fstvn01\Data\10_Production Engineering Department(製造技術部)\02.製造技術課\PE Dept\4A. QUAN LY BOM-TDTK-BOM管理-設計変更\SO SANH PLM-CTTT-R3"
-    )
-    try:
-        if is_unc_path_accessible(unc_path, timeout=0.5) and safe_exists(unc_path):
-            return unc_path
-    except Exception:
-        pass
-    return get_app_base_dir()
+    """Return normalized canonical cross-factory workspace root without blocking on offline UNC."""
+    return get_canonical_default_workspace_dir()
+
+
+def _resolve_download_default_dir(
+    base_dir: Path,
+    model_name: str | None = None,
+    active_models: Sequence[str] | None = None,
+) -> Path:
+    """Resolve the default project destination directory passed to PLMDownloadDialog.
+
+    Only appends ``/<model>`` when ``base_dir`` itself is the canonical multi-model root
+    (``SO SANH PLM-CTTT-R3``) and active machines target a single model. Never appends
+    ``/<model>`` onto an already-specific project folder (e.g. ``...\\LEO\\DMT_BOM``).
+    """
+    clean_base = Path(base_dir)
+    if not is_canonical_so_sanh_root(clean_base):
+        return clean_base
+
+    distinct: list[str] = []
+    seen_keys: set[str] = set()
+    for mod in active_models or ():
+        mc = str(mod or "").strip()
+        if not mc:
+            continue
+        mk = "".join(mc.split()).upper()
+        if mk not in seen_keys:
+            seen_keys.add(mk)
+            distinct.append(mc)
+
+    if len(distinct) == 1:
+        return clean_base / distinct[0]
+    if len(distinct) == 0:
+        fb_mod = str(model_name or "").strip()
+        if fb_mod:
+            return clean_base / fb_mod
+    return clean_base
 
 
 @dataclass
@@ -264,6 +324,35 @@ class LeaderSessionState:
     use_date_hierarchy: bool = False
     current_model_dir: Optional[Path] = None
 
+    def reset_in_place(self, *, base_dir: Optional[Path] = None) -> None:
+        """Reset all session fields in-place so shared widget references stay bound."""
+        fresh = LeaderSessionState(
+            base_dir=base_dir if base_dir is not None else _get_default_leader_base_dir()
+        )
+        self.model_name = fresh.model_name
+        self.stage = fresh.stage
+        self.base_dir = fresh.base_dir
+        self.machines.clear()
+        self.staff_roster.clear()
+        self.step1_completed = False
+        self.date_mode_common = fresh.date_mode_common
+        self.common_target_date = fresh.common_target_date
+        self.step2_completed = False
+        self.submissions.clear()
+        self.all_members_ok = False
+        self.step3_completed = False
+        self.consolidated_cttt.clear()
+        self.consolidated_msi.clear()
+        self.consolidated_labels.clear()
+        self.selected_jig_model = fresh.selected_jig_model
+        self.has_4m_change = False
+        self.evaluation_4m = fresh.evaluation_4m
+        self.ktsx_reviewer = ""
+        self.step4_completed = False
+        self.last_bom_file = None
+        self.use_date_hierarchy = False
+        self.current_model_dir = None
+
 
 # =============================================================================
 # Background Worker for Batch Reconciliation
@@ -301,7 +390,7 @@ class BatchReconciliationWorker(QObject):
             df_plm = pd.DataFrame()
             if self.plm_path and self.plm_path.exists():
                 try:
-                    df_plm = pd.read_excel(self.plm_path)
+                    df_plm = ExcelReportGenerator._extract_plm_df(self.plm_path)
                 except Exception as ex:
                     logger.warning("Error reading PLM file: %s", ex)
 
@@ -845,12 +934,28 @@ class EmailPreviewDialog(QDialog):
         if self.browser.is_user_modified():
             self.preview.html_body = self.browser.toHtml()
 
+    def _unsubscribe_i18n(self) -> None:
+        try:
+            get_i18n().unsubscribe(self.retranslate_ui)
+        except Exception:
+            pass
+        if hasattr(self, "browser") and hasattr(self.browser, "retranslate_ui"):
+            try:
+                get_i18n().unsubscribe(self.browser.retranslate_ui)
+            except Exception:
+                pass
+
+    def done(self, result: int) -> None:
+        self._unsubscribe_i18n()
+        super().done(result)
+
     def reject(self) -> None:
         self._sync_preview_fields()
         super().reject()
 
     def closeEvent(self, event: Any) -> None:
         self._sync_preview_fields()
+        self._unsubscribe_i18n()
         super().closeEvent(event)
 
     def _on_display_clicked(self) -> None:
@@ -886,85 +991,307 @@ class EmailPreviewDialog(QDialog):
 
 PROJECT_STATE_FILENAME = ".ssbom_project.json"
 
+_MACHINE_DIR_SKIP_NAMES: frozenset[str] = frozenset({
+    "config", "locales", "logs", "backup", "backuptc14full",
+    "reports", "capnhat", "phutrach", "secondsource", "second_source",
+    "data", "old", "old_removed", ".git", "venv", ".venv", "__pycache__",
+    "plm", "r3", "cttt", "node_modules", "dist", "build",
+})
+
+_STAGE_DIR_SKIP_NAMES: frozenset[str] = frozenset({
+    "plm", "r3", "cttt", "reports", "capnhat", "phutrach",
+    "secondsource", "second_source", "data", "old", "old_removed",
+    ".git", "venv", ".venv", "__pycache__", "backup", "backuptc14full",
+})
+
+
+def _should_skip_scan_dir(name: str, *, stage_level: bool = False) -> bool:
+    """Return True if a directory entry should never be traversed during machine lookup."""
+    low = name.lower()
+    if name.startswith(".") or low.startswith("backup_before_"):
+        return True
+    skip = _STAGE_DIR_SKIP_NAMES if stage_level else _MACHINE_DIR_SKIP_NAMES
+    return low in skip
+
+
+def _entry_mtime(entry: os.DirEntry[str]) -> float:
+    try:
+        return entry.stat(follow_symlinks=False).st_mtime
+    except OSError:
+        return 0.0
+
+
+class MachineDirIndex:
+    """Lazy, case-insensitive single-pass ``os.scandir`` directory index for a workspace root.
+
+    Eliminates repeated 3-level SMB directory traversals across multiple machine rows
+    and avoids duplicate case-variant scans (e.g. ``('Leo', 'LEO')`` on Windows SMB).
+    """
+
+    def __init__(self, base_dir: Path | str) -> None:
+        raw_str = str(base_dir).strip().strip('"').strip("'") if base_dir else ""
+        self.accessible: bool = False
+        self.base_dir: Path | None = None
+        if raw_str and not is_incomplete_unc_path(raw_str):
+            if is_unc_path(raw_str):
+                resolved = resolve_accessible_unc_path(raw_str, timeout=0.4)
+                if resolved and safe_is_dir(resolved):
+                    self.base_dir = Path(resolved)
+                    self.accessible = True
+            elif safe_is_dir(raw_str):
+                self.base_dir = Path(raw_str)
+                self.accessible = True
+
+        self._root_scanned: bool = False
+        self._all_models_scanned: bool = False
+        # top-level subdir name (lowercase) -> (Path, mtime)
+        self._top_dirs: dict[str, tuple[Path, float]] = {}
+        # direct <base_dir>/<CODE> lookup: CODE (upper) -> (Path, mtime)
+        self._direct_root: dict[str, tuple[Path, float]] = {}
+        # scanned top-level subdir key (lowercase) -> {CODE (upper): [(Path, mtime), ...]}
+        self._by_model: dict[str, dict[str, list[tuple[Path, float]]]] = {}
+        self._scanned_models: set[str] = set()
+        # lazy cache for directory non-emptiness checks
+        self._non_empty_cache: dict[str, bool] = {}
+
+    def _ensure_root_scanned(self) -> None:
+        if self._root_scanned or not self.accessible or self.base_dir is None:
+            return
+        self._root_scanned = True
+        try:
+            with os.scandir(self.base_dir) as it:
+                for entry in it:
+                    try:
+                        if not entry.is_dir(follow_symlinks=False):
+                            continue
+                    except OSError:
+                        continue
+                    name = entry.name
+                    if name.startswith("."):
+                        continue
+                    p = Path(entry.path)
+                    mt = _entry_mtime(entry)
+                    low = name.lower()
+                    self._top_dirs.setdefault(low, (p, mt))
+                    self._direct_root.setdefault(name.upper(), (p, mt))
+        except OSError:
+            pass
+
+    def _ensure_model_scanned(self, model_key_low: str) -> None:
+        self._ensure_root_scanned()
+        if not model_key_low or model_key_low in self._scanned_models:
+            return
+        self._scanned_models.add(model_key_low)
+        top_entry = self._top_dirs.get(model_key_low)
+        if top_entry is None:
+            self._by_model[model_key_low] = {}
+            return
+        mod_root, _ = top_entry
+        bucket: dict[str, list[tuple[Path, float]]] = {}
+        try:
+            with os.scandir(mod_root) as it1:
+                for e1 in it1:
+                    try:
+                        if not e1.is_dir(follow_symlinks=False):
+                            continue
+                    except OSError:
+                        continue
+                    if _should_skip_scan_dir(e1.name, stage_level=True):
+                        continue
+                    p1 = Path(e1.path)
+                    mt1 = _entry_mtime(e1)
+                    bucket.setdefault(e1.name.upper(), []).append((p1, mt1))
+                    # Level 2: <model>/<stage>/<code> or <model>/<stage>/<ym>
+                    try:
+                        with os.scandir(e1.path) as it2:
+                            for e2 in it2:
+                                try:
+                                    if not e2.is_dir(follow_symlinks=False):
+                                        continue
+                                except OSError:
+                                    continue
+                                if _should_skip_scan_dir(e2.name, stage_level=True):
+                                    continue
+                                p2 = Path(e2.path)
+                                mt2 = _entry_mtime(e2)
+                                bucket.setdefault(e2.name.upper(), []).append((p2, mt2))
+                                # Level 3: <model>/<stage>/<ym>/<code>
+                                try:
+                                    with os.scandir(e2.path) as it3:
+                                        for e3 in it3:
+                                            try:
+                                                if not e3.is_dir(follow_symlinks=False):
+                                                    continue
+                                            except OSError:
+                                                continue
+                                            if _should_skip_scan_dir(e3.name, stage_level=True):
+                                                continue
+                                            bucket.setdefault(e3.name.upper(), []).append(
+                                                (Path(e3.path), _entry_mtime(e3))
+                                            )
+                                except OSError:
+                                    pass
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+        self._by_model[model_key_low] = bucket
+
+    def _ensure_all_models_scanned(self) -> None:
+        self._ensure_root_scanned()
+        if self._all_models_scanned:
+            return
+        self._all_models_scanned = True
+        for low, (p, _mt) in list(self._top_dirs.items()):
+            if _should_skip_scan_dir(p.name, stage_level=False):
+                continue
+            self._ensure_model_scanned(low)
+
+    def _is_non_empty(self, cand: Path) -> bool:
+        key = str(cand).lower()
+        cached = self._non_empty_cache.get(key)
+        if cached is not None:
+            return cached
+        non_empty = False
+        try:
+            with os.scandir(cand) as it:
+                non_empty = next(it, None) is not None
+        except OSError:
+            non_empty = False
+        self._non_empty_cache[key] = non_empty
+        return non_empty
+
+    def find_cttt_dir(self, model_name: str, preferred_model_dir: Path | None = None) -> Path | None:
+        """Bounded (depth <= 2) lookup for legacy ``CTTT`` sub-unit directory (no ``.rglob()``)."""
+        if preferred_model_dir is not None:
+            cand = preferred_model_dir / "CTTT"
+            if safe_is_dir(cand):
+                return cand
+        if not self.accessible or self.base_dir is None:
+            return None
+        self._ensure_root_scanned()
+        if model_name:
+            mod_low = model_name.strip().lower()
+            top = self._top_dirs.get(mod_low)
+            if top is not None:
+                mod_root = top[0]
+                direct = mod_root / "CTTT"
+                if safe_is_dir(direct):
+                    return direct
+                try:
+                    with os.scandir(mod_root) as it1:
+                        for e1 in it1:
+                            if not e1.is_dir(follow_symlinks=False) or _should_skip_scan_dir(e1.name, stage_level=True):
+                                continue
+                            c1 = Path(e1.path) / "CTTT"
+                            if safe_is_dir(c1):
+                                return c1
+                            try:
+                                with os.scandir(e1.path) as it2:
+                                    for e2 in it2:
+                                        if not e2.is_dir(follow_symlinks=False) or _should_skip_scan_dir(e2.name, stage_level=True):
+                                            continue
+                                        c2 = Path(e2.path) / "CTTT"
+                                        if safe_is_dir(c2):
+                                            return c2
+                            except OSError:
+                                pass
+                except OSError:
+                    pass
+        root_cttt = self.base_dir / "CTTT"
+        return root_cttt if safe_is_dir(root_cttt) else None
+
+    def resolve(
+        self,
+        model_name: str,
+        machine_code: str,
+        default_target: Path | None = None,
+    ) -> Path | None:
+        code = sanitize_machine_code(machine_code).upper()
+        if not code:
+            return None
+
+        if default_target is not None:
+            if not is_incomplete_unc_path(default_target):
+                if is_unc_path(default_target):
+                    resolved_def = resolve_accessible_unc_path(default_target, timeout=0.35)
+                    if resolved_def and safe_is_dir(resolved_def):
+                        return Path(resolved_def)
+                elif safe_is_dir(default_target):
+                    return default_target
+
+        if not self.accessible or self.base_dir is None:
+            return None
+
+        candidates: list[tuple[Path, float]] = []
+        seen_paths: set[str] = set()
+
+        def _add(p: Path, mt: float) -> None:
+            pk = str(p).lower()
+            if pk not in seen_paths:
+                seen_paths.add(pk)
+                candidates.append((p, mt))
+
+        model_low = model_name.strip().lower() if model_name else ""
+        if model_low:
+            self._ensure_model_scanned(model_low)
+            for p, mt in self._by_model.get(model_low, {}).get(code, ()):
+                _add(p, mt)
+            clean_m_low = re.sub(r"\s+", "", model_name).lower()
+            # Scan canonical 'leo' folder once (case-insensitive index avoids duplicate ('Leo', 'LEO') RPCs)
+            if clean_m_low.startswith("leo") and clean_m_low != "leo" and model_low != "leo":
+                self._ensure_model_scanned("leo")
+                for p, mt in self._by_model.get("leo", {}).get(code, ()):
+                    _add(p, mt)
+
+        self._ensure_root_scanned()
+        direct = self._direct_root.get(code)
+        if direct is not None:
+            _add(direct[0], direct[1])
+
+        if not candidates:
+            self._ensure_all_models_scanned()
+            for top_low, bucket in self._by_model.items():
+                if top_low == model_low:
+                    continue
+                for p, mt in bucket.get(code, ()):
+                    if self._is_non_empty(p):
+                        _add(p, mt)
+
+        if not candidates:
+            return None
+        candidates.sort(key=lambda item: item[1], reverse=True)
+        return candidates[0][0]
+
 
 def resolve_existing_machine_dir(
     base_dir: Path,
     model_name: str,
     machine_code: str,
     default_target: Path | None = None,
+    *,
+    dir_index: MachineDirIndex | None = None,
 ) -> Path | None:
-    """Locate an existing machine project directory on disk across flat or date-hierarchy layouts."""
+    """Locate an existing machine project directory on disk across flat or date-hierarchy layouts.
+
+    Pass a shared ``dir_index`` when resolving multiple machine rows under the same ``base_dir``
+    to reuse a single ``os.scandir`` pass instead of rescanning the tree per row.
+    """
     code = sanitize_machine_code(machine_code).upper()
     if not code:
         return None
-
-    if default_target is not None:
-        try:
-            if default_target.exists() and default_target.is_dir():
-                return default_target
-        except OSError:
-            pass
-
+    if dir_index is not None:
+        return dir_index.resolve(model_name, code, default_target)
+    if default_target is not None and not is_incomplete_unc_path(default_target):
+        if is_unc_path(default_target):
+            resolved_def = resolve_accessible_unc_path(default_target, timeout=0.35)
+            if resolved_def and safe_is_dir(resolved_def):
+                return Path(resolved_def)
+        elif safe_is_dir(default_target):
+            return default_target
     if not base_dir:
         return None
-
-    try:
-        if not base_dir.exists():
-            return None
-    except OSError:
-        return None
-
-    candidates: list[Path] = []
-    def _scan_model_root(mod_root: Path) -> None:
-        try:
-            if mod_root.exists() and mod_root.is_dir():
-                flat_cand = mod_root / code
-                if flat_cand.exists() and flat_cand.is_dir():
-                    candidates.append(flat_cand)
-                for stage_dir in mod_root.iterdir():
-                    if not stage_dir.is_dir() or stage_dir.name in ("PLM", "R3", "CTTT", "Reports", "capnhat"):
-                        continue
-                    direct_stage_cand = stage_dir / code
-                    if direct_stage_cand.exists() and direct_stage_cand.is_dir():
-                        candidates.append(direct_stage_cand)
-                    for ym_dir in stage_dir.iterdir():
-                        if ym_dir.is_dir():
-                            ym_cand = ym_dir / code
-                            if ym_cand.exists() and ym_cand.is_dir():
-                                candidates.append(ym_cand)
-        except OSError:
-            pass
-
-    if model_name:
-        _scan_model_root(base_dir / model_name)
-
-    direct_root_cand = base_dir / code
-    try:
-        if direct_root_cand.exists() and direct_root_cand.is_dir():
-            candidates.append(direct_root_cand)
-    except OSError:
-        pass
-
-    if not candidates:
-        try:
-            skip_dirs = {"config", "locales", "logs", "backup", "backuptc14full", "reports", "capnhat", "phutrach"}
-            for sub_dir in base_dir.iterdir():
-                if sub_dir.is_dir() and sub_dir.name.lower() not in skip_dirs and sub_dir.name != model_name:
-                    _scan_model_root(sub_dir)
-        except OSError:
-            pass
-
-    if not candidates:
-        return None
-
-    def _mtime_key(p: Path) -> float:
-        try:
-            return p.stat().st_mtime
-        except OSError:
-            return 0.0
-
-    candidates.sort(key=_mtime_key, reverse=True)
-    return candidates[0]
+    return MachineDirIndex(base_dir).resolve(model_name, code, default_target=None)
 
 
 def load_machine_project_state(m_dir: Path) -> dict[str, Any]:
@@ -1002,33 +1329,250 @@ def save_machine_project_state(m_dir: Path, state_data: dict[str, Any]) -> None:
         logger.debug("Could not save project state to %s: %s", m_dir, exc)
 
 
-_QUICK_Q2_CACHE: dict[Path, tuple[int, int, bool]] = {}
+import threading
+
+_QUICK_Q2_CACHE: dict[str, tuple[int, int, bool]] = {}
+_MEMBER_WB_CACHE_LOCK = threading.Lock()
+_MAX_MEMBER_WB_CACHE_ENTRIES = 512
+_MEMBER_WB_INSPECT_CACHE: dict[
+    str,
+    tuple[
+        int,
+        int,
+        Any,
+        bool,
+        str,
+        int,
+        int,
+        int,
+        tuple[tuple[Any, ...], ...],
+        tuple[tuple[Any, ...], ...],
+        tuple[tuple[Any, ...], ...],
+    ],
+] = {}
+_HEADER_PART_TOKENS: frozenset[str] = frozenset({
+    "NONE", "MÃ LINH KIỆN", "MÃ LK", "PART NUMBER", "PARTS NO",
+})
+
+
+def _clear_member_workbook_cache() -> None:
+    """Clear shared workbook inspection caches (used before strict pre-consolidation rescans)."""
+    with _MEMBER_WB_CACHE_LOCK:
+        _MEMBER_WB_INSPECT_CACHE.clear()
+        _QUICK_Q2_CACHE.clear()
+
+
+def _format_wb_cache_result(
+    q2_raw: Any,
+    row2_has_code: bool,
+    sheet_title: str,
+    item_count_r3: int,
+    msi_count: int,
+    label_count: int,
+    cttt_rows: tuple[tuple[Any, ...], ...],
+    msi_rows: tuple[tuple[Any, ...], ...],
+    lbl_rows: tuple[tuple[Any, ...], ...],
+    *,
+    is_legacy_unit: bool,
+) -> tuple[bool, int, int, int, list[tuple[Any, ...]], list[tuple[Any, ...]], list[tuple[Any, ...]]]:
+    item_count = item_count_r3 + (1 if (is_legacy_unit and row2_has_code) else 0)
+    if q2_raw is not None:
+        is_ok = str(q2_raw).strip().upper() == "OK"
+    else:
+        is_ok = bool(is_legacy_unit and (item_count > 0 or sheet_title != "CTTT"))
+    return is_ok, item_count, msi_count, label_count, list(cttt_rows), list(msi_rows), list(lbl_rows)
+
+
+def _inspect_member_workbook_cached(
+    file_path: Path,
+    *,
+    is_legacy_unit: bool = False,
+) -> tuple[bool, int, int, int, list[tuple[Any, ...]], list[tuple[Any, ...]], list[tuple[Any, ...]]]:
+    """Single-pass cached read of a member Excel workbook (Q2 seal, counts, and row snapshots).
+
+    Shared across ``_quick_check_member_q2_ok``, ``Step3._inspect_submission_file``, and
+    ``Step3._extract_member_data`` (including legacy sub-unit files) so each workbook is opened
+    at most ONCE per unchanged ``(mtime_ns, size)``. Transient read errors (e.g. Excel/SMB locks)
+    fail closed as ``not OK`` without poisoning the cache.
+    """
+    try:
+        st = file_path.stat()
+    except OSError:
+        return False, 0, 0, 0, [], [], []
+    if st.st_size == 0:
+        return False, 0, 0, 0, [], [], []
+
+    cache_key = str(file_path).lower()
+    with _MEMBER_WB_CACHE_LOCK:
+        cached = _MEMBER_WB_INSPECT_CACHE.get(cache_key)
+        if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+            return _format_wb_cache_result(
+                cached[2], cached[3], cached[4], cached[5], cached[6], cached[7],
+                cached[8], cached[9], cached[10],
+                is_legacy_unit=is_legacy_unit,
+            )
+
+    q2_raw: Any = None
+    row2_has_code = False
+    sheet_title = ""
+    item_count_r3 = 0
+    msi_count = 0
+    label_count = 0
+    cttt_rows_list: list[tuple[Any, ...]] = []
+    msi_rows_list: list[tuple[Any, ...]] = []
+    lbl_rows_list: list[tuple[Any, ...]] = []
+    read_ok = False
+
+    try:
+        import openpyxl
+
+        wb = openpyxl.load_workbook(file_path, read_only=True, data_only=True)
+        try:
+            ws = wb["CTTT"] if "CTTT" in wb.sheetnames else (wb.worksheets[0] if wb.worksheets else None)
+            if ws is not None:
+                sheet_title = str(getattr(ws, "title", "") or "")
+                for row_idx, row in enumerate(ws.iter_rows(min_row=2, max_col=17, values_only=True), start=2):
+                    code_cell = row[2] if len(row) >= 3 else None
+                    code = str(code_cell or "").strip().upper()
+                    has_code = bool(code and code not in _HEADER_PART_TOKENS)
+                    if row_idx == 2:
+                        if len(row) >= 17:
+                            q2_raw = row[16]
+                        row2_has_code = has_code
+                        continue
+                    if has_code:
+                        item_count_r3 += 1
+                        cttt_rows_list.append(tuple(row[:15]))
+            if "MSI" in wb.sheetnames:
+                ws_msi = wb["MSI"]
+                msi_max = ws_msi.max_row
+                seen_msi_rows = 0
+                for row in ws_msi.iter_rows(min_row=2, max_col=5, values_only=True):
+                    seen_msi_rows += 1
+                    if len(row) >= 1 and row[0]:
+                        msi_rows_list.append(tuple(row[:5]))
+                msi_count = max(0, (msi_max - 1) if msi_max is not None else seen_msi_rows)
+            if "Label_7980_7990" in wb.sheetnames:
+                ws_lbl = wb["Label_7980_7990"]
+                lbl_max = ws_lbl.max_row
+                seen_lbl_rows = 0
+                for row in ws_lbl.iter_rows(min_row=2, max_col=3, values_only=True):
+                    seen_lbl_rows += 1
+                    if len(row) >= 3 and row[2]:
+                        lbl_rows_list.append(tuple(row[:3]))
+                label_count = max(0, (lbl_max - 1) if lbl_max is not None else seen_lbl_rows)
+            read_ok = True
+        finally:
+            wb.close()
+    except Exception as exc:
+        logger.warning("Could not read workbook %s: %s (fail-closed, not OK)", file_path, exc)
+        return False, 0, 0, 0, [], [], []
+
+    cttt_tup = tuple(cttt_rows_list)
+    msi_tup = tuple(msi_rows_list)
+    lbl_tup = tuple(lbl_rows_list)
+    if read_ok:
+        std_ok = (str(q2_raw).strip().upper() == "OK") if q2_raw is not None else False
+        with _MEMBER_WB_CACHE_LOCK:
+            if len(_MEMBER_WB_INSPECT_CACHE) >= _MAX_MEMBER_WB_CACHE_ENTRIES and cache_key not in _MEMBER_WB_INSPECT_CACHE:
+                oldest_key = next(iter(_MEMBER_WB_INSPECT_CACHE))
+                _MEMBER_WB_INSPECT_CACHE.pop(oldest_key, None)
+                _QUICK_Q2_CACHE.pop(oldest_key, None)
+            _MEMBER_WB_INSPECT_CACHE[cache_key] = (
+                st.st_mtime_ns,
+                st.st_size,
+                q2_raw,
+                row2_has_code,
+                sheet_title,
+                item_count_r3,
+                msi_count,
+                label_count,
+                cttt_tup,
+                msi_tup,
+                lbl_tup,
+            )
+            _QUICK_Q2_CACHE[cache_key] = (st.st_mtime_ns, st.st_size, std_ok)
+
+    return _format_wb_cache_result(
+        q2_raw, row2_has_code, sheet_title, item_count_r3, msi_count, label_count,
+        cttt_tup, msi_tup, lbl_tup,
+        is_legacy_unit=is_legacy_unit,
+    )
 
 
 def _quick_check_member_q2_ok(file_path: Path) -> bool:
-    """Fast check of CTTT!Q2 == 'OK' for project progress discovery with mtime/size cache."""
+    """Fast check of CTTT!Q2 == 'OK' for project progress discovery with unified mtime/size cache."""
     try:
         st = file_path.stat()
         if st.st_size == 0:
             return False
-        cached = _QUICK_Q2_CACHE.get(file_path)
+        cache_key = str(file_path).lower()
+        with _MEMBER_WB_CACHE_LOCK:
+            cached = _QUICK_Q2_CACHE.get(cache_key)
         if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
             return cached[2]
-        import openpyxl
-        wb = openpyxl.load_workbook(file_path, read_only=True, data_only=True)
-        try:
-            ws = wb["CTTT"] if "CTTT" in wb.sheetnames else (wb.worksheets[0] if wb.worksheets else None)
-            if ws is None or ws.max_column < 17:
-                is_ok = False
-            else:
-                q2_val = ws["Q2"].value
-                is_ok = str(q2_val or "").strip().upper() == "OK"
-        finally:
-            wb.close()
-        _QUICK_Q2_CACHE[file_path] = (st.st_mtime_ns, st.st_size, is_ok)
+        is_ok, _, _, _, _, _, _ = _inspect_member_workbook_cached(file_path, is_legacy_unit=False)
         return is_ok
     except Exception:
         return False
+
+
+def _has_filter_backup_for_code(
+    m_dir: Path,
+    code: str,
+    base_dir: Path | None = None,
+) -> bool:
+    """Return True if an explicit BOM-filter backup directory contains a backup for ``code``."""
+    clean_code = str(code or "").strip()
+    if not clean_code:
+        return False
+    backup_dirs: list[Path] = [
+        m_dir / "backup_before_visual_filter",
+        m_dir / "backup_before_standalone_filter",
+        m_dir / "backup_before_filter",
+        m_dir.parent / "backup_before_visual_filter",
+        m_dir.parent / "backup_before_standalone_filter",
+        m_dir.parent / "backup_before_filter",
+        m_dir.parent / "backupTC14full",
+    ]
+    if base_dir is not None and not is_incomplete_unc_path(base_dir):
+        backup_dirs.append(base_dir / "backupTC14full")
+    seen: set[str] = set()
+    for b_dir in backup_dirs:
+        key = str(b_dir).lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        try:
+            if safe_is_dir(b_dir) and any(b_dir.glob(f"*{clean_code}*")):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _is_strict_canonical_plm_header(raw_row: Sequence[Any]) -> bool:
+    """Validate strict canonical 14-column standardized PLM header row.
+
+    Rejects raw 24/27-column Teamcenter exports and arbitrary tables that merely
+    contain ``Level`` and ``Item Id`` columns.
+    """
+    if len(raw_row) < 11:
+        return False
+    non_empty = [
+        str(c).strip().lower()
+        for c in raw_row
+        if c is not None and str(c).strip()
+    ]
+    if not (11 <= len(non_empty) <= 14):
+        return False
+    first_4 = [str(c or "").strip().lower() for c in raw_row[:4]]
+    if first_4 != ["home", "level", "item type", "item id"]:
+        return False
+    col_k = str(raw_row[10] or "").strip().lower()
+    if col_k not in ("item name", "parts text"):
+        return False
+    return "item rev status" in non_empty
 
 
 def inspect_machine_project_dir(
@@ -1093,11 +1637,12 @@ def inspect_machine_project_dir(
     archived_member_files: list[Path] = []
     last_mtime = 0.0
 
+    plm_is_archived = False
     try:
         if m_dir.exists() and m_dir.is_dir():
             last_mtime = m_dir.stat().st_mtime
             for f in m_dir.glob("*.xls*"):
-                if not f.is_file() or f.name.startswith("~$"):
+                if not f.is_file() or f.name.startswith(("~$", ".~")):
                     continue
                 try:
                     last_mtime = max(last_mtime, f.stat().st_mtime)
@@ -1127,14 +1672,17 @@ def inspect_machine_project_dir(
                         pass
                     archived_member_files.append(f)
 
+            plm_is_archived = False
             capnhat_old = m_dir / "capnhat" / "old"
             if capnhat_old.exists() and capnhat_old.is_dir():
                 if not plm_files:
                     plm_files.extend(f for f in capnhat_old.glob("*PLM*.xls*") if f.is_file() and not f.name.startswith("~$"))
+                    if plm_files:
+                        plm_is_archived = True
                 if not r3_files:
                     r3_files.extend(f for f in capnhat_old.glob("*R3*.xls*") if f.is_file() and not f.name.startswith("~$"))
     except OSError:
-        pass
+        plm_is_archived = False
 
     has_artifacts = bool(
         meta
@@ -1187,13 +1735,18 @@ def inspect_machine_project_dir(
     return {
         "machine_code": code,
         "model_name": inferred_model,
+        "variant_model": str(meta.get("variant_model") or "").strip(),
         "stage": inferred_stage,
         "folder_path": m_dir,
         "has_artifacts": has_artifacts,
         "plm_file": pick_latest_file(plm_files),
         "r3_file": pick_latest_file(r3_files),
         "bom_file": pick_latest_file(bom_files),
-        "is_filtered": bool(meta.get("is_filtered", False) or has_plm),
+        "is_filtered": bool(
+            meta.get("is_filtered", False)
+            or plm_is_archived
+            or (has_plm and _has_filter_backup_for_code(m_dir, code, base_dir))
+        ),
         "active_member_count": len(active_member_files),
         "archived_member_count": len(archived_member_files),
         "cttt_ok": ok_cttt,
@@ -1421,7 +1974,7 @@ def delete_project_from_disk_and_settings(
     cfg_candidates: list[Path] = []
     if settings_path:
         cfg_candidates.append(settings_path)
-    default_cfg = Path("config/settings.json")
+    default_cfg = get_app_base_dir() / "config" / "settings.json"
     if default_cfg not in cfg_candidates:
         cfg_candidates.append(default_cfg)
 
@@ -1477,18 +2030,34 @@ def discover_existing_projects(
 ) -> list[dict[str, Any]]:
     """Scan base_dir and settings.json recent_projects to find all in-progress machine projects."""
     discovered: dict[str, dict[str, Any]] = {}
-    skip_names = set(_REPO_AND_SYSTEM_SKIP_DIRS)
+    skip_names = (
+        set(_REPO_AND_SYSTEM_SKIP_DIRS)
+        if include_junk
+        else (set(_REPO_AND_SYSTEM_SKIP_DIRS) | set(_MACHINE_DIR_SKIP_NAMES))
+    )
+    dir_index = MachineDirIndex(base_dir) if base_dir else None
+    effective_base = dir_index.base_dir if (dir_index and dir_index.accessible and dir_index.base_dir) else None
 
     def _add_candidate(cand_dir: Path, code_hint: str | None = None, model_hint: str | None = None) -> None:
         try:
-            if not cand_dir.exists() or not cand_dir.is_dir():
+            if is_incomplete_unc_path(cand_dir):
                 return
-            if cand_dir.name.lower() in skip_names or cand_dir.name.startswith("."):
+            if is_unc_path(cand_dir):
+                resolved_unc = resolve_accessible_unc_path(cand_dir, timeout=0.35)
+                if not resolved_unc:
+                    return
+                cand_dir = Path(resolved_unc)
+            if not safe_is_dir(cand_dir):
+                return
+            cand_low = cand_dir.name.lower()
+            if cand_low in skip_names or cand_dir.name.startswith("."):
+                return
+            if not include_junk and cand_low.startswith("backup_before_"):
                 return
             resolved_key = str(cand_dir.resolve()).lower()
             if resolved_key in discovered:
                 return
-            info = inspect_machine_project_dir(cand_dir, machine_code=code_hint, base_dir=base_dir)
+            info = inspect_machine_project_dir(cand_dir, machine_code=code_hint, base_dir=effective_base or base_dir)
             if not info.get("has_artifacts"):
                 return
             if model_hint and not info.get("model_name"):
@@ -1501,7 +2070,7 @@ def discover_existing_projects(
         except Exception:
             pass
 
-    if settings_path and settings_path.exists():
+    if settings_path and safe_is_file(settings_path):
         try:
             with open(settings_path, "r", encoding="utf-8") as f:
                 cfg = json.load(f)
@@ -1513,7 +2082,7 @@ def discover_existing_projects(
                         model_hint=item.get("model_name"),
                     )
             proj_cfgs = cfg.get("project_configs", {})
-            if isinstance(proj_cfgs, dict):
+            if isinstance(proj_cfgs, dict) and dir_index is not None and dir_index.accessible:
                 for mod_name, m_cfg in proj_cfgs.items():
                     if not isinstance(m_cfg, dict) or mod_name.lower() in skip_names:
                         continue
@@ -1521,22 +2090,24 @@ def discover_existing_projects(
                         if isinstance(m_entry, dict) and m_entry.get("code"):
                             c_code = str(m_entry["code"]).strip().upper()
                             c_mod = str(m_entry.get("model_name") or mod_name).strip()
-                            found_dir = resolve_existing_machine_dir(base_dir, c_mod, c_code)
+                            found_dir = resolve_existing_machine_dir(
+                                effective_base or base_dir, c_mod, c_code, dir_index=dir_index
+                            )
                             if found_dir:
                                 _add_candidate(found_dir, code_hint=c_code, model_hint=c_mod)
         except Exception:
             pass
 
     roots_to_scan: list[Path] = []
-    if base_dir and base_dir.exists() and base_dir.is_dir():
-        roots_to_scan.append(base_dir)
+    if effective_base is not None:
+        roots_to_scan.append(effective_base)
         # If running from dev repo root (has src/ and locales/), also scan %LOCALAPPDATA%\SSBOM Manager
         try:
-            if (base_dir / "src").is_dir() and (base_dir / "locales").is_dir():
+            if (effective_base / "src").is_dir() and (effective_base / "locales").is_dir():
                 local_appdata = os.environ.get("LOCALAPPDATA", "")
                 if local_appdata:
                     app_local = Path(local_appdata) / "SSBOM Manager"
-                    if app_local.exists() and app_local.resolve() != base_dir.resolve():
+                    if app_local.exists() and app_local.resolve() != effective_base.resolve():
                         roots_to_scan.append(app_local)
         except Exception:
             pass
@@ -1586,6 +2157,7 @@ class ResumeProjectDialog(QDialog):
         self._visible_projects: list[dict[str, Any]] = []
         self.selected_project_info: dict[str, Any] | None = None
         self.selected_target_step: int | None = None
+        self._scan_ctrl = GenerationalScanController(self)
 
         self.setWindowFlags(
             self.windowFlags()
@@ -1605,6 +2177,16 @@ class ResumeProjectDialog(QDialog):
             margin_bottom=20,
         )
         self.refresh_project_list()
+
+    def done(self, result: int) -> None:
+        if hasattr(self, "_scan_ctrl"):
+            self._scan_ctrl.dispose()
+        super().done(result)
+
+    def closeEvent(self, event: Any) -> None:
+        if hasattr(self, "_scan_ctrl"):
+            self._scan_ctrl.dispose()
+        super().closeEvent(event)
 
     def _init_ui(self) -> None:
         layout = QVBoxLayout(self)
@@ -1755,14 +2337,40 @@ class ResumeProjectDialog(QDialog):
             return t(keys[step_idx])
         return t("leader.resume_dlg.step3_short")
 
-    def refresh_project_list(self) -> None:
+    def refresh_project_list(
+        self,
+        *,
+        async_scan: bool | None = None,
+        select_code: str | None = None,
+    ) -> None:
         include_junk = not self.chk_hide_junk.isChecked() if hasattr(self, "chk_hide_junk") else False
-        self.projects = discover_existing_projects(
-            self.base_dir,
-            self.settings_path,
-            include_junk=include_junk,
-        )
-        self._populate_table_from_projects()
+        base_dir = self.base_dir
+        settings_path = self.settings_path
+        target_select = select_code.strip().upper() if select_code else ""
+
+        def _apply(items: list[dict[str, Any]]) -> None:
+            self.projects = items
+            if hasattr(self, "btn_refresh"):
+                self.btn_refresh.setEnabled(True)
+            self._populate_table_from_projects()
+            if target_select:
+                for r, info in enumerate(self._visible_projects):
+                    if str(info.get("machine_code", "")).upper() == target_select:
+                        self.project_table.selectRow(r)
+                        break
+
+        if should_run_async(async_scan):
+            if hasattr(self, "btn_refresh"):
+                self.btn_refresh.setEnabled(False)
+            self._scan_ctrl.submit(
+                lambda b=base_dir, s=settings_path, j=include_junk: discover_existing_projects(b, s, include_junk=j),
+                on_result=_apply,
+                on_error=lambda _msg: self.btn_refresh.setEnabled(True) if hasattr(self, "btn_refresh") else None,
+            )
+            return
+
+        self._scan_ctrl.next_generation()
+        _apply(discover_existing_projects(base_dir, settings_path, include_junk=include_junk))
 
     def _populate_table_from_projects(self) -> None:
         query = self.edit_search.text().strip().lower() if hasattr(self, "edit_search") else ""
@@ -1895,12 +2503,18 @@ class ResumeProjectDialog(QDialog):
         btns.addWidget(btn_ok)
         form.addLayout(btns)
 
-        if dlg.exec() != QDialog.DialogCode.Accepted:
-            return
+        try:
+            if dlg.exec() != QDialog.DialogCode.Accepted:
+                return
+            raw_code_txt = edit_code.text()
+            raw_mod_txt = combo_mod.currentText().strip() or "VIRGO2"
+            raw_stage_txt = combo_stage.currentText().strip()
+        finally:
+            dlg.deleteLater()
 
-        code = sanitize_machine_code(edit_code.text()).upper()
-        model = sanitize_folder_component(combo_mod.currentText().strip() or "VIRGO2")
-        stage = combo_stage.currentText().strip() or ("DMT" if code.startswith("T10") else "MP")
+        code = sanitize_machine_code(raw_code_txt).upper()
+        model = sanitize_folder_component(raw_mod_txt)
+        stage = raw_stage_txt or ("DMT" if code.startswith("T10") else "MP")
         if not code:
             QMessageBox.warning(self, t("common.warning"), t("leader.resume_dlg.msg_add_empty_code"))
             return
@@ -1924,11 +2538,7 @@ class ResumeProjectDialog(QDialog):
                 "last_active_step": 1,
             },
         )
-        self.refresh_project_list()
-        for r, info in enumerate(self._visible_projects):
-            if str(info.get("machine_code", "")).upper() == code:
-                self.project_table.selectRow(r)
-                break
+        self.refresh_project_list(select_code=code)
         QMessageBox.information(
             self,
             t("common.info"),
@@ -1945,7 +2555,7 @@ class ResumeProjectDialog(QDialog):
             try:
                 os.startfile(str(folder))
             except Exception:
-                subprocess.Popen(["explorer", str(folder)], shell=True)
+                subprocess.Popen(["explorer", str(folder)], shell=False)
 
     def _on_delete_selected_clicked(self) -> None:
         rows = [r for r in self._get_selected_project_rows() if 0 <= r < len(self._visible_projects)]
@@ -2050,7 +2660,7 @@ class ResumeProjectDialog(QDialog):
         chosen = QFileDialog.getExistingDirectory(
             self,
             t("leader.resume_dlg.dlg_browse_title"),
-            str(self.base_dir),
+            safe_dialog_start_dir(self.base_dir, fallback=get_app_base_dir()),
         )
         if not chosen:
             return
@@ -2246,6 +2856,25 @@ class ModelMachineManagerDialog(QDialog):
         if self.layout() is not None:
             self.layout().activate()
         ensure_window_fits_screen(self, margin_bottom=20)
+
+    def _unsubscribe_i18n(self) -> None:
+        try:
+            get_i18n().unsubscribe(self.retranslate_ui)
+        except Exception:
+            pass
+        if hasattr(self, "browser") and hasattr(self.browser, "retranslate_ui"):
+            try:
+                get_i18n().unsubscribe(self.browser.retranslate_ui)
+            except Exception:
+                pass
+
+    def done(self, result: int) -> None:
+        self._unsubscribe_i18n()
+        super().done(result)
+
+    def closeEvent(self, event: Any) -> None:
+        self._unsubscribe_i18n()
+        super().closeEvent(event)
 
     def _init_ui(self) -> None:
         layout = QVBoxLayout(self)
@@ -2602,19 +3231,30 @@ class ModelMachineManagerDialog(QDialog):
 
     def _open_excel_dictionary(self) -> None:
         excel_path = self.dict_service.excel_path
-        if not excel_path.exists():
+        excel_exists = False
+        if is_unc_path(excel_path):
+            resolved_dict = resolve_accessible_unc_path(excel_path, timeout=0.35)
+            if resolved_dict and safe_is_file(resolved_dict):
+                excel_path = Path(resolved_dict)
+                excel_exists = True
+        elif safe_is_file(excel_path):
+            excel_exists = True
+
+        if not excel_exists:
+            app_dir = get_app_base_dir()
             candidates = [
-                Path("file_loaimay_nhommail.xlsx"),
-                Path("data/file_loaimay_nhommail.xlsx"),
-                Path("config/file_loaimay_nhommail.xlsx"),
-                Path("../config/file_loaimay_nhommail.xlsx"),
+                app_dir / "file_loaimay_nhommail.xlsx",
+                app_dir / "data" / "file_loaimay_nhommail.xlsx",
+                app_dir / "config" / "file_loaimay_nhommail.xlsx",
+                app_dir.parent / "config" / "file_loaimay_nhommail.xlsx",
             ]
             for c in candidates:
-                if c.exists():
+                if safe_is_file(c):
                     excel_path = c.resolve()
+                    excel_exists = True
                     break
 
-        if excel_path.exists():
+        if excel_exists:
             try:
                 os.startfile(str(excel_path))
             except Exception as e:
@@ -2728,10 +3368,48 @@ class Step1ProjectSetupWidget(QWidget):
         self._is_updating_machine_table: bool = False
         self._is_switching_model: bool = False
         self._detected_resume_step: int = 2
+        self._last_detected_infos: list[dict[str, Any]] = []
+        self._last_dir_index: MachineDirIndex | None = None
+        self._last_banner_summary: dict[str, Any] | None = None
+        initial_base = getattr(state, "base_dir", None)
+        self._initial_app_dir: Path | None = (
+            Path(initial_base) if (initial_base and not is_unc_path(initial_base)) else None
+        )
+        self._resume_scan_ctrl = GenerationalScanController(self)
+        self._persist_base_dir_ctrl = GenerationalScanController(self)
+        self._base_dir_debounce_timer = QTimer(self)
+        self._base_dir_debounce_timer.setSingleShot(True)
+        self._base_dir_debounce_timer.setInterval(450)
+        self._base_dir_debounce_timer.timeout.connect(self._on_base_dir_debounce_timeout)
         self._init_ui()
         if parent is None or not isinstance(parent, LeaderWorkspaceView):
             self._populate_defaults()
         get_i18n().subscribe(self.retranslate_ui)
+
+    def _get_app_data_dir(self) -> Path:
+        """Return the local app_install_dir (NEVER the UNC workspace_root)."""
+        p = self.parent()
+        while p is not None:
+            app_dir = getattr(p, "app_install_dir", None)
+            if app_dir is not None and not is_unc_path(app_dir):
+                return Path(app_dir)
+            p = p.parent()
+        if os.environ.get("PYTEST_CURRENT_TEST") and self._initial_app_dir is not None:
+            return self._initial_app_dir
+        return get_app_base_dir()
+
+    def closeEvent(self, event: Any) -> None:
+        if hasattr(self, "_base_dir_debounce_timer"):
+            self._base_dir_debounce_timer.stop()
+        if hasattr(self, "_resume_scan_ctrl"):
+            self._resume_scan_ctrl.dispose()
+        if hasattr(self, "_persist_base_dir_ctrl"):
+            self._persist_base_dir_ctrl.dispose()
+        try:
+            get_i18n().unsubscribe(self.retranslate_ui)
+        except Exception:
+            pass
+        super().closeEvent(event)
 
     def _init_ui(self) -> None:
         layout = QVBoxLayout(self)
@@ -2825,6 +3503,7 @@ class Step1ProjectSetupWidget(QWidget):
         row2_layout.addWidget(self.lbl_base_dir)
         self.edit_base_dir = QLineEdit(str(self.state.base_dir))
         self.edit_base_dir.textChanged.connect(self._on_base_dir_text_changed)
+        self.edit_base_dir.editingFinished.connect(self._on_base_dir_editing_finished)
         row2_layout.addWidget(self.edit_base_dir, stretch=1)
 
         self.btn_browse_dir = QPushButton(t("common.browse"))
@@ -3003,6 +3682,14 @@ class Step1ProjectSetupWidget(QWidget):
         self.combo_dept_filter.currentTextChanged.connect(self._filter_staff_table)
         filter_row1.addWidget(self.combo_dept_filter)
 
+        self.lbl_staff_model_filter = QLabel(t("member_roster.lbl_model_filter"))
+        filter_row1.addWidget(self.lbl_staff_model_filter)
+        self.combo_staff_model_filter = NoScrollComboBox()
+        self.combo_staff_model_filter.setMinimumWidth(115)
+        self.combo_staff_model_filter.addItem(t("common.all"))
+        self.combo_staff_model_filter.currentTextChanged.connect(self._filter_staff_table)
+        filter_row1.addWidget(self.combo_staff_model_filter)
+
         self.chk_only_assigned_model = QCheckBox(t("leader.step1.chk_only_assigned_model"))
         self.chk_only_assigned_model.setChecked(True)
         self.chk_only_assigned_model.setFont(QFont("Calibri", 10, QFont.Weight.Bold))
@@ -3134,6 +3821,12 @@ class Step1ProjectSetupWidget(QWidget):
         ])
         self.staff_group.setTitle(t("leader.step1.grp_staff"))
         self.lbl_dept_filter.setText(t("leader.step1.lbl_dept_filter"))
+        if hasattr(self, "lbl_staff_model_filter"):
+            self.lbl_staff_model_filter.setText(t("member_roster.lbl_model_filter"))
+        if hasattr(self, "combo_staff_model_filter") and self.combo_staff_model_filter.count() > 0:
+            self.combo_staff_model_filter.blockSignals(True)
+            self.combo_staff_model_filter.setItemText(0, t("common.all"))
+            self.combo_staff_model_filter.blockSignals(False)
         if self.combo_dept_filter.count() > 0:
             self.combo_dept_filter.blockSignals(True)
             self.combo_dept_filter.setItemText(0, t("common.all"))
@@ -3168,7 +3861,33 @@ class Step1ProjectSetupWidget(QWidget):
         ])
         auto_fit_table_columns(self.machine_table)
         auto_fit_table_columns(self.staff_table)
-        self.refresh_resume_banner()
+        self._retranslate_resume_banner_cached()
+
+    def _retranslate_resume_banner_cached(self) -> None:
+        """Update resume banner text purely from cached summary (ZERO disk/SMB I/O)."""
+        summary = getattr(self, "_last_banner_summary", None)
+        if not summary or not hasattr(self, "resume_banner_frame"):
+            return
+        step_short = ResumeProjectDialog._step_label_for_index(int(summary["rec_step"]))
+        self.lbl_resume_banner.setText(
+            t(
+                "leader.step1.banner_resume_text",
+                codes=summary["codes_str"],
+                model=summary["model_str"],
+                step_name=step_short,
+                ok=summary["total_ok"],
+                total=summary["total_cttt"],
+            )
+        )
+        self.btn_jump_resume.setText(t("leader.step1.btn_jump_resume", step_short=step_short))
+
+    def _consume_last_detected_infos(self) -> list[dict[str, Any]]:
+        """Return the latest detected project info list produced by refresh_resume_banner."""
+        return list(getattr(self, "_last_detected_infos", []) or [])
+
+    def _consume_last_dir_index(self) -> MachineDirIndex | None:
+        """Return the cached MachineDirIndex produced by the latest refresh_resume_banner scan."""
+        return getattr(self, "_last_dir_index", None)
 
     def _open_resume_project_dialog(self) -> None:
         """Open dialog to select an in-progress project on disk and jump directly to its active step."""
@@ -3178,24 +3897,19 @@ class Step1ProjectSetupWidget(QWidget):
             settings_path=self._get_settings_path(),
             parent=self,
         )
-        if dlg.exec() and dlg.selected_project_info is not None:
-            target_step = dlg.selected_target_step if dlg.selected_target_step is not None else -1
-            self.resume_project_requested.emit(dlg.selected_project_info, int(target_step))
+        try:
+            if dlg.exec() and dlg.selected_project_info is not None:
+                target_step = dlg.selected_target_step if dlg.selected_target_step is not None else -1
+                self.resume_project_requested.emit(dlg.selected_project_info, int(target_step))
+        finally:
+            dlg.deleteLater()
 
     def _on_jump_resume_clicked(self) -> None:
         """Jump immediately to the detected in-progress step for the current project."""
         self.jump_to_step_requested.emit(int(getattr(self, "_detected_resume_step", 2)))
 
-    def refresh_resume_banner(self) -> list[dict[str, Any]]:
-        """Inspect active machine rows on disk and update the in-progress resume banner."""
-        detected_infos: list[dict[str, Any]] = []
-        base_dir_str = self.edit_base_dir.text().strip() if hasattr(self, "edit_base_dir") else ""
-        base_dir = Path(base_dir_str) if base_dir_str else getattr(self.state, "base_dir", None)
-        if not base_dir:
-            if hasattr(self, "resume_banner_frame"):
-                self.resume_banner_frame.setVisible(False)
-            return detected_infos
-
+    def _collect_resume_banner_rows(self) -> list[tuple[str, str, Path | None]]:
+        rows: list[tuple[str, str, Path | None]] = []
         for r in range(self.machine_table.rowCount()):
             chk_w = self.machine_table.cellWidget(r, 3)
             if chk_w:
@@ -3213,14 +3927,44 @@ class Step1ProjectSetupWidget(QWidget):
             row_model = mod_item.text().strip() if mod_item else ""
             if not row_model or row_model == "(Chưa định nghĩa)":
                 row_model = self.dict_service.get_model_for_machine_code(code, self.state.model_name)
+            rows.append((code, row_model, custom_dir))
+        return rows
 
-            existing_dir = resolve_existing_machine_dir(base_dir, row_model, code, custom_dir)
+    @staticmethod
+    def _scan_resume_banner_worker(
+        base_dir: Path,
+        rows: list[tuple[str, str, Path | None]],
+    ) -> tuple[list[dict[str, Any]], MachineDirIndex | None]:
+        """Pure filesystem worker for resume banner inspection sharing one MachineDirIndex."""
+        detected_infos: list[dict[str, Any]] = []
+        if not rows or is_incomplete_unc_path(base_dir):
+            return detected_infos, None
+        dir_index = MachineDirIndex(base_dir)
+        eff_base = dir_index.base_dir or base_dir
+        for code, row_model, custom_dir in rows:
+            if not dir_index.accessible and custom_dir is None:
+                continue
+            existing_dir = resolve_existing_machine_dir(
+                eff_base, row_model, code, custom_dir, dir_index=dir_index
+            )
             if existing_dir is not None:
-                info = inspect_machine_project_dir(existing_dir, machine_code=code, base_dir=base_dir)
+                info = inspect_machine_project_dir(existing_dir, machine_code=code, base_dir=eff_base)
                 if info.get("has_artifacts"):
                     detected_infos.append(info)
+        return detected_infos, dir_index
 
+    def _apply_resume_banner_result(
+        self,
+        payload: tuple[list[dict[str, Any]], MachineDirIndex | None] | list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        if isinstance(payload, tuple):
+            detected_infos, dir_index = payload
+        else:
+            detected_infos, dir_index = payload, None
+        self._last_detected_infos = list(detected_infos)
+        self._last_dir_index = dir_index
         if not detected_infos:
+            self._last_banner_summary = None
             if hasattr(self, "resume_banner_frame"):
                 self.resume_banner_frame.setVisible(False)
             return detected_infos
@@ -3234,21 +3978,56 @@ class Step1ProjectSetupWidget(QWidget):
             codes_str += f" (+{len(detected_infos) - 4})"
         model_str = str(detected_infos[0].get("model_name") or self.state.model_name)
 
-        step_short = ResumeProjectDialog._step_label_for_index(rec_step)
-        self.lbl_resume_banner.setText(
-            t(
-                "leader.step1.banner_resume_text",
-                codes=codes_str,
-                model=model_str,
-                step_name=step_short,
-                ok=total_ok,
-                total=total_cttt,
-            )
-        )
-        self.btn_jump_resume.setText(t("leader.step1.btn_jump_resume", step_short=step_short))
+        self._last_banner_summary = {
+            "rec_step": rec_step,
+            "codes_str": codes_str,
+            "model_str": model_str,
+            "total_ok": total_ok,
+            "total_cttt": total_cttt,
+        }
+        self._retranslate_resume_banner_cached()
         self.resume_banner_frame.setVisible(True)
         self.existing_project_detected.emit()
         return detected_infos
+
+    def refresh_resume_banner(self, *, async_scan: bool | None = None) -> list[dict[str, Any]]:
+        """Inspect active machine rows on disk and update the in-progress resume banner."""
+        if getattr(self._resume_scan_ctrl, "_disposed", False):
+            return []
+        base_dir_str = self.edit_base_dir.text().strip().strip('"').strip("'") if hasattr(self, "edit_base_dir") else ""
+        if base_dir_str and is_incomplete_unc_path(base_dir_str):
+            self._resume_scan_ctrl.cancel()
+            self._last_detected_infos = []
+            self._last_dir_index = None
+            self._last_banner_summary = None
+            if hasattr(self, "resume_banner_frame"):
+                self.resume_banner_frame.setVisible(False)
+            return []
+        base_dir = Path(base_dir_str) if base_dir_str else getattr(self.state, "base_dir", None)
+        if not base_dir or is_incomplete_unc_path(base_dir):
+            self._resume_scan_ctrl.cancel()
+            self._last_detected_infos = []
+            self._last_dir_index = None
+            self._last_banner_summary = None
+            if hasattr(self, "resume_banner_frame"):
+                self.resume_banner_frame.setVisible(False)
+            return []
+
+        rows = self._collect_resume_banner_rows()
+        if not rows:
+            self._resume_scan_ctrl.cancel()
+            return self._apply_resume_banner_result(([], None))
+
+        if should_run_async(async_scan):
+            self._resume_scan_ctrl.submit(
+                lambda b=base_dir, r=rows: self._scan_resume_banner_worker(b, r),
+                on_result=self._apply_resume_banner_result,
+            )
+            return []
+
+        self._resume_scan_ctrl.next_generation()
+        detected_payload = self._scan_resume_banner_worker(base_dir, rows)
+        return self._apply_resume_banner_result(detected_payload)
 
     @staticmethod
     def _localize_dept_label(dept: str) -> str:
@@ -3388,18 +4167,79 @@ class Step1ProjectSetupWidget(QWidget):
             self.staff_table.blockSignals(False)
             self.staff_table.setUpdatesEnabled(True)
 
+    def _resolve_unified_project_model(self, active_models: list[str] | None = None) -> str:
+        """Resolve a unified project model name when variants of the same family (e.g. LeoPRT + LeoMFP) coexist."""
+        if active_models is None:
+            active_models = self.get_active_machine_models()
+        current_combo = self.model_combo.currentText().strip()
+        c_low = re.sub(r"\s+", "", current_combo).lower()
+        act_lows = [
+            re.sub(r"\s+", "", m).lower()
+            for m in active_models
+            if m and m not in ("(Chưa định nghĩa)", "(Không áp dụng)")
+        ]
+        if not act_lows:
+            return current_combo
+        if c_low and all(a.startswith(c_low) for a in act_lows):
+            return current_combo
+        if len(act_lows) > 1 and all(a.startswith("leo") for a in act_lows):
+            return "LEO" if current_combo.isupper() and current_combo else "Leo"
+        if len(active_models) == 1:
+            return active_models[0]
+        return current_combo
+
+    def _resolve_project_folder_model(self, row_model: str, active_models: list[str] | None = None) -> str:
+        """Return the project folder model name on disk (unifying variants like LeoPRT/LeoMFP under Leo/LEO)."""
+        unified = (self._resolve_unified_project_model(active_models) or self.state.model_name).strip()
+        u_low = re.sub(r"\s+", "", unified).lower()
+        r_low = re.sub(r"\s+", "", row_model or "").lower()
+        if u_low and r_low and r_low.startswith(u_low):
+            return unified
+        if active_models is None:
+            active_models = self.get_active_machine_models()
+        act_lows = [re.sub(r"\s+", "", m).lower() for m in active_models if m]
+        if r_low.startswith("leo") and len(act_lows) > 1 and all(a.startswith("leo") for a in act_lows):
+            return unified if u_low == "leo" else "Leo"
+        return row_model or unified
+
+    def _engineer_matches_machine(
+        self,
+        eng: StaffAssignment,
+        machine: MachineTarget,
+        project_model: str = "",
+    ) -> bool:
+        """Check whether an active engineer is assigned to a specific machine or its variant/family."""
+        eng_target = (eng.machine_code or "").strip()
+        if eng_target == "(Không áp dụng)":
+            return False
+        if not eng_target or eng_target in ("(Tất cả)", "(Tất cả model)", "(Tất cả mã máy)", "Tất cả", "All", "all"):
+            return True
+        tokens = [re.sub(r"\s+", "", tok.strip()).lower() for tok in re.split(r"[,;]", eng_target) if tok.strip()]
+        m_code = re.sub(r"\s+", "", (machine.machine_code or "").strip()).lower()
+        m_model = re.sub(r"\s+", "", (machine.model_name or "").strip()).lower()
+        all_tokens = {
+            re.sub(r"\s+", "", s).lower()
+            for s in ("(Tất cả)", "(Tất cả model)", "(Tất cả mã máy)", "Tất cả", "All", t("member_roster.model_all"))
+        }
+        for tok in tokens:
+            if tok in all_tokens:
+                return True
+            if tok == m_code or (m_model and (tok == m_model or m_model.startswith(tok))):
+                return True
+        return False
+
     def _sync_models_and_staff_from_machine_table(self, sync_model_combo: bool = True) -> None:
-        """Sync 1.1 Model combo (when Table 1.2 has a single model) and refresh Table 1.3 staff assignments."""
+        """Sync 1.1 Model combo (supporting single model or unified family like Leo*) and refresh Table 1.3."""
         active_models = self.get_active_machine_models()
-        if sync_model_combo and len(active_models) == 1:
-            single_model = active_models[0]
+        if sync_model_combo and active_models:
+            target_combo_model = self._resolve_unified_project_model(active_models)
             current_combo = self.model_combo.currentText().strip()
-            if single_model and single_model != current_combo:
-                self.state.model_name = single_model
+            if target_combo_model and target_combo_model != current_combo:
+                self.state.model_name = target_combo_model
                 self.model_combo.blockSignals(True)
-                if self.model_combo.findText(single_model) < 0:
-                    self.model_combo.addItem(single_model)
-                self.model_combo.setCurrentText(single_model)
+                if self.model_combo.findText(target_combo_model) < 0:
+                    self.model_combo.addItem(target_combo_model)
+                self.model_combo.setCurrentText(target_combo_model)
                 self.model_combo.blockSignals(False)
 
         self._apply_model_matching_to_staff_table(active_models)
@@ -3435,14 +4275,14 @@ class Step1ProjectSetupWidget(QWidget):
             self._is_updating_machine_table = was_updating
 
         active_models = self.get_active_machine_models()
-        if len(active_models) == 1:
-            single_model = active_models[0]
-            if single_model and single_model != self.model_combo.currentText().strip():
-                self.state.model_name = single_model
+        if active_models:
+            target_combo_model = self._resolve_unified_project_model(active_models)
+            if target_combo_model and target_combo_model != self.model_combo.currentText().strip():
+                self.state.model_name = target_combo_model
                 self.model_combo.blockSignals(True)
-                if self.model_combo.findText(single_model) < 0:
-                    self.model_combo.addItem(single_model)
-                self.model_combo.setCurrentText(single_model)
+                if self.model_combo.findText(target_combo_model) < 0:
+                    self.model_combo.addItem(target_combo_model)
+                self.model_combo.setCurrentText(target_combo_model)
                 self.model_combo.blockSignals(False)
 
         self._reload_roster_from_db(force_model_match=True, target_models=active_models)
@@ -3450,12 +4290,12 @@ class Step1ProjectSetupWidget(QWidget):
 
     def _import_roster_from_excel_clicked(self) -> None:
         """Import member roster from Danhsachthanhvien.xlsx / .xlsm and refresh Table 1.3."""
-        base_dir = getattr(self.state, "base_dir", None)
+        app_dir = self._get_app_data_dir()
         try:
             from src.core.member_database import get_member_database_manager
-            db = get_member_database_manager(base_dir=base_dir)
+            db = get_member_database_manager(base_dir=app_dir)
             path = db.get_member_excel_path()
-            if not path.exists():
+            if not safe_is_file(path):
                 QMessageBox.warning(
                     self,
                     t("leader.step1.msg_roster_not_found_title"),
@@ -3474,18 +4314,21 @@ class Step1ProjectSetupWidget(QWidget):
     def _open_manage_roster_dialog(self) -> None:
         """Open the Member Roster Management Dialog."""
         from src.gui.member_roster_dialog import MemberRosterDialog
-        base_dir = getattr(self.state, "base_dir", None)
-        dlg = MemberRosterDialog(parent=self, base_dir=base_dir)
+        app_dir = self._get_app_data_dir()
+        dlg = MemberRosterDialog(parent=self, base_dir=app_dir)
         dlg.roster_changed.connect(self._reload_roster_from_db)
-        dlg.exec()
+        try:
+            dlg.exec()
+        finally:
+            dlg.deleteLater()
         self._reload_roster_from_db()
 
     def _reload_roster_from_db(self, force_model_match: bool = False, target_models: list[str] | None = None) -> None:
         """Reload roster from database and update staff table while preserving assignments."""
-        base_dir = getattr(self.state, "base_dir", None)
+        app_dir = self._get_app_data_dir()
         try:
             from src.core.member_database import get_member_database_manager
-            db = get_member_database_manager(base_dir=base_dir)
+            db = get_member_database_manager(base_dir=app_dir)
             members = db.get_members(active_only=True)
             if not members:
                 if force_model_match:
@@ -3626,21 +4469,41 @@ class Step1ProjectSetupWidget(QWidget):
             self.staff_table.setUpdatesEnabled(True)
 
     def _get_settings_path(self) -> Path:
-        base_dir = getattr(self.state, "base_dir", None)
-        if base_dir:
-            base_path = Path(base_dir)
-            if (base_path / "config").exists() or "pytest" in str(base_path).lower() or "temp" in str(base_path).lower():
-                return base_path / "config" / "settings.json"
-        if "PYTEST_CURRENT_TEST" in os.environ:
-            if base_dir:
-                return Path(base_dir) / "config" / "settings.json"
-            import tempfile
+        """Always store config/settings.json under local app_install_dir (never UNC workspace_root)."""
+        p = self.parent()
+        while p is not None:
+            explicit_cfg = getattr(p, "config_path", None)
+            if explicit_cfg is not None:
+                return Path(explicit_cfg)
+            p = p.parent()
+        return get_default_settings_path(app_dir=self._get_app_data_dir())
 
-            return Path(tempfile.gettempdir()) / "ssbom_pytest_isolated" / "settings.json"
-        cand_local = Path("config/settings.json")
-        if cand_local.parent.exists():
-            return cand_local
-        return Path("config/settings.json")
+    def _persist_base_dir_if_valid(
+        self,
+        raw_path: str | Path,
+        *,
+        require_accessible: bool = True,
+        async_unc: bool | None = None,
+    ) -> None:
+        """Persist validated paths.base_dir without blocking UI thread on offline UNC."""
+        clean = str(raw_path).strip().strip('"').strip("'") if raw_path is not None else ""
+        if not clean or is_incomplete_unc_path(clean):
+            return
+        cfg_path = self._get_settings_path()
+        if is_unc_path(clean) and require_accessible and should_run_async(async_unc):
+            self._persist_base_dir_ctrl.submit(
+                lambda c=clean, cp=cfg_path: save_persisted_workspace_base_dir(
+                    c, config_path=cp, require_accessible=True, timeout=0.35
+                ),
+                on_result=lambda _ok: None,
+            )
+            return
+        save_persisted_workspace_base_dir(
+            clean,
+            config_path=cfg_path,
+            require_accessible=require_accessible,
+            timeout=0.35,
+        )
 
     def _is_registered_combo_model(self, model_name: str) -> bool:
         """True only when model_name is an explicit item in model_combo (prevents per-keystroke pollution)."""
@@ -3712,7 +4575,7 @@ class Step1ProjectSetupWidget(QWidget):
         except Exception as exc:
             logger.warning("Could not save project config to %s: %s", cfg_path, exc)
 
-    def _load_project_config_for_model(self, model: str) -> bool:
+    def _load_project_config_for_model(self, model: str, *, sync_staff: bool = True) -> bool:
         """Load saved machines and stage for the model from settings.json.
 
         Returns True if a saved configuration exists for this model (even if machines is empty).
@@ -3787,13 +4650,14 @@ class Step1ProjectSetupWidget(QWidget):
             finally:
                 self._is_updating_machine_table = was_updating
 
-            self._sync_staff_machine_options()
+            if sync_staff:
+                self._sync_staff_machine_options()
             return True
         except Exception as exc:
             logger.warning("Could not load project config for model %s: %s", model, exc)
             return False
 
-    def _populate_defaults_for_model(self, model: str) -> None:
+    def _populate_defaults_for_model(self, model: str, *, sync_staff: bool = True) -> None:
         """Fallback when no configuration is saved for this model."""
         was_updating = self._is_updating_machine_table
         self._is_updating_machine_table = True
@@ -3832,20 +4696,21 @@ class Step1ProjectSetupWidget(QWidget):
         finally:
             self._is_updating_machine_table = was_updating
 
-        self._sync_staff_machine_options()
+        if sync_staff:
+            self._sync_staff_machine_options()
 
     def _populate_defaults(self) -> None:
         """Populate initial machine codes and roster."""
-        has_saved = self._load_project_config_for_model(self.state.model_name)
+        has_saved = self._load_project_config_for_model(self.state.model_name, sync_staff=False)
         if not has_saved:
-            self._populate_defaults_for_model(self.state.model_name)
+            self._populate_defaults_for_model(self.state.model_name, sync_staff=False)
 
-        # Try loading roster from MemberDatabaseManager
-        base_dir = getattr(self.state, "base_dir", None)
+        # Try loading roster from MemberDatabaseManager (anchored strictly to app_install_dir)
+        app_dir = self._get_app_data_dir()
         members_data = []
         try:
             from src.core.member_database import get_member_database_manager, MemberRecord
-            db = get_member_database_manager(base_dir=base_dir)
+            db = get_member_database_manager(base_dir=app_dir)
             members = db.get_members(active_only=True)
             if members:
                 members_data = members
@@ -3932,9 +4797,14 @@ class Step1ProjectSetupWidget(QWidget):
                 self.staff_table.setCellWidget(r, 4, combo_sub)
                 combo_sub.currentTextChanged.connect(lambda txt, row=r: self._on_staff_subunit_combo_changed(row, txt))
 
-            # Synchronize dynamic dropdown options for column "Mã máy"
-            self._sync_staff_machine_options()
+            # Synchronize dynamic dropdown options for column "Mã máy".
+            # Avoid blocking constructor/UI thread with synchronous full-share UNC scandir;
+            # defer UNC resume-banner discovery onto the next event-loop tick (async QThreadPool).
+            defer_unc = bool(self.state.base_dir and is_unc_path(self.state.base_dir))
+            self._sync_staff_machine_options(refresh_banner=not defer_unc)
             self._filter_staff_table()
+            if defer_unc:
+                QTimer.singleShot(0, self.refresh_resume_banner)
         finally:
             self.staff_table.blockSignals(False)
             self.staff_table.setUpdatesEnabled(True)
@@ -3956,7 +4826,15 @@ class Step1ProjectSetupWidget(QWidget):
             self.machine_table.setItem(r, 1, QTableWidgetItem(init_code))
 
             # Column 2: Loại Máy (Model)
-            detected_model = model_name or self.dict_service.get_model_for_machine_code(init_code, self.state.model_name)
+            dict_mod = self.dict_service.get_model_for_machine_code(init_code, "")
+            if (
+                dict_mod
+                and model_name
+                and re.sub(r"\s+", "", dict_mod).lower().startswith(re.sub(r"\s+", "", model_name).lower())
+            ):
+                detected_model = dict_mod
+            else:
+                detected_model = model_name or dict_mod or self.state.model_name
             item_model = QTableWidgetItem(detected_model)
             item_model.setFont(QFont("Calibri", 10, QFont.Weight.Bold))
             item_model.setForeground(QColor("#0F6CBD"))
@@ -4331,7 +5209,7 @@ class Step1ProjectSetupWidget(QWidget):
         if row < len(self.state.staff_roster):
             self.state.staff_roster[row].sub_unit = txt
 
-    def _sync_staff_machine_options(self) -> None:
+    def _sync_staff_machine_options(self, *, refresh_banner: bool = True) -> None:
         """Dynamically sync 'Tên máy' combo options in staff_table with dictionary and active models."""
         active_models: list[str] = []
         for mr in range(self.machine_table.rowCount()):
@@ -4351,6 +5229,31 @@ class Step1ProjectSetupWidget(QWidget):
         for m in dict_models:
             if m not in options:
                 options.append(m)
+
+        if hasattr(self, "combo_staff_model_filter"):
+            cur_mf = self.combo_staff_model_filter.currentData() or self.combo_staff_model_filter.currentText().strip()
+            self.combo_staff_model_filter.blockSignals(True)
+            self.combo_staff_model_filter.clear()
+            self.combo_staff_model_filter.addItem(t("common.all"), "")
+            filter_models: list[str] = []
+            combo_m = self.model_combo.currentText().strip()
+            if combo_m and combo_m not in filter_models:
+                filter_models.append(combo_m)
+            for m in active_models:
+                if m not in filter_models:
+                    filter_models.append(m)
+            for m in dict_models:
+                if m not in filter_models:
+                    filter_models.append(m)
+            for fm in filter_models:
+                self.combo_staff_model_filter.addItem(fm, fm)
+            if cur_mf and cur_mf not in (t("common.all"), "Tất cả", ""):
+                idx_mf = self.combo_staff_model_filter.findData(cur_mf)
+                if idx_mf < 0:
+                    idx_mf = self.combo_staff_model_filter.findText(str(cur_mf))
+                if idx_mf >= 0:
+                    self.combo_staff_model_filter.setCurrentIndex(idx_mf)
+            self.combo_staff_model_filter.blockSignals(False)
 
         self.staff_table.setUpdatesEnabled(False)
         self.staff_table.blockSignals(True)
@@ -4420,7 +5323,8 @@ class Step1ProjectSetupWidget(QWidget):
             self.staff_table.setUpdatesEnabled(True)
         auto_fit_table_columns(self.machine_table)
         auto_fit_table_columns(self.staff_table)
-        self.refresh_resume_banner()
+        if refresh_banner:
+            self.refresh_resume_banner()
 
     def _on_staff_checkbox_toggled(self, row: int, checked: bool) -> None:
         """Handle toggling of 'Áp dụng' checkbox for a member."""
@@ -4464,12 +5368,12 @@ class Step1ProjectSetupWidget(QWidget):
             if not checked:
                 self.staff_table.setRowHidden(row, True)
 
-    def _on_base_dir_text_changed(self, text: str) -> None:
-        """Reset step1_completed when base directory path is changed so folders are recreated in new root."""
-        clean = text.strip()
-        if not clean:
-            return
-        new_base = Path(clean)
+    def _apply_base_dir_memory_state(self, clean: str) -> bool:
+        """Update in-memory workspace_root without touching disk/SMB. Returns True if changed."""
+        if not clean or is_incomplete_unc_path(clean):
+            return False
+        norm = normalize_cross_factory_unc_path(clean) if is_unc_path(clean) else clean
+        new_base = Path(norm)
         old_base = getattr(self.state, "base_dir", None)
         if old_base is None or str(new_base) != str(old_base):
             self.state.base_dir = new_base
@@ -4477,28 +5381,92 @@ class Step1ProjectSetupWidget(QWidget):
             if getattr(self.state, "step1_completed", False):
                 self.state.step1_completed = False
                 self.step_completed.emit(False)
-            self.refresh_resume_banner()
+            return True
+        return False
+
+    def _on_base_dir_text_changed(self, text: str) -> None:
+        """Pure in-memory update + debounced resume-banner scan (ZERO SMB I/O per keystroke)."""
+        clean = text.strip().strip('"').strip("'")
+        if not clean or is_incomplete_unc_path(clean):
+            self._base_dir_debounce_timer.stop()
+            self._resume_scan_ctrl.cancel()
+            return
+        changed = self._apply_base_dir_memory_state(clean)
+        if changed:
+            self._base_dir_debounce_timer.start()
+
+    def _on_base_dir_editing_finished(self) -> None:
+        self._base_dir_debounce_timer.stop()
+        clean = self.edit_base_dir.text().strip().strip('"').strip("'")
+        if not clean or is_incomplete_unc_path(clean):
+            return
+        norm = normalize_cross_factory_unc_path(clean) if is_unc_path(clean) else clean
+        if norm != self.edit_base_dir.text().strip():
+            self.edit_base_dir.blockSignals(True)
+            self.edit_base_dir.setText(norm)
+            self.edit_base_dir.blockSignals(False)
+        self._apply_base_dir_memory_state(norm)
+        self._persist_base_dir_if_valid(norm)
+        self.refresh_resume_banner()
+
+    def _on_base_dir_debounce_timeout(self) -> None:
+        clean = self.edit_base_dir.text().strip().strip('"').strip("'")
+        if not clean or is_incomplete_unc_path(clean):
+            return
+        self._apply_base_dir_memory_state(clean)
+        self._persist_base_dir_if_valid(clean)
+        self.refresh_resume_banner()
 
     def _browse_base_dir(self) -> None:
-        d = QFileDialog.getExistingDirectory(self, t("leader.step1.dlg_browse_base_dir"), self.edit_base_dir.text())
+        start_dir = safe_dialog_start_dir(self.edit_base_dir.text(), fallback=self._get_app_data_dir())
+        d = QFileDialog.getExistingDirectory(self, t("leader.step1.dlg_browse_base_dir"), start_dir)
         if d:
-            self.edit_base_dir.setText(d)
-            self._on_base_dir_text_changed(d)
+            clean = d.strip().strip('"').strip("'")
+            norm = normalize_cross_factory_unc_path(clean) if is_unc_path(clean) else clean
+            self._base_dir_debounce_timer.stop()
+            self.edit_base_dir.blockSignals(True)
+            self.edit_base_dir.setText(norm)
+            self.edit_base_dir.blockSignals(False)
+            self._apply_base_dir_memory_state(norm)
+            self._persist_base_dir_if_valid(norm, require_accessible=not is_unc_path(norm))
+            self.refresh_resume_banner()
 
     def _open_base_dir(self) -> None:
-        p = Path(self.edit_base_dir.text())
-        if not p.exists():
-            p = self.state.base_dir
+        raw_txt = self.edit_base_dir.text().strip().strip('"').strip("'")
+        target: Path | None = None
+        if raw_txt and not is_incomplete_unc_path(raw_txt):
+            if is_unc_path(raw_txt):
+                resolved = resolve_accessible_unc_path(raw_txt, timeout=0.4)
+                if resolved and safe_is_dir(resolved):
+                    target = Path(resolved)
+            elif safe_is_dir(raw_txt):
+                target = Path(raw_txt)
+        if target is None:
+            fb = self.state.base_dir
+            if fb and not is_incomplete_unc_path(fb):
+                if is_unc_path(fb):
+                    resolved_fb = resolve_accessible_unc_path(fb, timeout=0.4)
+                    if resolved_fb and safe_is_dir(resolved_fb):
+                        target = Path(resolved_fb)
+                elif safe_is_dir(fb):
+                    target = fb
+        if target is None:
+            return
         try:
-            os.startfile(str(p))
+            os.startfile(str(target))
         except Exception:
-            subprocess.Popen(["explorer", str(p)], shell=True)
+            subprocess.Popen(["explorer", str(target)], shell=False)
 
-    def _filter_staff_table(self, dept_or_checked: Any = None) -> None:
-        if isinstance(dept_or_checked, str):
-            dept_clean = dept_or_checked.strip()
-        else:
-            dept_clean = self.combo_dept_filter.currentText().strip()
+    def _filter_staff_table(self, _arg: Any = None) -> None:
+        dept_clean = self.combo_dept_filter.currentText().strip()
+        model_filter_val = ""
+        if hasattr(self, "combo_staff_model_filter"):
+            raw_mf = self.combo_staff_model_filter.currentData()
+            txt_mf = self.combo_staff_model_filter.currentText().strip()
+            if raw_mf is not None:
+                model_filter_val = str(raw_mf).strip()
+            elif txt_mf not in ("Tất cả", t("common.all"), ""):
+                model_filter_val = txt_mf
 
         only_assigned = getattr(self, "chk_only_assigned_model", None) is not None and self.chk_only_assigned_model.isChecked()
         for r in range(self.staff_table.rowCount()):
@@ -4522,7 +5490,19 @@ class Step1ProjectSetupWidget(QWidget):
                         is_checked = chk.isChecked()
                 model_matches = is_checked
 
-            self.staff_table.setRowHidden(r, not (dept_matches and model_matches))
+            specific_model_matches = True
+            if model_filter_val:
+                combo_m = self.staff_table.cellWidget(r, 3)
+                cell_m = combo_m.currentText().strip() if isinstance(combo_m, QComboBox) else (
+                    self.staff_table.item(r, 3).text().strip() if self.staff_table.item(r, 3) else ""
+                )
+                allowed_m = self.state.staff_roster[r].allowed_models if r < len(self.state.staff_roster) else ""
+                specific_model_matches = (
+                    self._matches_model(cell_m, model_filter_val)
+                    or self._matches_model(allowed_m, model_filter_val)
+                )
+
+            self.staff_table.setRowHidden(r, not (dept_matches and model_matches and specific_model_matches))
 
     def _set_all_staff_checked(self, checked: bool) -> None:
         active_models = self.get_active_machine_models()
@@ -4607,13 +5587,57 @@ class Step1ProjectSetupWidget(QWidget):
                         self.state.staff_roster[r].machine_code = mach
                 visible_idx += 1
 
-    def sync_state_from_ui(self) -> None:
-        """Sync UI data back to LeaderSessionState."""
+    def sync_state_from_ui(
+        self,
+        *,
+        dir_index: MachineDirIndex | None = None,
+        detected_infos: dict[str, dict[str, Any]] | None = None,
+        inspect_files: bool = True,
+        resolve_dirs: bool = True,
+    ) -> None:
+        """Sync UI data back to LeaderSessionState, reusing cached directory index & project infos.
+
+        Skips filesystem directory resolution and workbook inspection for ``is_excluded=True`` rows.
+        Pass ``inspect_files=False`` (or ``resolve_dirs=False``) for a lightweight sync before
+        launching auxiliary dialogs such as PLMDownloadDialog.
+        """
         self.state.model_name = self.model_combo.currentText().strip()
-        self.state.base_dir = Path(self.edit_base_dir.text().strip())
+        raw_base = self.edit_base_dir.text().strip().strip('"').strip("'")
+        if raw_base and not is_incomplete_unc_path(raw_base):
+            norm_base = normalize_cross_factory_unc_path(raw_base) if is_unc_path(raw_base) else raw_base
+            self.state.base_dir = Path(norm_base)
+
+        shared_index = dir_index
+        if (
+            resolve_dirs
+            and shared_index is None
+            and self.state.base_dir
+            and not is_incomplete_unc_path(self.state.base_dir)
+        ):
+            shared_index = MachineDirIndex(self.state.base_dir)
+        eff_base = (
+            shared_index.base_dir
+            if (shared_index is not None and shared_index.accessible and shared_index.base_dir is not None)
+            else self.state.base_dir
+        )
 
         # Sync machines
         self.state.machines.clear()
+        active_models_for_folder = self.get_active_machine_models()
+        is_canonical_unc = is_canonical_so_sanh_root(self.state.base_dir)
+        use_hierarchy = (is_canonical_unc or getattr(self.state, "use_date_hierarchy", False))
+        stage_txt = self.stage_combo.currentText().strip().upper()
+        if "PMT" in stage_txt:
+            stage_code = "PMT"
+        elif "DMT" in stage_txt:
+            stage_code = "DMT"
+        elif "PP" in stage_txt:
+            stage_code = "PP"
+        else:
+            stage_code = "MP"
+        now = datetime.datetime.now()
+        year_month = f"{now.year}.{now.month:02d}"
+
         for r in range(self.machine_table.rowCount()):
             code_item = self.machine_table.item(r, 1)
             code = code_item.text().strip().upper() if code_item else ""
@@ -4625,6 +5649,8 @@ class Step1ProjectSetupWidget(QWidget):
             if not row_model or row_model == "(Chưa định nghĩa)":
                 row_model = self.dict_service.get_model_for_machine_code(code, self.state.model_name)
 
+            folder_model = self._resolve_project_folder_model(row_model, active_models_for_folder)
+
             chk_w = self.machine_table.cellWidget(r, 3)
             is_excluded = False
             if chk_w:
@@ -4632,45 +5658,46 @@ class Step1ProjectSetupWidget(QWidget):
                 if chk:
                     is_excluded = chk.isChecked()
 
-            stage_txt = self.stage_combo.currentText().strip().upper()
-            if "PMT" in stage_txt:
-                stage_code = "PMT"
-            elif "DMT" in stage_txt:
-                stage_code = "DMT"
-            elif "PP" in stage_txt:
-                stage_code = "PP"
-            else:
-                stage_code = "MP"
-
-            now = datetime.datetime.now()
-            year_month = f"{now.year}.{now.month:02d}"
-            is_canonical_unc = "SO SANH PLM-CTTT-R3" in str(self.state.base_dir).upper()
-            use_hierarchy = (is_canonical_unc or getattr(self.state, "use_date_hierarchy", False))
-
             if use_hierarchy:
-                target_folder = self.state.base_dir / row_model / stage_code / year_month / code
+                target_folder = self.state.base_dir / folder_model / stage_code / year_month / code
             else:
-                target_folder = self.state.base_dir / row_model / code
+                target_folder = self.state.base_dir / folder_model / code
 
             custom_dir_raw = code_item.data(Qt.ItemDataRole.UserRole) if code_item else None
             custom_dir = Path(str(custom_dir_raw)) if custom_dir_raw else None
-            existing_dir = resolve_existing_machine_dir(
-                self.state.base_dir,
-                row_model,
-                code,
-                custom_dir or target_folder,
-            )
+            cached_info = detected_infos.get(code) if detected_infos else None
             plm_p: Path | None = None
             r3_p: Path | None = None
             bom_p: Path | None = None
             is_flt = False
-            if existing_dir is not None:
-                target_folder = existing_dir
-                info = inspect_machine_project_dir(existing_dir, machine_code=code, base_dir=self.state.base_dir)
-                plm_p = info.get("plm_file")
-                r3_p = info.get("r3_file")
-                bom_p = info.get("bom_file")
-                is_flt = bool(info.get("is_filtered", False))
+            if is_excluded:
+                if custom_dir is not None:
+                    target_folder = custom_dir
+            elif cached_info is not None and cached_info.get("folder_path") is not None:
+                target_folder = Path(cached_info["folder_path"])
+                plm_p = cached_info.get("plm_file")
+                r3_p = cached_info.get("r3_file")
+                bom_p = cached_info.get("bom_file")
+                is_flt = bool(cached_info.get("is_filtered", False))
+            elif resolve_dirs:
+                def_target = custom_dir if (shared_index is not None and (shared_index._all_models_scanned or not shared_index.accessible)) else (custom_dir or target_folder)
+                existing_dir = resolve_existing_machine_dir(
+                    eff_base,
+                    folder_model,
+                    code,
+                    def_target,
+                    dir_index=shared_index,
+                )
+                if existing_dir is not None:
+                    target_folder = existing_dir
+                    if inspect_files:
+                        info = inspect_machine_project_dir(existing_dir, machine_code=code, base_dir=eff_base)
+                        plm_p = info.get("plm_file")
+                        r3_p = info.get("r3_file")
+                        bom_p = info.get("bom_file")
+                        is_flt = bool(info.get("is_filtered", False))
+            elif custom_dir is not None:
+                target_folder = custom_dir
 
             m = MachineTarget(
                 machine_code=code,
@@ -4723,7 +5750,10 @@ class Step1ProjectSetupWidget(QWidget):
         from src.gui.pcd_plan_dialog import PCDPlanScanDialog
         dlg = PCDPlanScanDialog(mailer=self.mailer, parent=self)
         dlg.projects_created.connect(self._on_pcd_projects_created)
-        dlg.exec()
+        try:
+            dlg.exec()
+        finally:
+            dlg.deleteLater()
 
     def _on_pcd_projects_created(self, created_folders: list[Any]) -> None:
         """Handle created project directories from PCDPlanScanDialog, populating Table 1.2."""
@@ -4779,9 +5809,10 @@ class Step1ProjectSetupWidget(QWidget):
         deadline_verify = (today + datetime.timedelta(days=5)).strftime("%d.%m.%Y")
 
         from collections import defaultdict
+        active_model_names = [m.model_name for m in active_machines if m.model_name]
         machines_by_model: dict[str, list[MachineTarget]] = defaultdict(list)
         for m in active_machines:
-            mod = m.model_name or self.state.model_name
+            mod = self._resolve_project_folder_model(m.model_name or self.state.model_name, active_model_names)
             machines_by_model[mod].append(m)
 
         total_models = len(machines_by_model)
@@ -4812,7 +5843,10 @@ class Step1ProjectSetupWidget(QWidget):
                     qty=qty,
                 )
             )
-            dlg.exec()
+            try:
+                dlg.exec()
+            finally:
+                dlg.deleteLater()
 
     def create_model_folder_structure(self, model_name: str | None = None, force_date_hierarchy: bool | None = None) -> Path:
         """Canonical folder creation for a specific model with phase and Year.Month (YYYY.MM)."""
@@ -4830,7 +5864,7 @@ class Step1ProjectSetupWidget(QWidget):
         now = datetime.datetime.now()
         year_month = f"{now.year}.{now.month:02d}"
 
-        is_canonical_unc = "SO SANH PLM-CTTT-R3" in str(self.state.base_dir).upper()
+        is_canonical_unc = is_canonical_so_sanh_root(self.state.base_dir)
         use_hierarchy = (
             force_date_hierarchy
             if force_date_hierarchy is not None
@@ -4880,20 +5914,23 @@ class Step1ProjectSetupWidget(QWidget):
         # Locate formnguoidung template (check local base_dir or canonical UNC)
         src_template: Path | None = None
         cand = self.state.base_dir / "formnguoidung.xlsm"
-        unc_template = Path(
-            r"\\fstvn01\Data\00_KDTVN Common(KDTVN共通)\⑤Production Engineering(製造技術)"
+        raw_unc_template = (
+            r"\\fstvn01.kdtvn.local\Data\00_KDTVN Common(KDTVN共通)\⑤Production Engineering(製造技術)"
             r"\Hang muc can luu\Vinh\Pm_sosanhBOM\formnguoidung.xlsm"
         )
-        if cand.exists():
+        if safe_is_file(cand):
             src_template = cand
-        elif unc_template.exists():
-            src_template = unc_template
+        else:
+            resolved_tpl = resolve_accessible_unc_path(raw_unc_template, timeout=0.35)
+            if resolved_tpl and safe_is_file(resolved_tpl):
+                src_template = Path(resolved_tpl)
 
         # Group machines by model so each model gets its own isolated folder hierarchy!
         from collections import defaultdict
+        active_model_names = [m.model_name for m in active_machines if m.model_name]
         machines_by_model: dict[str, list[MachineTarget]] = defaultdict(list)
         for m in active_machines:
-            mod = m.model_name or self.state.model_name
+            mod = self._resolve_project_folder_model(m.model_name or self.state.model_name, active_model_names)
             machines_by_model[mod].append(m)
 
         summary_lines = []
@@ -4919,11 +5956,10 @@ class Step1ProjectSetupWidget(QWidget):
                 m_dir.mkdir(parents=True, exist_ok=True)
                 m.folder_path = m_dir
 
-                # Relevant engineers for this machine based on Model/Tên máy or specific machine code
+                # Relevant engineers for this machine based on Model/Tên máy, variant, or specific machine code
                 assigned_engineers = [
                     e for e in active_engineers
-                    if e.machine_code in (m.model_name, m.machine_code, "(Tất cả)", "(Tất cả model)", "(Tất cả mã máy)", "Tất cả", "")
-                    or ("," in e.machine_code and m.model_name in [p.strip() for p in e.machine_code.split(",")])
+                    if self._engineer_matches_machine(e, m, project_model=mod_name)
                 ]
                 if not assigned_engineers:
                     assigned_engineers = active_engineers
@@ -4960,6 +5996,7 @@ class Step1ProjectSetupWidget(QWidget):
                     {
                         "machine_code": m.machine_code,
                         "model_name": mod_name,
+                        "variant_model": m.model_name or mod_name,
                         "stage": m.phase,
                         "step1_completed": True,
                         "last_active_step": 1,
@@ -5023,8 +6060,18 @@ class Step2DataSourcingWidget(QWidget):
     def __init__(self, state: LeaderSessionState, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.state = state
+        self._sourcing_scan_ctrl = GenerationalScanController(self)
         self._init_ui()
         get_i18n().subscribe(self.retranslate_ui)
+
+    def closeEvent(self, event: Any) -> None:
+        if hasattr(self, "_sourcing_scan_ctrl"):
+            self._sourcing_scan_ctrl.dispose()
+        try:
+            get_i18n().unsubscribe(self.retranslate_ui)
+        except Exception:
+            pass
+        super().closeEvent(event)
 
     def _init_ui(self) -> None:
         layout = QVBoxLayout(self)
@@ -5185,7 +6232,55 @@ class Step2DataSourcingWidget(QWidget):
         self.btn_standalone_filter.setText(t("leader.step2.btn_standalone_filter"))
         self.btn_standalone_filter.setToolTip(t("leader.step2.tip_standalone_filter"))
         self.btn_refresh_sourcing.setText(t("leader.step2.btn_refresh_sourcing"))
-        self.refresh_sourcing_table()
+        self._retranslate_cached_rows()
+
+    @staticmethod
+    def _date_edit_qss(is_dark: bool) -> str:
+        dt_bg = "#151D2A" if is_dark else "#FFFFFF"
+        dt_fg = "#F1F5F9" if is_dark else "#0F172A"
+        dt_bd = "#2A374A" if is_dark else "#CBD5E1"
+        dt_dis_bg = "#111722" if is_dark else "#F1F5F9"
+        dt_dis_fg = "#64748B"
+        return (
+            f"QDateEdit {{ background-color: {dt_bg}; color: {dt_fg}; font-size: 11px; padding: 2px 4px; border: 1px solid {dt_bd}; border-radius: 3px; }}"
+            f"QDateEdit:disabled {{ background-color: {dt_dis_bg}; color: {dt_dis_fg}; }}"
+        )
+
+    def apply_theme_styles(self, is_dark: bool) -> None:
+        """Restyle existing Step 2 cell widgets without triggering any SMB scan or auto-routing."""
+        qss = self._date_edit_qss(is_dark)
+        for r in range(self.sourcing_table.rowCount()):
+            w = self.sourcing_table.cellWidget(r, 2)
+            if isinstance(w, QDateEdit):
+                w.setStyleSheet(qss)
+
+    def _retranslate_cached_rows(self) -> None:
+        """Re-render cached sourcing table labels & date formats (ZERO SMB I/O or auto-routing)."""
+        fmt = get_date_display_format()
+        for r in range(self.sourcing_table.rowCount()):
+            w = self.sourcing_table.cellWidget(r, 2)
+            if isinstance(w, QDateEdit):
+                w.setDisplayFormat(fmt)
+            for col in (3, 4):
+                it = self.sourcing_table.item(r, col)
+                if it is None:
+                    continue
+                meta = it.data(Qt.ItemDataRole.UserRole)
+                if isinstance(meta, tuple) and len(meta) == 2:
+                    kind, sz_kb = meta
+                    if kind == "archived":
+                        it.setText(t("leader.step2.status_archived_kb", size=sz_kb))
+                    elif kind == "ready":
+                        it.setText(t("leader.step2.status_ready_kb", size=sz_kb))
+                    else:
+                        it.setText(t("leader.step2.status_missing_file"))
+            it_flt = self.sourcing_table.item(r, 5)
+            if it_flt is not None:
+                is_flt = it_flt.data(Qt.ItemDataRole.UserRole)
+                if isinstance(is_flt, bool):
+                    it_flt.setText(
+                        t("leader.step2.status_filtered") if is_flt else t("leader.step2.status_not_filtered")
+                    )
 
     def _on_common_date_changed(self, new_date: QDate) -> None:
         """When common date is updated, synchronize all rows in the sourcing table immediately."""
@@ -5225,66 +6320,173 @@ class Step2DataSourcingWidget(QWidget):
         if row < len(active_machines):
             active_machines[row].custom_date = dt_str
 
-    def _resolve_existing_active_machine_dirs(self) -> dict[str, Path]:
-        """Resolve existing on-disk folders for active machines without creating empty directories."""
+    def _resolve_existing_active_machine_dirs(
+        self,
+        *,
+        dir_index: MachineDirIndex | None = None,
+    ) -> dict[str, Path]:
+        """Resolve existing on-disk folders for active machines sharing one MachineDirIndex."""
         known_dirs: dict[str, Path] = {}
         active_machines = [m for m in self.state.machines if not m.is_excluded]
+        if not active_machines:
+            return known_dirs
+        shared_index = dir_index
+        if shared_index is None and self.state.base_dir and not is_incomplete_unc_path(self.state.base_dir):
+            shared_index = MachineDirIndex(self.state.base_dir)
         for m in active_machines:
             code_up = m.machine_code.strip().upper()
             if not code_up:
                 continue
-            cand_dir: Path | None = None
-            if m.folder_path and m.folder_path.exists() and m.folder_path.is_dir():
-                cand_dir = m.folder_path
-            elif self.state.base_dir and self.state.base_dir.exists():
-                cand_dir = resolve_existing_machine_dir(
-                    self.state.base_dir,
-                    m.model_name or self.state.model_name,
-                    code_up,
-                    m.folder_path,
-                )
-            if cand_dir is not None and cand_dir.is_dir():
+            cand_dir = resolve_existing_machine_dir(
+                self.state.base_dir,
+                m.model_name or self.state.model_name,
+                code_up,
+                m.folder_path,
+                dir_index=shared_index,
+            )
+            if cand_dir is not None and safe_is_dir(cand_dir):
                 m.folder_path = cand_dir
                 known_dirs[code_up] = cand_dir
         return known_dirs
 
-    def _auto_route_model_files_to_machine_dirs(self) -> BOMSyncSummary:
+    def _auto_route_model_files_to_machine_dirs(
+        self,
+        *,
+        dir_index: MachineDirIndex | None = None,
+        extra_source_dirs: Sequence[Path | str] | None = None,
+    ) -> BOMSyncSummary:
         """Automatically route outer PLM_* / R3_* BOM files into existing <MachineCode> folders (archiving superseded copies to capnhat/old/)."""
         summary = BOMSyncSummary()
         active_machines = [m for m in self.state.machines if not m.is_excluded]
         if not active_machines:
             return summary
 
-        known_dirs = self._resolve_existing_active_machine_dirs()
+        shared_index = dir_index
+        if shared_index is None and self.state.base_dir and not is_incomplete_unc_path(self.state.base_dir):
+            shared_index = MachineDirIndex(self.state.base_dir)
+        eff_base = (
+            shared_index.base_dir
+            if (shared_index is not None and shared_index.accessible and shared_index.base_dir is not None)
+            else None
+        )
+        known_dirs = self._resolve_existing_active_machine_dirs(dir_index=shared_index)
         search_dirs: list[Path] = []
-        if self.state.base_dir and self.state.base_dir.exists():
-            search_dirs.append(self.state.base_dir)
+        seen_search: set[str] = set()
 
-        unique_models = set(m.model_name or self.state.model_name for m in active_machines)
-        for mod_name in unique_models:
-            if not mod_name:
-                continue
-            model_dir = self.state.base_dir / mod_name
-            for d in (model_dir, model_dir / "PLM", model_dir / "R3"):
-                if d.exists() and d not in search_dirs:
-                    search_dirs.append(d)
+        def _append_search_dir(cand: Path | str | None) -> Optional[Path]:
+            if not cand:
+                return None
+            raw_s = str(cand).strip().strip('"').strip("'")
+            if not raw_s or is_incomplete_unc_path(raw_s):
+                return None
+            if is_unc_path(raw_s):
+                acc = resolve_accessible_unc_path(raw_s, timeout=0.35)
+                if not acc:
+                    return None
+                p_obj = Path(acc)
+            else:
+                p_obj = Path(raw_s)
+            if not safe_is_dir(p_obj):
+                return None
+            try:
+                key = str(p_obj.resolve()).lower()
+            except OSError:
+                key = str(p_obj).lower()
+            if key not in seen_search:
+                seen_search.add(key)
+                search_dirs.append(p_obj)
+            return p_obj
+
+        def _collect_model_subdir_names(codes_and_models: Sequence[tuple[str, str]]) -> list[str]:
+            names: list[str] = []
+            seen_low: set[str] = set()
+            dict_svc = None
+            try:
+                dict_svc = get_machine_dict_service()
+            except Exception:
+                dict_svc = None
+
+            def _add_name(raw_m: str | None) -> None:
+                c = str(raw_m or "").strip()
+                if not c or c.startswith("--"):
+                    return
+                san = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", c).strip(" .")
+                for cand in (san, "".join(san.split())):
+                    if cand and cand.lower() not in seen_low:
+                        seen_low.add(cand.lower())
+                        names.append(cand)
+
+            for code_val, mod_val in codes_and_models:
+                _add_name(mod_val)
+                if dict_svc is not None and code_val:
+                    try:
+                        info = dict_svc.extract_and_lookup_material(code_val)
+                        if info and info.machine_name:
+                            _add_name(info.machine_name)
+                    except Exception:
+                        pass
+            _add_name(self.state.model_name)
+            return names
+
+        unique_models = _collect_model_subdir_names(
+            [(m.machine_code, m.model_name or self.state.model_name) for m in active_machines]
+        )
+        if eff_base is not None:
+            _append_search_dir(eff_base)
+            for mod_name in unique_models:
+                model_dir = eff_base / mod_name
+                for d in (model_dir, model_dir / "PLM", model_dir / "R3"):
+                    _append_search_dir(d)
+
+        for extra_raw in extra_source_dirs or ():
+            extra_resolved = _append_search_dir(extra_raw)
+            if extra_resolved is not None:
+                for mod_name in unique_models:
+                    sub_mod = extra_resolved / mod_name
+                    for d in (sub_mod, sub_mod / "PLM", sub_mod / "R3"):
+                        _append_search_dir(d)
+                if not is_canonical_so_sanh_root(extra_resolved):
+                    try:
+                        with os.scandir(extra_resolved) as it:
+                            for entry in it:
+                                try:
+                                    if not entry.is_dir(follow_symlinks=False):
+                                        continue
+                                except OSError:
+                                    continue
+                                dname = entry.name
+                                dlow = dname.lower()
+                                if (
+                                    dname.startswith(".")
+                                    or dlow in SKIP_TRAVERSAL_DIRS
+                                    or dlow.startswith("backup_before_")
+                                ):
+                                    continue
+                                d_code = extract_part_code_from_text(dname)
+                                if d_code and dname.strip().upper().startswith(d_code):
+                                    continue
+                                _append_search_dir(entry.path)
+                    except OSError:
+                        pass
 
         for m_dir in known_dirs.values():
-            if m_dir.parent.exists() and m_dir.parent not in search_dirs:
-                search_dirs.append(m_dir.parent)
+            _append_search_dir(m_dir.parent)
 
         workspace_roots: list[Path] = []
-        if self.state.base_dir and self.state.base_dir.exists():
-            workspace_roots.append(self.state.base_dir)
+        if eff_base is not None:
+            workspace_roots.append(eff_base)
         for d in search_dirs:
             if d not in workspace_roots:
                 workspace_roots.append(d)
+
+        if not search_dirs:
+            return summary
 
         router = BOMWorkspaceRouter(max_depth=4)
         machines_by_code = {m.machine_code.strip().upper(): m for m in active_machines}
 
         for s_dir in search_dirs:
-            if not s_dir.exists() or not s_dir.is_dir():
+            if not safe_is_dir(s_dir):
                 continue
             dir_summary = router.sync_loose_files_in_directory(
                 source_dir=s_dir,
@@ -5306,17 +6508,262 @@ class Step2DataSourcingWidget(QWidget):
 
         return summary
 
-    def refresh_sourcing_table(self) -> None:
-        """Scan folder directories and update sourcing table rows."""
-        self._auto_route_model_files_to_machine_dirs()
-        known_dirs = self._resolve_existing_active_machine_dirs()
+    @staticmethod
+    def _scan_sourcing_worker(
+        base_dir: Path,
+        default_model: str,
+        machine_specs: list[dict[str, Any]],
+        auto_route: bool,
+    ) -> list[dict[str, Any]]:
+        """Pure filesystem worker for Step 2 sourcing table (safe to run in QThreadPool)."""
+        results: list[dict[str, Any]] = []
+        if not machine_specs:
+            return results
+
+        dir_index = MachineDirIndex(base_dir) if (base_dir and not is_incomplete_unc_path(base_dir)) else None
+        eff_base = (
+            dir_index.base_dir
+            if (dir_index is not None and dir_index.accessible and dir_index.base_dir is not None)
+            else base_dir
+        )
+
+        known_dirs: dict[str, Path] = {}
+        for spec in machine_specs:
+            code_up = spec["code_up"]
+            if not code_up:
+                continue
+            cand = resolve_existing_machine_dir(
+                eff_base,
+                spec["model_name"] or default_model,
+                code_up,
+                spec["folder_path"],
+                dir_index=dir_index,
+            )
+            if cand is not None and safe_is_dir(cand):
+                known_dirs[code_up] = cand
+
+        if auto_route and (dir_index is None or dir_index.accessible or known_dirs):
+            search_dirs: list[Path] = []
+            if dir_index is not None and dir_index.accessible and eff_base is not None:
+                search_dirs.append(eff_base)
+                unique_models: list[str] = []
+                seen_mods: set[str] = set()
+                try:
+                    dict_svc = get_machine_dict_service()
+                except Exception:
+                    dict_svc = None
+
+                def _push_mod(raw_m: str | None) -> None:
+                    c = str(raw_m or "").strip()
+                    if not c or c.startswith("--"):
+                        return
+                    san = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", c).strip(" .")
+                    for cand in (san, "".join(san.split())):
+                        if cand and cand.lower() not in seen_mods:
+                            seen_mods.add(cand.lower())
+                            unique_models.append(cand)
+
+                for spec in machine_specs:
+                    _push_mod(spec["model_name"] or default_model)
+                    if dict_svc is not None and spec.get("code_up"):
+                        try:
+                            info = dict_svc.extract_and_lookup_material(spec["code_up"])
+                            if info and info.machine_name:
+                                _push_mod(info.machine_name)
+                        except Exception:
+                            pass
+                _push_mod(default_model)
+                for mod_name in unique_models:
+                    model_dir = eff_base / mod_name
+                    for d in (model_dir, model_dir / "PLM", model_dir / "R3"):
+                        if safe_is_dir(d) and d not in search_dirs:
+                            search_dirs.append(d)
+            for m_dir in known_dirs.values():
+                if safe_is_dir(m_dir.parent) and m_dir.parent not in search_dirs:
+                    search_dirs.append(m_dir.parent)
+            if search_dirs:
+                workspace_roots: list[Path] = []
+                if dir_index is not None and dir_index.accessible and eff_base is not None:
+                    workspace_roots.append(eff_base)
+                for d in search_dirs:
+                    if d not in workspace_roots:
+                        workspace_roots.append(d)
+                router = BOMWorkspaceRouter(max_depth=4)
+                for s_dir in search_dirs:
+                    if not safe_is_dir(s_dir):
+                        continue
+                    dir_summary = router.sync_loose_files_in_directory(
+                        source_dir=s_dir,
+                        workspace_roots=workspace_roots,
+                        known_machine_dirs=known_dirs,
+                        remove_outer_source=True,
+                    )
+                    for act in dir_summary.actions:
+                        if act.status in ("routed", "updated", "already_in_place") and act.target_dir is not None:
+                            pc = (act.part_code or "").upper()
+                            if pc:
+                                known_dirs[pc] = act.target_dir
+
+        for spec in machine_specs:
+            code = spec["machine_code"]
+            code_up = spec["code_up"]
+            mod = spec["model_name"] or default_model
+            resolved_hit = known_dirs.get(code_up)
+            m_dir = resolved_hit or spec["folder_path"] or (eff_base / mod / code)
+            if resolved_hit is not None:
+                dir_exists = True
+            elif is_incomplete_unc_path(m_dir):
+                dir_exists = False
+            elif is_unc_path(m_dir):
+                acc_m = resolve_accessible_unc_path(m_dir, timeout=0.35)
+                if acc_m:
+                    m_dir = Path(acc_m)
+                    dir_exists = safe_is_dir(m_dir)
+                else:
+                    dir_exists = False
+            else:
+                dir_exists = safe_is_dir(m_dir)
+
+            plm_exact: list[Path] = []
+            plm_any: list[Path] = []
+            r3_exact: list[Path] = []
+            r3_any: list[Path] = []
+            if dir_exists:
+                try:
+                    with os.scandir(m_dir) as it:
+                        for entry in it:
+                            name = entry.name
+                            if name.startswith(("~$", ".~")) or not entry.is_file(follow_symlinks=False):
+                                continue
+                            up = name.upper()
+                            ext = Path(name).suffix.lower()
+                            p = Path(entry.path)
+                            if ext in (".xlsx", ".xlsm") and up.startswith("PLM_"):
+                                if up.startswith(f"PLM_{code_up}"):
+                                    plm_exact.append(p)
+                                else:
+                                    plm_any.append(p)
+                            elif ext.startswith(".xls") and up.startswith("R3_"):
+                                if up.startswith(f"R3_{code_up}"):
+                                    r3_exact.append(p)
+                                else:
+                                    r3_any.append(p)
+                except OSError:
+                    pass
+
+            plm_candidates = plm_exact or plm_any
+            plm_is_archived = False
+            if dir_exists and not plm_candidates:
+                for sub_arch in (m_dir / "capnhat", m_dir / "capnhat" / "old"):
+                    if safe_is_dir(sub_arch):
+                        try:
+                            with os.scandir(sub_arch) as it:
+                                for entry in it:
+                                    if entry.name.startswith("~$") or not entry.is_file(follow_symlinks=False):
+                                        continue
+                                    up = entry.name.upper()
+                                    if up.startswith("PLM_") and Path(entry.name).suffix.lower() in (".xlsx", ".xlsm"):
+                                        plm_candidates.append(Path(entry.path))
+                        except OSError:
+                            pass
+                if plm_candidates:
+                    plm_is_archived = True
+
+            best_plm = pick_latest_file(plm_candidates)
+            plm_kb = 0
+            if best_plm is not None:
+                try:
+                    plm_kb = best_plm.stat().st_size // 1024
+                except OSError:
+                    best_plm = None
+
+            r3_candidates = r3_exact or r3_any
+            r3_is_archived = False
+            if dir_exists and not r3_candidates:
+                for sub_arch in (m_dir / "capnhat", m_dir / "capnhat" / "old"):
+                    if safe_is_dir(sub_arch):
+                        try:
+                            with os.scandir(sub_arch) as it:
+                                for entry in it:
+                                    if entry.name.startswith("~$") or not entry.is_file(follow_symlinks=False):
+                                        continue
+                                    up = entry.name.upper()
+                                    if up.startswith("R3_") and Path(entry.name).suffix.lower().startswith(".xls"):
+                                        r3_candidates.append(Path(entry.path))
+                        except OSError:
+                            pass
+                if r3_candidates:
+                    r3_is_archived = True
+
+            best_r3 = pick_latest_file(r3_candidates)
+            r3_kb = 0
+            if best_r3 is not None:
+                try:
+                    r3_kb = best_r3.stat().st_size // 1024
+                except OSError:
+                    best_r3 = None
+
+            is_flt = bool(spec["is_filtered"])
+            if not is_flt and best_plm is not None:
+                try:
+                    meta = load_machine_project_state(m_dir) if dir_exists else {}
+                    if (
+                        meta.get("is_filtered")
+                        or plm_is_archived
+                        or _has_filter_backup_for_code(m_dir, code, eff_base)
+                    ):
+                        is_flt = True
+                    else:
+                        import openpyxl
+                        wb_chk = openpyxl.load_workbook(best_plm, read_only=True, data_only=True)
+                        try:
+                            ws_chk = wb_chk.worksheets[0] if wb_chk.worksheets else None
+                            if ws_chk is not None:
+                                if hasattr(ws_chk, "reset_dimensions"):
+                                    ws_chk.reset_dimensions()
+                                raw_row1 = next(
+                                    ws_chk.iter_rows(min_row=1, max_row=1, max_col=20, values_only=True),
+                                    (),
+                                )
+                                if _is_strict_canonical_plm_header(raw_row1):
+                                    is_flt = True
+                        finally:
+                            wb_chk.close()
+                except Exception:
+                    pass
+
+            results.append({
+                "code_up": code_up,
+                "folder_path": m_dir if dir_exists else spec["folder_path"],
+                "plm_file": best_plm,
+                "plm_kb": plm_kb,
+                "plm_is_archived": plm_is_archived,
+                "r3_file": best_r3,
+                "r3_kb": r3_kb,
+                "r3_is_archived": r3_is_archived,
+                "is_filtered": is_flt,
+            })
+
+        return results
+
+    def _apply_sourcing_scan_result(self, results: list[dict[str, Any]]) -> None:
+        by_code = {r["code_up"]: r for r in results}
         self.sourcing_table.setRowCount(0)
         active_machines = [m for m in self.state.machines if not m.is_excluded]
-
         common_dt = self.date_edit_common.date().toString("yyyy/MM/dd")
+        is_common = self.radio_common_date.isChecked()
+        date_qss = self._date_edit_qss(get_theme_manager().is_dark())
+        date_fmt = get_date_display_format()
 
         all_ready = True
         for idx, m in enumerate(active_machines, start=1):
+            rec = by_code.get(m.machine_code.strip().upper(), {})
+            if rec.get("folder_path") is not None:
+                m.folder_path = rec["folder_path"]
+            m.plm_file = rec.get("plm_file")
+            m.r3_file = rec.get("r3_file")
+            m.is_filtered = bool(rec.get("is_filtered", m.is_filtered))
+
             r = self.sourcing_table.rowCount()
             self.sourcing_table.insertRow(r)
 
@@ -5326,7 +6773,7 @@ class Step2DataSourcingWidget(QWidget):
             self.sourcing_table.setItem(r, 1, QTableWidgetItem(m.machine_code))
             self.sourcing_table.item(r, 1).setFont(QFont("Calibri", 10, QFont.Weight.Bold))
 
-            if self.radio_common_date.isChecked():
+            if is_common:
                 eff_date = common_dt
                 m.custom_date = common_dt
             else:
@@ -5337,71 +6784,32 @@ class Step2DataSourcingWidget(QWidget):
             self.sourcing_table.setItem(r, 2, item_dt)
 
             date_w = QDateEdit()
-            date_w.setDisplayFormat(get_date_display_format())
+            date_w.setDisplayFormat(date_fmt)
             date_w.setCalendarPopup(True)
             date_w.setMinimumWidth(115)
             qdate = QDate.fromString(eff_date, "yyyy/MM/dd")
-            if qdate.isValid():
-                date_w.setDate(qdate)
-            else:
-                date_w.setDate(self.date_edit_common.date())
-            is_common = self.radio_common_date.isChecked()
+            date_w.setDate(qdate if qdate.isValid() else self.date_edit_common.date())
             date_w.setEnabled(not is_common)
-            is_dark = get_theme_manager().is_dark()
-            dt_bg = "#151D2A" if is_dark else "#FFFFFF"
-            dt_fg = "#F1F5F9" if is_dark else "#0F172A"
-            dt_bd = "#2A374A" if is_dark else "#CBD5E1"
-            dt_dis_bg = "#111722" if is_dark else "#F1F5F9"
-            dt_dis_fg = "#64748B" if is_dark else "#64748B"
-            date_w.setStyleSheet(
-                f"QDateEdit {{ background-color: {dt_bg}; color: {dt_fg}; font-size: 11px; padding: 2px 4px; border: 1px solid {dt_bd}; border-radius: 3px; }}"
-                f"QDateEdit:disabled {{ background-color: {dt_dis_bg}; color: {dt_dis_fg}; }}"
-            )
+            date_w.setStyleSheet(date_qss)
             self.sourcing_table.setCellWidget(r, 2, date_w)
             date_w.dateChanged.connect(lambda d, row=r: self._on_machine_custom_date_changed(row, d))
 
-            # PLM File Check (always pick newest mtime; also check capnhat/ and capnhat/old/ if archived by Step 4)
-            plm_status = t("leader.step2.status_missing_file")
-            m_dir = known_dirs.get(m.machine_code.strip().upper()) or m.folder_path or (
-                self.state.base_dir / (m.model_name or self.state.model_name) / m.machine_code
-            )
-            m.plm_file = None
-            plm_is_archived = False
-            if m_dir.exists():
-                plm_candidates = [
-                    p for p in (
-                        list(m_dir.glob(f"PLM_{m.machine_code}*.xlsx"))
-                        + list(m_dir.glob(f"PLM_{m.machine_code}*.xlsm"))
-                    )
-                    if p.is_file() and not p.name.startswith("~$")
-                ]
-                if not plm_candidates:
-                    plm_candidates = [
-                        p for p in (list(m_dir.glob("PLM_*.xlsx")) + list(m_dir.glob("PLM_*.xlsm")))
-                        if p.is_file() and not p.name.startswith("~$")
-                    ]
-                if not plm_candidates:
-                    for sub_arch in (m_dir / "capnhat", m_dir / "capnhat" / "old"):
-                        if sub_arch.exists() and sub_arch.is_dir():
-                            plm_candidates.extend(
-                                p for p in (list(sub_arch.glob("PLM_*.xlsx")) + list(sub_arch.glob("PLM_*.xlsm")))
-                                if p.is_file() and not p.name.startswith("~$")
-                            )
-                    if plm_candidates:
-                        plm_is_archived = True
-                best_plm = pick_latest_file(plm_candidates)
-                if best_plm is not None:
-                    m.plm_file = best_plm
-                    sz_kb = m.plm_file.stat().st_size // 1024
-                    plm_status = (
-                        t("leader.step2.status_archived_kb", size=sz_kb)
-                        if plm_is_archived
-                        else t("leader.step2.status_ready_kb", size=sz_kb)
-                    )
-
+            plm_kb = int(rec.get("plm_kb", 0) or 0)
+            plm_is_archived = bool(rec.get("plm_is_archived", False))
+            if m.plm_file is not None:
+                plm_status = (
+                    t("leader.step2.status_archived_kb", size=plm_kb)
+                    if plm_is_archived
+                    else t("leader.step2.status_ready_kb", size=plm_kb)
+                )
+                plm_meta = ("archived" if plm_is_archived else "ready", plm_kb)
+            else:
+                plm_status = t("leader.step2.status_missing_file")
+                plm_meta = ("missing", 0)
             item_plm = QTableWidgetItem(plm_status)
+            item_plm.setData(Qt.ItemDataRole.UserRole, plm_meta)
             item_plm.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            if m.plm_file is not None and m.plm_file.exists():
+            if m.plm_file is not None:
                 item_plm.setBackground(QColor(f"#{COLOR_GREEN_FILL_HEX}"))
                 item_plm.setForeground(QColor(f"#{COLOR_GREEN_FONT_HEX}"))
             else:
@@ -5410,42 +6818,22 @@ class Step2DataSourcingWidget(QWidget):
                 all_ready = False
             self.sourcing_table.setItem(r, 3, item_plm)
 
-            # R3 File Check (always pick newest mtime; also check capnhat/ and capnhat/old/ if archived by Step 4)
-            r3_status = t("leader.step2.status_missing_file")
-            m.r3_file = None
-            r3_is_archived = False
-            if m_dir.exists():
-                r3_candidates = [
-                    p for p in list(m_dir.glob(f"R3_{m.machine_code}*.xls*"))
-                    if p.is_file() and not p.name.startswith("~$")
-                ]
-                if not r3_candidates:
-                    r3_candidates = [
-                        p for p in list(m_dir.glob("R3_*.xls*"))
-                        if p.is_file() and not p.name.startswith("~$")
-                    ]
-                if not r3_candidates:
-                    for sub_arch in (m_dir / "capnhat", m_dir / "capnhat" / "old"):
-                        if sub_arch.exists() and sub_arch.is_dir():
-                            r3_candidates.extend(
-                                p for p in list(sub_arch.glob("R3_*.xls*"))
-                                if p.is_file() and not p.name.startswith("~$")
-                            )
-                    if r3_candidates:
-                        r3_is_archived = True
-                best_r3 = pick_latest_file(r3_candidates)
-                if best_r3 is not None:
-                    m.r3_file = best_r3
-                    sz_kb = m.r3_file.stat().st_size // 1024
-                    r3_status = (
-                        t("leader.step2.status_archived_kb", size=sz_kb)
-                        if r3_is_archived
-                        else t("leader.step2.status_ready_kb", size=sz_kb)
-                    )
-
+            r3_kb = int(rec.get("r3_kb", 0) or 0)
+            r3_is_archived = bool(rec.get("r3_is_archived", False))
+            if m.r3_file is not None:
+                r3_status = (
+                    t("leader.step2.status_archived_kb", size=r3_kb)
+                    if r3_is_archived
+                    else t("leader.step2.status_ready_kb", size=r3_kb)
+                )
+                r3_meta = ("archived" if r3_is_archived else "ready", r3_kb)
+            else:
+                r3_status = t("leader.step2.status_missing_file")
+                r3_meta = ("missing", 0)
             item_r3 = QTableWidgetItem(r3_status)
+            item_r3.setData(Qt.ItemDataRole.UserRole, r3_meta)
             item_r3.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            if m.r3_file is not None and m.r3_file.exists():
+            if m.r3_file is not None:
                 item_r3.setBackground(QColor(f"#{COLOR_GREEN_FILL_HEX}"))
                 item_r3.setForeground(QColor(f"#{COLOR_GREEN_FONT_HEX}"))
             else:
@@ -5454,42 +6842,9 @@ class Step2DataSourcingWidget(QWidget):
                 all_ready = False
             self.sourcing_table.setItem(r, 4, item_r3)
 
-            # Filter status (auto-detect if PLM file was already filtered by PLMDownloadDialog / Standalone Filter / Step 2)
-            if not m.is_filtered and m.plm_file is not None and m.plm_file.exists():
-                try:
-                    meta = load_machine_project_state(m_dir) if m_dir.exists() else {}
-                    if meta.get("is_filtered") or plm_is_archived:
-                        m.is_filtered = True
-                    else:
-                        for b_dir in (
-                            m_dir / "backup_before_visual_filter",
-                            m_dir / "backup_before_standalone_filter",
-                            m_dir.parent / "backup_before_visual_filter",
-                            m_dir.parent / "backup_before_standalone_filter",
-                            self.state.base_dir / "backupTC14full",
-                        ):
-                            if b_dir.exists() and any(b_dir.glob(f"*{m.machine_code}*")):
-                                m.is_filtered = True
-                                break
-                        if not m.is_filtered:
-                            import openpyxl
-                            wb_chk = openpyxl.load_workbook(m.plm_file, read_only=True, data_only=True)
-                            try:
-                                ws_chk = wb_chk.worksheets[0] if wb_chk.worksheets else None
-                                if ws_chk is not None:
-                                    row1 = [
-                                        str(c or "").strip().lower()
-                                        for c in next(ws_chk.iter_rows(min_row=1, max_row=1, max_col=12, values_only=True), ())
-                                    ]
-                                    if "item id" in row1 and "level" in row1:
-                                        m.is_filtered = True
-                            finally:
-                                wb_chk.close()
-                except Exception:
-                    pass
-
             flt_status = t("leader.step2.status_filtered") if m.is_filtered else t("leader.step2.status_not_filtered")
             item_flt = QTableWidgetItem(flt_status)
+            item_flt.setData(Qt.ItemDataRole.UserRole, bool(m.is_filtered))
             item_flt.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
             if m.is_filtered:
                 item_flt.setBackground(QColor(f"#{COLOR_GREEN_FILL_HEX}"))
@@ -5499,34 +6854,135 @@ class Step2DataSourcingWidget(QWidget):
         auto_fit_table_columns(self.sourcing_table)
         self.state.step2_completed = (all_ready and len(active_machines) > 0)
         self.step_completed.emit(self.state.step2_completed)
+        p_view = self.parent()
+        while p_view is not None and not hasattr(p_view, "refresh_kpi_cards"):
+            p_view = p_view.parent()
+        if p_view is not None:
+            p_view.refresh_kpi_cards(allow_disk_probe=False)
+
+    def refresh_sourcing_table(
+        self,
+        *,
+        async_scan: bool | None = None,
+        auto_route: bool = True,
+    ) -> None:
+        """Scan folder directories and update sourcing table rows (background QThreadPool in GUI)."""
+        active_machines = [m for m in self.state.machines if not m.is_excluded]
+        specs = [
+            {
+                "machine_code": m.machine_code,
+                "code_up": m.machine_code.strip().upper(),
+                "model_name": m.model_name,
+                "folder_path": m.folder_path,
+                "is_filtered": bool(m.is_filtered),
+            }
+            for m in active_machines
+        ]
+        base_dir = self.state.base_dir
+        default_model = self.state.model_name
+
+        if should_run_async(async_scan):
+            self._sourcing_scan_ctrl.submit(
+                lambda b=base_dir, dm=default_model, sp=specs, ar=auto_route: self._scan_sourcing_worker(b, dm, sp, ar),
+                on_result=self._apply_sourcing_scan_result,
+            )
+            return
+
+        self._sourcing_scan_ctrl.next_generation()
+        results = self._scan_sourcing_worker(base_dir, default_model, specs, auto_route)
+        self._apply_sourcing_scan_result(results)
 
     def _open_download_dialog(self) -> None:
         from src.gui.plm_download_dialog import PLMDownloadDialog
 
-        known_dirs = self._resolve_existing_active_machine_dirs()
-        target_dir = self.state.base_dir / self.state.model_name
-        project_parts = [
-            m.machine_code for m in getattr(self.state, "machines", []) if getattr(m, "machine_code", None)
+        # Lightweight sync from Step 1 UI before opening dialog (handles toolbar launch
+        # before clicking "Next Step" and skips disk probes for is_excluded=True rows).
+        p_view = self.parent()
+        while p_view is not None and not hasattr(p_view, "step1_widget"):
+            p_view = p_view.parent()
+
+        cfg_path: Path | None = None
+        shared_index: MachineDirIndex | None = None
+        step1 = getattr(p_view, "step1_widget", None) if p_view is not None else None
+        if step1 is not None:
+            raw_edit_base = (
+                step1.edit_base_dir.text().strip().strip('"').strip("'")
+                if hasattr(step1, "edit_base_dir")
+                else ""
+            )
+            if raw_edit_base and not is_incomplete_unc_path(raw_edit_base):
+                norm_base = normalize_cross_factory_unc_path(raw_edit_base) if is_unc_path(raw_edit_base) else raw_edit_base
+                self.state.base_dir = Path(norm_base)
+            if self.state.base_dir and not is_incomplete_unc_path(self.state.base_dir):
+                shared_index = MachineDirIndex(self.state.base_dir)
+            step1.sync_state_from_ui(dir_index=shared_index, inspect_files=False)
+            if hasattr(step1, "_get_settings_path"):
+                cfg_path = step1._get_settings_path()
+        else:
+            if self.state.base_dir and not is_incomplete_unc_path(self.state.base_dir):
+                shared_index = MachineDirIndex(self.state.base_dir)
+            cfg_path = get_default_settings_path()
+
+        active_machines = [
+            m
+            for m in getattr(self.state, "machines", [])
+            if getattr(m, "machine_code", None) and not getattr(m, "is_excluded", False)
         ]
-        extra_roots = [p for p in (self.state.base_dir, target_dir) if p is not None]
+        known_dirs = self._resolve_existing_active_machine_dirs(dir_index=shared_index)
+        active_models = [
+            str(m.model_name).strip()
+            for m in active_machines
+            if getattr(m, "model_name", None) and str(m.model_name).strip()
+        ]
+        target_dir = _resolve_download_default_dir(
+            self.state.base_dir,
+            self.state.model_name,
+            active_models,
+        )
+        project_parts = [m.machine_code for m in active_machines]
+        extra_roots: list[Path] = []
+        for cand_root in (self.state.base_dir, target_dir):
+            if cand_root is not None and cand_root not in extra_roots:
+                extra_roots.append(cand_root)
+
         dlg = PLMDownloadDialog(
             parent=self,
             default_dir=target_dir,
             initial_model=self.state.model_name,
+            config_path=cfg_path,
             project_parts=project_parts,
             known_machine_dirs=known_dirs,
             extra_workspace_roots=extra_roots,
         )
-        dlg.exec()
-        self._auto_route_model_files_to_machine_dirs()
-        self.refresh_sourcing_table()
+        downloaded_dest_dir: Path | None = None
+        try:
+            exec_res = dlg.exec()
+            # Capture dlg.dest_dir BEFORE finally: dlg.deleteLater().
+            # Only route dlg.dest_dir when a download/sync actually executed so opening
+            # custom-folder mode and closing/canceling never moves unrelated old files.
+            if hasattr(dlg, "_download_executed"):
+                did_execute = bool(getattr(dlg, "_download_executed", False))
+            else:
+                did_execute = bool(exec_res)
+            raw_dest = getattr(dlg, "dest_dir", None)
+            if raw_dest and did_execute:
+                downloaded_dest_dir = Path(raw_dest)
+        finally:
+            dlg.deleteLater()
+
+        extra_src = [downloaded_dest_dir] if downloaded_dest_dir is not None else None
+        self._auto_route_model_files_to_machine_dirs(
+            dir_index=shared_index,
+            extra_source_dirs=extra_src,
+        )
+        self.refresh_sourcing_table(auto_route=False)
 
     def _import_local_bom_files(self) -> None:
         """Allow user to select local PLM/R3 files and safely route them into existing <PartCode> folders."""
         files, _ = QFileDialog.getOpenFileNames(
             self,
             t("leader.step2.dlg_import_files_title"),
-            str(self.state.base_dir),
+            safe_dialog_start_dir(self.state.base_dir, fallback=get_app_base_dir()),
             t("common.excel_files_filter"),
         )
         if not files:
@@ -5714,8 +7170,20 @@ class Step3TrackingConsolidationWidget(QWidget):
         self.poll_timer = QTimer(self)
         self.poll_timer.timeout.connect(self.scan_submissions)
         self._submission_file_cache: dict[str, tuple[float, int, bool, int, int, int]] = {}
+        self._submission_scan_ctrl = GenerationalScanController(self)
         self._init_ui()
         get_i18n().subscribe(self.retranslate_ui)
+
+    def closeEvent(self, event: Any) -> None:
+        if hasattr(self, "poll_timer"):
+            self.poll_timer.stop()
+        if hasattr(self, "_submission_scan_ctrl"):
+            self._submission_scan_ctrl.dispose()
+        try:
+            get_i18n().unsubscribe(self.retranslate_ui)
+        except Exception:
+            pass
+        super().closeEvent(event)
 
     def _init_ui(self) -> None:
         layout = QVBoxLayout(self)
@@ -5820,10 +7288,40 @@ class Step3TrackingConsolidationWidget(QWidget):
             t("leader.step3.col_updated_time"),
         ])
         self.btn_consolidate.setText(t("leader.step3.btn_consolidate"))
+        self._retranslate_cached_submissions()
+
+    def _retranslate_cached_submissions(self) -> None:
+        """Update Step 3 status cells & gate banner from cached submissions (ZERO SMB/openpyxl I/O)."""
         if not self.state.submissions:
             self.lbl_gate_summary.setText(t("leader.step3.lbl_gate_waiting"))
+            return
+        for r in range(self.submission_table.rowCount()):
+            c_status = self.submission_table.item(r, 4)
+            if c_status is not None:
+                is_ok_flag = c_status.data(Qt.ItemDataRole.UserRole)
+                if isinstance(is_ok_flag, bool):
+                    ok_val = is_ok_flag
+                elif r < len(self.state.submissions):
+                    ok_val = bool(self.state.submissions[r].is_submitted_ok)
+                else:
+                    continue
+                c_status.setText(
+                    t("leader.step3.status_ok") if ok_val else t("leader.step3.status_pending")
+                )
+        total_subs = len(self.state.submissions)
+        ok_subs = sum(1 for s in self.state.submissions if s.is_submitted_ok)
+        pending_count = total_subs - ok_subs
+        if total_subs > 0 and pending_count == 0:
+            self.lbl_gate_summary.setText(t("leader.step3.lbl_gate_all_ok", ok=ok_subs, total=total_subs))
         else:
-            self.scan_submissions()
+            self.lbl_gate_summary.setText(
+                t(
+                    "leader.step3.lbl_gate_pending_warn",
+                    ok=ok_subs,
+                    total=total_subs,
+                    pending=pending_count,
+                )
+            )
 
     def sync_roster_packages(self, interactive: bool = False) -> tuple[int, int]:
         """Synchronize member .xlsm packages with Step 1 roster (add new engineers, archive removed unsubmitted engineers)."""
@@ -5839,21 +7337,26 @@ class Step3TrackingConsolidationWidget(QWidget):
 
         src_template: Path | None = None
         cand = self.state.base_dir / "formnguoidung.xlsm"
-        unc_template = Path(
-            r"\\fstvn01\Data\00_KDTVN Common(KDTVN共通)\⑤Production Engineering(製造技術)"
+        raw_unc_template = (
+            r"\\fstvn01.kdtvn.local\Data\00_KDTVN Common(KDTVN共通)\⑤Production Engineering(製造技術)"
             r"\Hang muc can luu\Vinh\Pm_sosanhBOM\formnguoidung.xlsm"
         )
-        if cand.exists():
+        if safe_is_file(cand):
             src_template = cand
-        elif unc_template.exists():
-            src_template = unc_template
+        else:
+            resolved_tpl = resolve_accessible_unc_path(raw_unc_template, timeout=0.35)
+            if resolved_tpl and safe_is_file(resolved_tpl):
+                src_template = Path(resolved_tpl)
 
         added_count = 0
         removed_count = 0
+        dir_index = MachineDirIndex(self.state.base_dir) if self.state.base_dir else None
 
         for m in active_machines:
             mod = m.model_name or self.state.model_name
-            m_dir = resolve_existing_machine_dir(self.state.base_dir, mod, m.machine_code, m.folder_path) or m.folder_path
+            m_dir = resolve_existing_machine_dir(
+                self.state.base_dir, mod, m.machine_code, m.folder_path, dir_index=dir_index
+            ) or m.folder_path
             if not m_dir or not m_dir.exists():
                 continue
 
@@ -5913,86 +7416,97 @@ class Step3TrackingConsolidationWidget(QWidget):
             else:
                 self.submission_table.setRowHidden(r, True)
 
-    def scan_submissions(self) -> dict[str, dict[str, Any]]:
-        """Real-time scan for member workbooks checking CTTT!Q2 = 'OK'."""
-        self.state.submissions.clear()
-        self.submission_table.setRowCount(0)
-
-        # Update machine filter combo items
-        current_filter = self.combo_mach_filter.currentText()
-        self.combo_mach_filter.blockSignals(True)
-        self.combo_mach_filter.clear()
-        self.combo_mach_filter.addItem(t("leader.step3.all_export_dirs"))
-        for m in self.state.machines:
-            if not m.is_excluded:
-                self.combo_mach_filter.addItem(m.machine_code)
-        idx = self.combo_mach_filter.findText(current_filter)
-        if idx >= 0:
-            self.combo_mach_filter.setCurrentIndex(idx)
-        self.combo_mach_filter.blockSignals(False)
-
+    def _scan_submissions_worker(
+        self,
+        base_dir: Path,
+        default_model: str,
+        current_model_dir: Path | None,
+        machine_specs: list[dict[str, Any]],
+        roster_units: dict[str, str],
+        assigned_units: set[str],
+        dir_index: MachineDirIndex | None = None,
+    ) -> dict[str, Any]:
+        """Pure filesystem + cached openpyxl worker for Step 3 submissions (NO unbounded .rglob())."""
         pending_engineers: list[str] = []
         statuses: dict[str, dict[str, Any]] = {}
+        submissions: list[MemberSubmissionStatus] = []
+        resolved_dirs: dict[str, Path] = {}
 
-        model_dir = getattr(self.state, "current_model_dir", None) or (self.state.base_dir / self.state.model_name)
-        if not model_dir.exists():
-            # Check if canonical date hierarchy directory exists
-            for cand in (self.state.base_dir / self.state.model_name).glob("*/*"):
-                if cand.is_dir() and (cand / "CTTT").exists():
-                    model_dir = cand
-                    break
+        shared_index = dir_index
+        if shared_index is None and base_dir and not is_incomplete_unc_path(base_dir):
+            shared_index = MachineDirIndex(base_dir)
+        eff_base = (
+            shared_index.base_dir
+            if (shared_index is not None and shared_index.accessible and shared_index.base_dir is not None)
+            else base_dir
+        )
 
-        active_machines = [m for m in self.state.machines if not m.is_excluded]
-
-        # Mode A: Machine Folders with Member Workbooks
+        # Mode A: Machine Folders with Member Workbooks (bounded single-pass MachineDirIndex, NO .rglob())
         scanned_files_count = 0
-        used_archived_phutrach = False
-        for m in active_machines:
-            mod = m.model_name or self.state.model_name
+        for spec in machine_specs:
+            code = spec["machine_code"]
+            mod = spec["model_name"] or default_model
             resolved_dir = resolve_existing_machine_dir(
-                self.state.base_dir,
+                eff_base,
                 mod,
-                m.machine_code,
-                m.folder_path,
+                code,
+                spec["folder_path"],
+                dir_index=shared_index,
             )
-            m_dir = resolved_dir or m.folder_path or (self.state.base_dir / mod / m.machine_code)
-            if not m_dir.exists():
-                cands = [p for p in (self.state.base_dir / mod).rglob(m.machine_code) if p.is_dir()]
-                if cands:
-                    m_dir = cands[0]
-            if not m_dir.exists():
+            m_dir = resolved_dir or spec["folder_path"] or (eff_base / mod / code)
+            if resolved_dir is None:
+                if is_incomplete_unc_path(m_dir):
+                    continue
+                if is_unc_path(m_dir):
+                    acc_m = resolve_accessible_unc_path(m_dir, timeout=0.35)
+                    if not acc_m:
+                        continue
+                    m_dir = Path(acc_m)
+            if not safe_is_dir(m_dir):
                 continue
-            m.folder_path = m_dir
+            resolved_dirs[code] = m_dir
 
-            member_files = [
-                f for f in m_dir.glob("*.xls*")
-                if not any(k in f.name for k in ["tonghop", "BOM", "R3", "PLM", "~$"])
-            ]
-            if not member_files and (m_dir / "phutrach").is_dir():
-                archived_cands = [
-                    f for f in (m_dir / "phutrach").glob("*.xls*")
-                    if not any(k in f.name for k in ["tonghop", "BOM", "R3", "PLM", "~$"])
-                ]
-                if archived_cands:
-                    member_files = archived_cands
-                    used_archived_phutrach = True
+            member_files: list[Path] = []
+            try:
+                with os.scandir(m_dir) as it:
+                    for entry in it:
+                        name = entry.name
+                        if not entry.is_file(follow_symlinks=False):
+                            continue
+                        if not Path(name).suffix.lower().startswith(".xls"):
+                            continue
+                        if name.startswith(("~$", ".~")) or any(k in name for k in ("tonghop", "BOM", "R3", "PLM")):
+                            continue
+                        member_files.append(Path(entry.path))
+            except OSError:
+                continue
+
+            if not member_files and safe_is_dir(m_dir / "phutrach"):
+                try:
+                    with os.scandir(m_dir / "phutrach") as it:
+                        for entry in it:
+                            name = entry.name
+                            if not entry.is_file(follow_symlinks=False):
+                                continue
+                            if not Path(name).suffix.lower().startswith(".xls"):
+                                continue
+                            if name.startswith(("~$", ".~")) or any(k in name for k in ("tonghop", "BOM", "R3", "PLM")):
+                                continue
+                            member_files.append(Path(entry.path))
+                except OSError:
+                    pass
 
             for f in member_files:
                 scanned_files_count += 1
                 is_ok, item_count, msi_count, label_count = self._inspect_submission_file(f)
-                mtime = datetime.datetime.fromtimestamp(f.stat().st_mtime)
+                try:
+                    mtime = datetime.datetime.fromtimestamp(f.stat().st_mtime)
+                except (OSError, ValueError):
+                    mtime = datetime.datetime.now()
 
-                assigned_unit = "CTTT"
-                for r_item in self.state.staff_roster:
-                    if r_item.engineer_name == f.stem and (
-                        r_item.machine_code in (m.model_name, m.machine_code)
-                        or r_item.machine_code in ("(Tất cả)", "(Tất cả model)", "(Tất cả mã máy)", "Tất cả", "")
-                    ):
-                        assigned_unit = r_item.sub_unit or "CTTT"
-                        break
-
+                assigned_unit = roster_units.get(f.stem, "CTTT")
                 sub = MemberSubmissionStatus(
-                    machine_code=m.machine_code,
+                    machine_code=code,
                     sub_unit=assigned_unit,
                     engineer_name=f.stem,
                     file_path=f,
@@ -6002,7 +7516,7 @@ class Step3TrackingConsolidationWidget(QWidget):
                     label_count=label_count,
                     modified_time=mtime,
                 )
-                self.state.submissions.append(sub)
+                submissions.append(sub)
                 statuses[f.stem] = {
                     "status": "Đã nộp" if is_ok else "Chưa nộp",
                     "file": f,
@@ -6011,48 +7525,58 @@ class Step3TrackingConsolidationWidget(QWidget):
                     "time": mtime.strftime("%d/%m/%Y %H:%M"),
                 }
                 if not is_ok:
-                    pending_engineers.append(f"{f.stem} ({m.machine_code})")
+                    pending_engineers.append(f"{f.stem} ({code})")
 
         mode_a_files = scanned_files_count
 
-        # Mode B: Sub-unit Directories (model_dir / CTTT / <sub_unit>)
-        cttt_base = model_dir / "CTTT"
-        if not cttt_base.exists():
-            found_cttt = list((self.state.base_dir / self.state.model_name).rglob("CTTT"))
-            if found_cttt:
-                cttt_base = found_cttt[0]
-            elif (self.state.base_dir / "CTTT").exists():
-                cttt_base = self.state.base_dir / "CTTT"
+        # Mode B: Bounded depth-2 lookup for legacy sub-unit directory (model_dir / CTTT / <sub_unit>)
+        preferred_mod_dir = current_model_dir or (eff_base / default_model if default_model else eff_base)
+        cttt_base = (
+            shared_index.find_cttt_dir(default_model, preferred_mod_dir)
+            if shared_index is not None
+            else (preferred_mod_dir / "CTTT" if safe_is_dir(preferred_mod_dir / "CTTT") else None)
+        )
 
-        if cttt_base.exists():
-            # Collect all candidate sub-unit directories
-            unit_dirs: dict[str, Path] = {}
-            for u in STANDARD_SUB_UNITS:
-                unit_dirs[u] = cttt_base / u
-            for sub_p in cttt_base.iterdir():
-                if sub_p.is_dir() and sub_p.name not in ("phutrach", "old", "backup", "~$") and sub_p.name not in unit_dirs:
-                    unit_dirs[sub_p.name] = sub_p
+        if cttt_base is not None and safe_is_dir(cttt_base):
+            unit_dirs: dict[str, Path] = {u: cttt_base / u for u in STANDARD_SUB_UNITS}
+            try:
+                with os.scandir(cttt_base) as it:
+                    for entry in it:
+                        if (
+                            entry.is_dir(follow_symlinks=False)
+                            and entry.name not in ("phutrach", "old", "backup", "~$")
+                            and entry.name not in unit_dirs
+                        ):
+                            unit_dirs[entry.name] = Path(entry.path)
+            except OSError:
+                pass
 
-            scanned_paths = {s.file_path.resolve() for s in self.state.submissions if s.file_path}
+            scanned_paths = {s.file_path.resolve() for s in submissions if s.file_path}
+            first_code = machine_specs[0]["machine_code"] if machine_specs else (default_model or "")
 
             for unit_name, unit_dir in unit_dirs.items():
-                if not unit_dir.is_dir():
+                if not safe_is_dir(unit_dir):
                     continue
 
-                all_files = [
-                    f for f in unit_dir.glob("*.xls*")
-                    if not f.name.startswith("~$")
-                    and not any(k in f.name.lower() for k in ["tonghop", "bom_", "plm", "r3"])
-                    and f.parent.name != "phutrach"
-                ]
+                all_files: list[Path] = []
+                try:
+                    with os.scandir(unit_dir) as it:
+                        for entry in it:
+                            name = entry.name
+                            if name.startswith(("~$", ".~")) or not entry.is_file(follow_symlinks=False):
+                                continue
+                            if not Path(name).suffix.lower().startswith(".xls"):
+                                continue
+                            low = name.lower()
+                            if any(k in low for k in ("tonghop", "bom_", "plm", "r3")):
+                                continue
+                            all_files.append(Path(entry.path))
+                except OSError:
+                    continue
 
                 if not all_files:
-                    # Empty unit folders are created for every standard unit. When member
-                    # files exist in the machine folders, every assigned engineer already
-                    # has a row, so empty unit folders add nothing. Only the legacy flow
-                    # (no machine-folder files) reports an assigned empty unit as pending.
-                    unit_assigned = any((r.sub_unit or "") == unit_name for r in self.state.staff_roster)
-                    unit_covered = any(s.sub_unit == unit_name for s in self.state.submissions)
+                    unit_assigned = unit_name in assigned_units
+                    unit_covered = any(s.sub_unit == unit_name for s in submissions)
                     if mode_a_files > 0 or not unit_assigned or unit_covered:
                         continue
                     statuses[unit_name] = {
@@ -6062,49 +7586,50 @@ class Step3TrackingConsolidationWidget(QWidget):
                         "author": "",
                         "time": "-",
                     }
-                    m_code = active_machines[0].machine_code if active_machines else (self.state.model_name or "")
-                    sub = MemberSubmissionStatus(
-                        machine_code=m_code,
-                        sub_unit=unit_name,
-                        engineer_name="",
-                        file_path=None,
-                        is_submitted_ok=False,
-                        item_count=0,
-                        msi_count=0,
-                        label_count=0,
-                        modified_time=None,
+                    submissions.append(
+                        MemberSubmissionStatus(
+                            machine_code=first_code,
+                            sub_unit=unit_name,
+                            engineer_name="",
+                            file_path=None,
+                            is_submitted_ok=False,
+                            item_count=0,
+                            msi_count=0,
+                            label_count=0,
+                            modified_time=None,
+                        )
                     )
-                    self.state.submissions.append(sub)
                     pending_engineers.append(f"{unit_name}/(Chưa nộp)")
 
                 for submission_file in all_files:
-                    if submission_file.resolve() in scanned_paths:
+                    resolved_sf = submission_file.resolve()
+                    if resolved_sf in scanned_paths:
                         continue
                     scanned_files_count += 1
-                    scanned_paths.add(submission_file.resolve())
+                    scanned_paths.add(resolved_sf)
 
                     try:
                         mtime = datetime.datetime.fromtimestamp(submission_file.stat().st_mtime)
                     except (OSError, ValueError):
                         mtime = datetime.datetime.now()
                     time_str = mtime.strftime("%d/%m/%Y %H:%M")
-                    is_ok, item_count, msi_cnt, lbl_cnt = self._inspect_submission_file(submission_file, is_legacy_unit=True)
-                    author = submission_file.stem
-
-                    m_code = active_machines[0].machine_code if active_machines else self.state.model_name
-
-                    sub = MemberSubmissionStatus(
-                        machine_code=m_code,
-                        sub_unit=unit_name,
-                        engineer_name=author,
-                        file_path=submission_file,
-                        is_submitted_ok=is_ok,
-                        item_count=item_count,
-                        msi_count=msi_cnt,
-                        label_count=lbl_cnt,
-                        modified_time=mtime,
+                    is_ok, item_count, msi_cnt, lbl_cnt = self._inspect_submission_file(
+                        submission_file, is_legacy_unit=True
                     )
-                    self.state.submissions.append(sub)
+                    author = submission_file.stem
+                    submissions.append(
+                        MemberSubmissionStatus(
+                            machine_code=first_code,
+                            sub_unit=unit_name,
+                            engineer_name=author,
+                            file_path=submission_file,
+                            is_submitted_ok=is_ok,
+                            item_count=item_count,
+                            msi_count=msi_cnt,
+                            label_count=lbl_cnt,
+                            modified_time=mtime,
+                        )
+                    )
                     info = {
                         "status": "Đã nộp" if is_ok else "Chưa nộp",
                         "file": submission_file,
@@ -6117,6 +7642,37 @@ class Step3TrackingConsolidationWidget(QWidget):
                     statuses[author] = info
                     if not is_ok:
                         pending_engineers.append(f"{unit_name}/{author}")
+
+        for u in STANDARD_SUB_UNITS:
+            statuses.setdefault(
+                u,
+                {
+                    "status": "Chưa nộp",
+                    "file": None,
+                    "item_count": 0,
+                    "author": "",
+                    "time": "-",
+                },
+            )
+
+        return {
+            "submissions": submissions,
+            "statuses": statuses,
+            "pending_engineers": pending_engineers,
+            "resolved_dirs": resolved_dirs,
+        }
+
+    def _apply_submission_scan_result(self, payload: dict[str, Any]) -> dict[str, dict[str, Any]]:
+        resolved_dirs: dict[str, Path] = payload["resolved_dirs"]
+        for m in self.state.machines:
+            if not m.is_excluded and m.machine_code in resolved_dirs:
+                m.folder_path = resolved_dirs[m.machine_code]
+
+        self.state.submissions.clear()
+        self.state.submissions.extend(payload["submissions"])
+        self.submission_table.setRowCount(0)
+        pending_engineers: list[str] = payload["pending_engineers"]
+        statuses: dict[str, dict[str, Any]] = payload["statuses"]
 
         # Populate table
         for idx, sub in enumerate(self.state.submissions, start=1):
@@ -6133,6 +7689,7 @@ class Step3TrackingConsolidationWidget(QWidget):
             c_status = QTableWidgetItem(
                 t("leader.step3.status_ok") if sub.is_submitted_ok else t("leader.step3.status_pending")
             )
+            c_status.setData(Qt.ItemDataRole.UserRole, bool(sub.is_submitted_ok))
             c_status.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
             c_status.setFont(QFont("Calibri", 10, QFont.Weight.Bold))
             if sub.is_submitted_ok:
@@ -6172,7 +7729,7 @@ class Step3TrackingConsolidationWidget(QWidget):
             self.step_completed.emit(True)
             if not self.state.consolidated_cttt:
                 for sub in self.state.submissions:
-                    if sub.file_path and sub.file_path.exists():
+                    if sub.file_path is not None:
                         self._extract_member_data(
                             sub.file_path,
                             sub.engineer_name,
@@ -6195,88 +7752,70 @@ class Step3TrackingConsolidationWidget(QWidget):
             self.lbl_gate_summary.setText(warn_msg)
             self.lbl_gate_summary.setStyleSheet("color: #DC3545; font-weight: bold;")
 
-        for u in STANDARD_SUB_UNITS:
-            statuses.setdefault(
-                u,
-                {
-                    "status": "Chưa nộp",
-                    "file": None,
-                    "item_count": 0,
-                    "author": "",
-                    "time": "-",
-                },
-            )
+        p_view = self.parent()
+        while p_view is not None and not hasattr(p_view, "refresh_kpi_cards"):
+            p_view = p_view.parent()
+        if p_view is not None:
+            p_view.refresh_kpi_cards(allow_disk_probe=False)
+
         return statuses
 
+    def scan_submissions(
+        self,
+        *,
+        async_scan: bool | None = None,
+        dir_index: MachineDirIndex | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        """Real-time scan for member workbooks checking CTTT!Q2 = 'OK' (background QThreadPool in GUI)."""
+        # Update machine filter combo items
+        current_filter = self.combo_mach_filter.currentText()
+        self.combo_mach_filter.blockSignals(True)
+        self.combo_mach_filter.clear()
+        self.combo_mach_filter.addItem(t("leader.step3.all_export_dirs"))
+        for m in self.state.machines:
+            if not m.is_excluded:
+                self.combo_mach_filter.addItem(m.machine_code)
+        idx = self.combo_mach_filter.findText(current_filter)
+        if idx >= 0:
+            self.combo_mach_filter.setCurrentIndex(idx)
+        self.combo_mach_filter.blockSignals(False)
+
+        active_machines = [m for m in self.state.machines if not m.is_excluded]
+        specs = [
+            {
+                "machine_code": m.machine_code,
+                "model_name": m.model_name,
+                "folder_path": m.folder_path,
+            }
+            for m in active_machines
+        ]
+        roster_units = {r_item.engineer_name: (r_item.sub_unit or "CTTT") for r_item in self.state.staff_roster}
+        assigned_units = {(r_item.sub_unit or "") for r_item in self.state.staff_roster if (r_item.sub_unit or "")}
+        base_dir = self.state.base_dir
+        default_model = self.state.model_name
+        current_model_dir = getattr(self.state, "current_model_dir", None)
+
+        if should_run_async(async_scan):
+            self._submission_scan_ctrl.submit(
+                lambda b=base_dir, dm=default_model, cmd=current_model_dir, sp=specs, ru=roster_units, au=assigned_units: (
+                    self._scan_submissions_worker(b, dm, cmd, sp, ru, au, dir_index=None)
+                ),
+                on_result=self._apply_submission_scan_result,
+            )
+            return {}
+
+        self._submission_scan_ctrl.next_generation()
+        payload = self._scan_submissions_worker(
+            base_dir, default_model, current_model_dir, specs, roster_units, assigned_units, dir_index=dir_index
+        )
+        return self._apply_submission_scan_result(payload)
+
     def _inspect_submission_file(self, file_path: Path, is_legacy_unit: bool = False) -> tuple[bool, int, int, int]:
-        """Inspect Excel file for CTTT!Q2 == 'OK' and record counts with mtime/size caching."""
-        cache_key = f"{str(file_path)}::{is_legacy_unit}"
-        try:
-            st = file_path.stat()
-            mtime = st.st_mtime
-            size = st.st_size
-        except (OSError, ValueError):
-            return False, 0, 0, 0
-
-        # Handle 0-byte or corrupted files
-        if size == 0:
-            return False, 0, 0, 0
-
-        cached = getattr(self, "_submission_file_cache", None)
-        if cached is not None and cache_key in cached:
-            c_mtime, c_size, is_ok, item_count, msi_count, label_count = cached[cache_key]
-            if c_mtime == mtime and c_size == size:
-                return is_ok, item_count, msi_count, label_count
-
-        is_ok = False
-        item_count = 0
-        msi_count = 0
-        label_count = 0
-
-        try:
-            import openpyxl
-            wb = openpyxl.load_workbook(file_path, read_only=True, data_only=True)
-            ws = None
-            if "CTTT" in wb.sheetnames:
-                ws = wb["CTTT"]
-            elif len(wb.sheetnames) > 0:
-                ws = wb.worksheets[0]
-
-            if ws is not None:
-                q2_raw = ws["Q2"].value if ws.max_column >= 17 else None
-                # Count rows that really hold a part code (col C); templates keep
-                # hundreds of pre-formatted empty rows, so max_row is not a count.
-                item_count = 0
-                start_r = 2 if is_legacy_unit else 3
-                for (code_cell,) in ws.iter_rows(min_row=start_r, min_col=3, max_col=3, values_only=True):
-                    code = str(code_cell or "").strip().upper()
-                    if code and code not in ("NONE", "MÃ LINH KIỆN", "MÃ LK", "PART NUMBER", "PARTS NO"):
-                        item_count += 1
-                if q2_raw is not None:
-                    q2_val = str(q2_raw).strip().upper()
-                    is_ok = (q2_val == "OK")
-                else:
-                    # No Q2 stamp: only legacy sub-unit files may pass.
-                    is_ok = is_legacy_unit and (item_count > 0 or getattr(ws, "title", "") != "CTTT")
-            else:
-                is_ok = False
-
-            if "MSI" in wb.sheetnames:
-                ws_msi = wb["MSI"]
-                msi_count = max(0, ws_msi.max_row - 1)
-            if "Label_7980_7990" in wb.sheetnames:
-                ws_lbl = wb["Label_7980_7990"]
-                label_count = max(0, ws_lbl.max_row - 1)
-            wb.close()
-        except Exception as exc:
-            logger.warning("Could not read workbook %s: %s (fail-closed, not OK)", file_path, exc)
-            is_ok = False
-            item_count = 0
-
-        if not hasattr(self, "_submission_file_cache") or self._submission_file_cache is None:
-            self._submission_file_cache = {}
-        self._submission_file_cache[cache_key] = (mtime, size, is_ok, item_count, msi_count, label_count)
-
+        """Inspect Excel file for CTTT!Q2 == 'OK' and record counts with thread-safe caching."""
+        is_ok, item_count, msi_count, label_count, _, _, _ = _inspect_member_workbook_cached(
+            file_path,
+            is_legacy_unit=is_legacy_unit,
+        )
         return is_ok, item_count, msi_count, label_count
 
     def get_sub_unit_statuses(self) -> dict[str, str]:
@@ -6289,10 +7828,11 @@ class Step3TrackingConsolidationWidget(QWidget):
 
     def execute_consolidation(self, archive_files: bool = False, silent: bool = False) -> bool:
         """Consolidate submitted data. Member workbooks in <MachineCode>/ stay in place until Step 4 generates BOM_<MachineCode>.xlsm."""
-        # Clear file stat cache before pre-flight scan to prevent same-millisecond TOCTOU stale hits
+        # Clear file stat caches before strict synchronous pre-flight gate scan
         if hasattr(self, "_submission_file_cache") and self._submission_file_cache is not None:
             self._submission_file_cache.clear()
-        self.scan_submissions()
+        _clear_member_workbook_cache()
+        self.scan_submissions(async_scan=False)
         if not self.state.all_members_ok:
             self.state.consolidated_cttt.clear()
             self.state.consolidated_msi.clear()
@@ -6381,85 +7921,366 @@ class Step3TrackingConsolidationWidget(QWidget):
         sub_unit: str = "HONTAI",
         machine_code: str = "",
     ) -> None:
-        """Extract CTTT, MSI, and Label items into session state."""
+        """Extract CTTT, MSI, and Label items into session state reusing unified workbook cache."""
         try:
-            import openpyxl
-            wb = openpyxl.load_workbook(file_path, data_only=True, read_only=True)
-            try:
-                ws = None
-                if "CTTT" in wb.sheetnames:
-                    ws = wb["CTTT"]
-                elif len(wb.sheetnames) > 0:
-                    ws = wb.worksheets[0]
+            def _at(row: tuple[Any, ...], col: int) -> Any:
+                return row[col - 1] if len(row) >= col else None
 
-                def _at(row: tuple, col: int) -> Any:
-                    return row[col - 1] if len(row) >= col else None
-
-                if ws is not None:
-                    for row in ws.iter_rows(min_row=3, max_col=15, values_only=True):
-                        p_code = str(_at(row, 3) or "").strip().upper()
-                        if p_code and p_code not in ("NONE", "MÃ LINH KIỆN", "PART NUMBER", "PARTS NO"):
-                            raw_sub = str(_at(row, 1) or "").strip()
-                            sub_val = raw_sub if raw_sub and raw_sub.upper() != "NONE" else sub_unit
-                            part_name = str(_at(row, 4) or "").strip()
-                            raw_qty = _at(row, 5)
+            _, _, _, _, cttt_rows, msi_rows, lbl_rows = _inspect_member_workbook_cached(
+                file_path, is_legacy_unit=False
+            )
+            for row in cttt_rows:
+                p_code = str(_at(row, 3) or "").strip().upper()
+                if p_code and p_code not in ("NONE", "MÃ LINH KIỆN", "PART NUMBER", "PARTS NO"):
+                    raw_sub = str(_at(row, 1) or "").strip()
+                    sub_val = raw_sub if raw_sub and raw_sub.upper() != "NONE" else sub_unit
+                    part_name = str(_at(row, 4) or "").strip()
+                    raw_qty = _at(row, 5)
+                    qty_val = 1.0
+                    try:
+                        if raw_qty is not None and str(raw_qty).strip() != "":
+                            qty_val = float(raw_qty)
+                    except (ValueError, TypeError):
+                        if not part_name:
+                            part_name = str(raw_qty or "").strip()
+                        try:
+                            alt_qty = _at(row, 7)
+                            if alt_qty is not None and str(alt_qty).strip() != "":
+                                qty_val = float(alt_qty)
+                        except (ValueError, TypeError):
                             qty_val = 1.0
-                            try:
-                                if raw_qty is not None and str(raw_qty).strip() != "":
-                                    qty_val = float(raw_qty)
-                            except (ValueError, TypeError):
-                                if not part_name:
-                                    part_name = str(raw_qty or "").strip()
-                                try:
-                                    alt_qty = _at(row, 7)
-                                    if alt_qty is not None and str(alt_qty).strip() != "":
-                                        qty_val = float(alt_qty)
-                                except (ValueError, TypeError):
-                                    qty_val = 1.0
-                            self.state.consolidated_cttt.append({
-                                "machine_code": machine_code,
-                                "SUB": sub_val,
-                                "TRANG CTTT": str(_at(row, 2) or "01"),
-                                "MÃ LINH KIỆN": p_code,
-                                "TÊN LINH KIỆN": part_name,
-                                "SỐ LƯỢNG": qty_val,
-                                "PHỤ TRÁCH": engineer_name,
-                                "Giải thích": str(_at(row, 15) or ""),
-                            })
-                if "MSI" in wb.sheetnames:
-                    ws_msi = wb["MSI"]
-                    for row in ws_msi.iter_rows(min_row=2, max_col=5, values_only=True):
-                        val_a = _at(row, 1)
-                        if val_a:
-                            self.state.consolidated_msi.append({
-                                "machine_code": machine_code,
-                                "A": val_a,
-                                "B": _at(row, 2),
-                                "D": _at(row, 4),
-                                "E": _at(row, 5),
-                            })
-                if "Label_7980_7990" in wb.sheetnames:
-                    ws_lbl = wb["Label_7980_7990"]
-                    for row in ws_lbl.iter_rows(min_row=2, max_col=3, values_only=True):
-                        val_c = _at(row, 3)
-                        if val_c:
-                            self.state.consolidated_labels.append({
-                                "machine_code": machine_code,
-                                "C": val_c,
-                                "PHUTRACH": engineer_name,
-                            })
-            finally:
-                wb.close()
+                    self.state.consolidated_cttt.append({
+                        "machine_code": machine_code,
+                        "SUB": sub_val,
+                        "TRANG CTTT": str(_at(row, 2) or "01"),
+                        "MÃ LINH KIỆN": p_code,
+                        "TÊN LINH KIỆN": part_name,
+                        "SỐ LƯỢNG": qty_val,
+                        "PHỤ TRÁCH": engineer_name,
+                        "Giải thích": str(_at(row, 15) or ""),
+                    })
+            for row in msi_rows:
+                val_a = _at(row, 1)
+                if val_a:
+                    self.state.consolidated_msi.append({
+                        "machine_code": machine_code,
+                        "A": val_a,
+                        "B": _at(row, 2),
+                        "D": _at(row, 4),
+                        "E": _at(row, 5),
+                    })
+            for row in lbl_rows:
+                val_c = _at(row, 3)
+                if val_c:
+                    self.state.consolidated_labels.append({
+                        "machine_code": machine_code,
+                        "C": val_c,
+                        "PHUTRACH": engineer_name,
+                    })
         except Exception as exc:
             logger.warning("Error extracting data from %s: %s", file_path, exc)
 
 
 # =============================================================================
-# Step 4 Widget: So Sánh BOM Tổng, JIG, 4M & Gửi Báo Cáo
+# Step 4 Widget: Master BOM Kanban, Batch Generation, JIG, 4M & Outlook Reports
 # =============================================================================
 
+
+@dataclass
+class MachineKanbanStatus:
+    """Snapshot of a machine's Master BOM and source data readiness for Step 4 Kanban."""
+
+    machine_code: str
+    model_name: str
+    folder_path: Path
+    bom_file: Path | None = None
+    has_master_bom: bool = False
+    bom_size_kb: int = 0
+    bom_mtime_str: str = ""
+    has_plm: bool = False
+    has_r3: bool = False
+    plm_file: Path | None = None
+    r3_file: Path | None = None
+    member_count: int = 0
+
+
+class BomKanbanCardWidget(QFrame):
+    """Interactive Kanban card representing a single machine BOM in Step 4."""
+
+    checked_changed = pyqtSignal(str, bool)
+    card_clicked = pyqtSignal(str)
+    open_bom_requested = pyqtSignal(str)
+    quick_inspect_requested = pyqtSignal(str)
+    open_folder_requested = pyqtSignal(str)
+
+    def __init__(
+        self,
+        status: MachineKanbanStatus,
+        is_checked: bool = False,
+        is_active: bool = False,
+        show_model_badge: bool = False,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.status = status
+        self._is_active = is_active
+        self._show_model_badge = show_model_badge
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(8, 6, 8, 6)
+        lay.setSpacing(3)
+
+        top_row = QHBoxLayout()
+        top_row.setSpacing(6)
+
+        title_txt = (
+            f"{status.machine_code}  [{status.model_name}]"
+            if show_model_badge and status.model_name
+            else status.machine_code
+        )
+        self.chk_select = QCheckBox(title_txt)
+        self.chk_select.setFont(QFont("Calibri", 10, QFont.Weight.Bold))
+        self.chk_select.setChecked(is_checked)
+        self.chk_select.toggled.connect(
+            lambda checked, code=status.machine_code: self.checked_changed.emit(code, checked)
+        )
+        top_row.addWidget(self.chk_select)
+        top_row.addStretch()
+
+        self.btn_card_open_bom = QPushButton(t("leader.step4.card_btn_open_bom"))
+        self.btn_card_open_bom.setStyleSheet("padding: 2px 6px; font-size: 11px;")
+        self.btn_card_open_bom.setVisible(status.has_master_bom)
+        self.btn_card_open_bom.clicked.connect(
+            lambda _=False, code=status.machine_code: self.open_bom_requested.emit(code)
+        )
+        top_row.addWidget(self.btn_card_open_bom)
+
+        self.btn_card_quick_view = QPushButton(t("leader.step4.card_btn_quick_view"))
+        self.btn_card_quick_view.setStyleSheet(
+            "background-color: #0284C7; color: white; font-weight: bold; padding: 2px 6px; font-size: 11px; border-radius: 3px;"
+        )
+        self.btn_card_quick_view.setVisible(status.has_master_bom)
+        self.btn_card_quick_view.clicked.connect(
+            lambda _=False, code=status.machine_code: self.quick_inspect_requested.emit(code)
+        )
+        top_row.addWidget(self.btn_card_quick_view)
+
+        self.btn_card_open_folder = QPushButton(t("leader.step4.card_btn_open_folder"))
+        self.btn_card_open_folder.setStyleSheet("padding: 2px 6px; font-size: 11px;")
+        self.btn_card_open_folder.clicked.connect(
+            lambda _=False, code=status.machine_code: self.open_folder_requested.emit(code)
+        )
+        top_row.addWidget(self.btn_card_open_folder)
+        lay.addLayout(top_row)
+
+        if status.has_master_bom:
+            meta_txt = t(
+                "leader.step4.card_meta_created",
+                size=status.bom_size_kb,
+                mtime=status.bom_mtime_str or "-",
+                pt=status.member_count,
+            )
+        else:
+            meta_txt = t(
+                "leader.step4.card_meta_pending",
+                plm="✓" if status.has_plm else "✗",
+                r3="✓" if status.has_r3 else "✗",
+                pt=status.member_count,
+            )
+        self.lbl_meta = QLabel(meta_txt)
+        self.lbl_meta.setStyleSheet("font-size: 11px; color: #64748B;")
+        lay.addWidget(self.lbl_meta)
+
+        self.set_active_highlight(is_active)
+
+    def retranslate_labels(self) -> None:
+        """Update visible card labels from cached ``self.status`` (ZERO disk/SMB I/O)."""
+        self.btn_card_open_bom.setText(t("leader.step4.card_btn_open_bom"))
+        self.btn_card_quick_view.setText(t("leader.step4.card_btn_quick_view"))
+        self.btn_card_open_folder.setText(t("leader.step4.card_btn_open_folder"))
+        st = self.status
+        if st.has_master_bom:
+            meta_txt = t(
+                "leader.step4.card_meta_created",
+                size=st.bom_size_kb,
+                mtime=st.bom_mtime_str or "-",
+                pt=st.member_count,
+            )
+        else:
+            meta_txt = t(
+                "leader.step4.card_meta_pending",
+                plm="✓" if st.has_plm else "✗",
+                r3="✓" if st.has_r3 else "✗",
+                pt=st.member_count,
+            )
+        self.lbl_meta.setText(meta_txt)
+
+    def set_active_highlight(self, is_active: bool) -> None:
+        self._is_active = is_active
+        is_dark = get_theme_manager().is_dark()
+        if is_active:
+            bg = "#1E3A5F" if is_dark else "#EFF6FF"
+            border = "2px solid #0078D4"
+        else:
+            bg = "#1E293B" if is_dark else "#FFFFFF"
+            border = "1px solid #334155" if is_dark else "1px solid #CBD5E1"
+        self.setStyleSheet(
+            f"BomKanbanCardWidget {{ background-color: {bg}; border: {border}; border-radius: 6px; }}"
+        )
+
+    def mousePressEvent(self, event: Any) -> None:
+        self.card_clicked.emit(self.status.machine_code)
+        super().mousePressEvent(event)
+
+
+class BatchMasterBomWorker(QThread):
+    """Background worker that generates Master BOM files sequentially with shared Excel COM session."""
+
+    progress = pyqtSignal(int, int, str)
+    machine_done = pyqtSignal(str, bool, str, str)
+    batch_finished = pyqtSignal(dict)
+
+    def __init__(
+        self,
+        tasks: list[dict[str, Any]],
+        form_mode: str,
+        template_path: str | None,
+        base_dir: Path,
+        staff_roster: list[Any],
+        overwrite_existing: bool = True,
+        strict_inputs: bool = True,
+        parent: QObject | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.tasks = tasks
+        self.form_mode = form_mode
+        self.template_path = template_path
+        self.base_dir = base_dir
+        self.staff_roster = staff_roster
+        self.overwrite_existing = overwrite_existing
+        self.strict_inputs = strict_inputs
+
+    def run(self) -> None:
+        summary: dict[str, Any] = {
+            "ok": [],
+            "skipped": [],
+            "errors": [],
+            "outputs": {},
+            "mode": self.form_mode,
+        }
+        total = len(self.tasks)
+        if total == 0:
+            self.batch_finished.emit(summary)
+            return
+
+        excel_gen = ExcelReportGenerator()
+        template_builder = FormSsbomTemplateBuilder(
+            template_path=self.template_path,
+            base_dir=self.base_dir,
+        )
+
+        session_ctx = (
+            FormSsbomBatchSession()
+            if self.form_mode == "legacy_form_ssbom"
+            else FormSsbomBatchSession(use_excel_com=False)
+        )
+        with session_ctx as session:
+            for idx, task in enumerate(self.tasks, start=1):
+                m_code = task["machine_code"]
+                m_dir: Path = task["machine_dir"]
+                model = task["model_name"]
+                self.progress.emit(idx, total, m_code)
+
+                out_path = m_dir / f"BOM_{m_code}.xlsm"
+                if task.get("has_existing_bom") and not self.overwrite_existing:
+                    summary["skipped"].append(m_code)
+                    self.machine_done.emit(m_code, False, "", "skipped")
+                    continue
+
+                plm_p: Path | None = task.get("plm_file")
+                r3_p: Path | None = task.get("r3_file")
+                member_count: int = int(task.get("member_count", 0))
+                cttt_rows: list[dict[str, Any]] = task.get("cttt_rows", [])
+                msi_rows: list[dict[str, Any]] = task.get("msi_rows", [])
+                label_rows: list[dict[str, Any]] = task.get("label_rows", [])
+
+                if self.strict_inputs:
+                    missing_parts: list[str] = []
+                    if plm_p is None or not plm_p.exists():
+                        missing_parts.append("PLM")
+                    if r3_p is None or not r3_p.exists():
+                        missing_parts.append("R3")
+                    if member_count <= 0 and not cttt_rows:
+                        missing_parts.append("CTTT")
+                    if missing_parts:
+                        err_reason = t("leader.step4.err_missing_inputs", missing=", ".join(missing_parts))
+                        summary["errors"].append((m_code, err_reason))
+                        self.machine_done.emit(m_code, False, "", err_reason)
+                        continue
+
+                try:
+                    if self.form_mode == "legacy_form_ssbom":
+                        res_path = template_builder.build_for_machine(
+                            machine_code=m_code,
+                            machine_dir=m_dir,
+                            plm_path=plm_p,
+                            r3_path=r3_p,
+                            staff_roster=self.staff_roster,
+                            fallback_cttt=cttt_rows,
+                            fallback_msi=msi_rows,
+                            fallback_labels=label_rows,
+                            overwrite=True,
+                            archive_inputs=True,
+                            session=session,
+                        )
+                    else:
+                        import pandas as pd
+
+                        if out_path.exists():
+                            FormSsbomTemplateBuilder._backup_existing_bom(
+                                out_path, m_dir / "capnhat" / "old"
+                            )
+                        df_msi = pd.DataFrame(msi_rows) if msi_rows else None
+                        res_path = excel_gen.generate_report(
+                            output_path=out_path,
+                            cttt_data=cttt_rows,
+                            plm_data=plm_p,
+                            r3_data=r3_p,
+                            msi_data=df_msi,
+                            model_name=model,
+                            target_date=datetime.date.today().strftime("%d/%m/%Y"),
+                        )
+                        FormSsbomTemplateBuilder._archive_inputs_after_build(
+                            machine_dir=m_dir,
+                            plm_path=plm_p,
+                            r3_path=r3_p,
+                        )
+
+                    save_machine_project_state(
+                        m_dir,
+                        {
+                            "machine_code": m_code,
+                            "model_name": model,
+                            "step4_completed": True,
+                            "last_active_step": 4,
+                            "bom_output_file": res_path.name,
+                        },
+                    )
+                    summary["ok"].append(m_code)
+                    summary["outputs"][m_code] = str(res_path)
+                    self.machine_done.emit(m_code, True, str(res_path), "ok")
+                except Exception as exc:
+                    logger.error("Batch Master BOM failed for %s: %s", m_code, exc)
+                    err_txt = sanitize_error_for_user(exc)
+                    summary["errors"].append((m_code, err_txt))
+                    self.machine_done.emit(m_code, False, "", err_txt)
+
+        self.batch_finished.emit(summary)
+
+
 class Step4ComparisonReportingWidget(QWidget):
-    """Step 4: form_ssbom creation, Pivot Table refresh, JIG & 4M manager, and 2-Tier Outlook emails."""
+    """Step 4: Kanban BOM overview, batch form_ssbom creation, JIG & 4M manager, and 2-Tier Outlook emails."""
 
     step_completed = pyqtSignal(bool)
 
@@ -6468,24 +8289,282 @@ class Step4ComparisonReportingWidget(QWidget):
         self.state = state
         self.excel_generator = ExcelReportGenerator()
         self.mailer = OutlookMailer()
+        self._kanban_pending_cards: list[BomKanbanCardWidget] = []
+        self._kanban_created_cards: list[BomKanbanCardWidget] = []
+        self._kanban_cards_by_code: dict[str, BomKanbanCardWidget] = {}
+        self._selected_codes: set[str] = set()
+        self._kanban_collapsed: bool = False
+        self._custom_template_path: str = ""
+        self._batch_worker: BatchMasterBomWorker | None = None
+        initial_base = getattr(state, "base_dir", None)
+        self._initial_app_dir: Path | None = (
+            Path(initial_base) if (initial_base and not is_unc_path(initial_base)) else None
+        )
+        self._load_step4_preferences()
         self._init_ui()
         get_i18n().subscribe(self.retranslate_ui)
+
+    def _get_app_data_dir(self) -> Path:
+        """Return the local app_install_dir (NEVER the UNC workspace_root)."""
+        p = self.parent()
+        while p is not None:
+            app_dir = getattr(p, "app_install_dir", None)
+            if app_dir is not None and not is_unc_path(app_dir):
+                return Path(app_dir)
+            p = p.parent()
+        if os.environ.get("PYTEST_CURRENT_TEST") and self._initial_app_dir is not None:
+            return self._initial_app_dir
+        return get_app_base_dir()
+
+    def closeEvent(self, event: Any) -> None:
+        try:
+            get_i18n().unsubscribe(self.retranslate_ui)
+        except Exception:
+            pass
+        super().closeEvent(event)
+
+    def _get_step4_settings_path(self) -> Path:
+        """Always store config/settings.json under local app_install_dir (never UNC workspace_root)."""
+        p = self.parent()
+        while p is not None:
+            explicit_cfg = getattr(p, "config_path", None)
+            if explicit_cfg is not None:
+                return Path(explicit_cfg)
+            p = p.parent()
+        return get_default_settings_path(app_dir=self._get_app_data_dir())
+
+    def _load_step4_preferences(self) -> None:
+        self._saved_form_mode = "legacy_form_ssbom"
+        self._custom_template_path = ""
+        cfg_path = self._get_step4_settings_path()
+        if safe_exists(cfg_path):
+            try:
+                data = json.loads(cfg_path.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    mode = str(data.get("step4_form_mode", "") or "").strip()
+                    if mode in ("legacy_form_ssbom", "modern_python"):
+                        self._saved_form_mode = mode
+                    tpl = str(data.get("form_ssbom_template_path", "") or "").strip()
+                    if tpl:
+                        self._custom_template_path = tpl
+            except Exception:
+                pass
+
+    def _save_step4_preferences(self) -> None:
+        cfg_path = self._get_step4_settings_path()
+        try:
+            cfg_path.parent.mkdir(parents=True, exist_ok=True)
+            data: dict[str, Any] = {}
+            if safe_exists(cfg_path):
+                try:
+                    loaded = json.loads(cfg_path.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        data = loaded
+                except Exception:
+                    data = {}
+            data["step4_form_mode"] = self.get_selected_form_mode()
+            if self._custom_template_path:
+                data["form_ssbom_template_path"] = self._custom_template_path
+            else:
+                data.pop("form_ssbom_template_path", None)
+            cfg_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception as exc:
+            logger.debug("Could not persist Step 4 preferences: %s", exc)
+
+    def get_selected_form_mode(self) -> str:
+        if hasattr(self, "radio_form_modern") and self.radio_form_modern.isChecked():
+            return "modern_python"
+        return "legacy_form_ssbom"
 
     def _init_ui(self) -> None:
         layout = QVBoxLayout(self)
         layout.setContentsMargins(6, 6, 6, 6)
         layout.setSpacing(8)
 
-        # 1. Section: form_ssbom comparison & generation
+        # 1. Section: Kanban overview, search, form mode & Master BOM generation
         self.comp_group = QGroupBox(t("leader.step4.grp_comp"))
         comp_layout = QVBoxLayout(self.comp_group)
+        comp_layout.setSpacing(6)
 
+        # Toolbar Row: Search + Batch Selection + Refresh + Collapse Kanban
+        h_toolbar = QHBoxLayout()
+        h_toolbar.setSpacing(6)
+        self.edit_bom_search = QLineEdit()
+        self.edit_bom_search.setClearButtonEnabled(True)
+        self.edit_bom_search.setMinimumWidth(220)
+        self.edit_bom_search.setPlaceholderText(t("leader.step4.ph_search_bom"))
+        self.edit_bom_search.textChanged.connect(self._filter_kanban_cards)
+        h_toolbar.addWidget(self.edit_bom_search, stretch=1)
+
+        self.btn_select_all = QPushButton(t("leader.step4.btn_select_all"))
+        self.btn_select_all.setStyleSheet("padding: 4px 8px;")
+        self.btn_select_all.clicked.connect(self._select_all_machines)
+        h_toolbar.addWidget(self.btn_select_all)
+
+        self.btn_deselect_all = QPushButton(t("leader.step4.btn_deselect_all"))
+        self.btn_deselect_all.setStyleSheet("padding: 4px 8px;")
+        self.btn_deselect_all.clicked.connect(self._deselect_all_machines)
+        h_toolbar.addWidget(self.btn_deselect_all)
+
+        self.btn_select_missing = QPushButton(t("leader.step4.btn_select_missing"))
+        self.btn_select_missing.setStyleSheet(
+            "background-color: #FEF3C7; color: #92400E; font-weight: bold; padding: 4px 8px; border-radius: 4px;"
+        )
+        self.btn_select_missing.clicked.connect(self._select_missing_bom_machines)
+        h_toolbar.addWidget(self.btn_select_missing)
+
+        self.lbl_selected_summary = QLabel(t("leader.step4.lbl_selected_count", selected=0, total=0))
+        self.lbl_selected_summary.setStyleSheet("font-weight: bold; padding: 0 4px;")
+        h_toolbar.addWidget(self.lbl_selected_summary)
+
+        self.btn_refresh_kanban = QPushButton(t("leader.step4.btn_refresh_kanban"))
+        self.btn_refresh_kanban.setStyleSheet("padding: 4px 8px;")
+        self.btn_refresh_kanban.clicked.connect(self.refresh_kanban_board)
+        h_toolbar.addWidget(self.btn_refresh_kanban)
+
+        self.btn_toggle_kanban = QPushButton(t("leader.step4.btn_collapse_kanban"))
+        self.btn_toggle_kanban.setStyleSheet("padding: 4px 8px;")
+        self.btn_toggle_kanban.clicked.connect(self._toggle_kanban_visibility)
+        h_toolbar.addWidget(self.btn_toggle_kanban)
+        comp_layout.addLayout(h_toolbar)
+
+        # Form Mode Row: Legacy form_ssbom.xlsm (Default) vs Modern Python Form
+        h_mode = QHBoxLayout()
+        h_mode.setSpacing(8)
+        self.lbl_form_mode = QLabel(t("leader.step4.lbl_form_mode"))
+        self.lbl_form_mode.setStyleSheet("font-weight: bold;")
+        h_mode.addWidget(self.lbl_form_mode)
+
+        self.radio_form_legacy = QRadioButton(t("leader.step4.radio_form_legacy"))
+        self.radio_form_modern = QRadioButton(t("leader.step4.radio_form_modern"))
+        self.form_mode_group = QButtonGroup(self)
+        self.form_mode_group.addButton(self.radio_form_legacy)
+        self.form_mode_group.addButton(self.radio_form_modern)
+
+        if self._saved_form_mode == "modern_python":
+            self.radio_form_modern.setChecked(True)
+        else:
+            self.radio_form_legacy.setChecked(True)
+
+        self.radio_form_legacy.toggled.connect(self._on_form_mode_toggled)
+        h_mode.addWidget(self.radio_form_legacy)
+        h_mode.addWidget(self.radio_form_modern)
+
+        self.btn_browse_template = QPushButton(t("leader.step4.btn_browse_template"))
+        self.btn_browse_template.setStyleSheet("padding: 3px 8px;")
+        self.btn_browse_template.clicked.connect(self._on_browse_template_clicked)
+        h_mode.addWidget(self.btn_browse_template)
+
+        self.btn_reset_template = QPushButton(t("leader.step4.btn_reset_template"))
+        self.btn_reset_template.setStyleSheet("padding: 3px 8px;")
+        self.btn_reset_template.clicked.connect(self._on_reset_template_clicked)
+        h_mode.addWidget(self.btn_reset_template)
+        h_mode.addStretch()
+
+        self.btn_undo_sources = QPushButton(t("leader.step4.btn_undo_sources"))
+        self.btn_undo_sources.setIcon(get_theme_manager().get_styled_icon("rotate-ccw", color="#B45309"))
+        self.btn_undo_sources.setStyleSheet(
+            "background-color: #FEF3C7; color: #92400E; border: 1px solid #F59E0B; "
+            "font-weight: bold; padding: 4px 10px; border-radius: 4px;"
+        )
+        self.btn_undo_sources.setToolTip(t("leader.step4.tip_undo_sources"))
+        self.btn_undo_sources.clicked.connect(self._on_undo_sources_clicked)
+        h_mode.addWidget(self.btn_undo_sources)
+
+        self.btn_undo_external = QPushButton(t("leader.step4.btn_undo_external"))
+        self.btn_undo_external.setIcon(get_theme_manager().get_styled_icon("folder"))
+        self.btn_undo_external.setStyleSheet("padding: 4px 8px;")
+        self.btn_undo_external.setToolTip(t("leader.step4.tip_undo_external"))
+        self.btn_undo_external.clicked.connect(lambda _=False: self._on_undo_external_folder_clicked())
+        h_mode.addWidget(self.btn_undo_external)
+
+        comp_layout.addLayout(h_mode)
+        self._update_template_controls_state()
+
+        # 2-Column Kanban Status Board
+        self.kanban_container = QWidget()
+        kanban_h = QHBoxLayout(self.kanban_container)
+        kanban_h.setContentsMargins(0, 0, 0, 0)
+        kanban_h.setSpacing(8)
+
+        # Left column: Pending BOMs
+        self.pending_col_frame = QFrame()
+        pending_col_lay = QVBoxLayout(self.pending_col_frame)
+        pending_col_lay.setContentsMargins(6, 6, 6, 6)
+        pending_col_lay.setSpacing(4)
+        self.lbl_kanban_pending_hdr = QLabel(t("leader.step4.kanban_col_pending", count=0))
+        self.lbl_kanban_pending_hdr.setFont(QFont("Calibri", 10, QFont.Weight.Bold))
+        self.lbl_kanban_pending_hdr.setStyleSheet("color: #D97706;")
+        pending_col_lay.addWidget(self.lbl_kanban_pending_hdr)
+
+        self.scroll_pending = QScrollArea()
+        self.scroll_pending.setWidgetResizable(True)
+        self.scroll_pending.setMinimumHeight(95)
+        self.scroll_pending.setMaximumHeight(185)
+        self.scroll_pending.setFrameShape(QFrame.Shape.NoFrame)
+        self.pending_cards_host = QWidget()
+        self.kanban_pending_layout = QVBoxLayout(self.pending_cards_host)
+        self.kanban_pending_layout.setContentsMargins(2, 2, 2, 2)
+        self.kanban_pending_layout.setSpacing(4)
+        self.lbl_kanban_empty_pending = QLabel(t("leader.step4.kanban_empty_pending"))
+        self.lbl_kanban_empty_pending.setStyleSheet("font-style: italic; color: #10B981; padding: 8px;")
+        self.kanban_pending_layout.addWidget(self.lbl_kanban_empty_pending)
+        self.kanban_pending_layout.addStretch()
+        self.scroll_pending.setWidget(self.pending_cards_host)
+        pending_col_lay.addWidget(self.scroll_pending)
+        kanban_h.addWidget(self.pending_col_frame, stretch=1)
+
+        # Right column: Created BOMs
+        self.created_col_frame = QFrame()
+        created_col_lay = QVBoxLayout(self.created_col_frame)
+        created_col_lay.setContentsMargins(6, 6, 6, 6)
+        created_col_lay.setSpacing(4)
+        self.lbl_kanban_created_hdr = QLabel(t("leader.step4.kanban_col_created", count=0))
+        self.lbl_kanban_created_hdr.setFont(QFont("Calibri", 10, QFont.Weight.Bold))
+        self.lbl_kanban_created_hdr.setStyleSheet("color: #10B981;")
+        created_col_lay.addWidget(self.lbl_kanban_created_hdr)
+
+        self.scroll_created = QScrollArea()
+        self.scroll_created.setWidgetResizable(True)
+        self.scroll_created.setMinimumHeight(95)
+        self.scroll_created.setMaximumHeight(185)
+        self.scroll_created.setFrameShape(QFrame.Shape.NoFrame)
+        self.created_cards_host = QWidget()
+        self.kanban_created_layout = QVBoxLayout(self.created_cards_host)
+        self.kanban_created_layout.setContentsMargins(2, 2, 2, 2)
+        self.kanban_created_layout.setSpacing(4)
+        self.lbl_kanban_empty_created = QLabel(t("leader.step4.kanban_empty_created"))
+        self.lbl_kanban_empty_created.setStyleSheet("font-style: italic; color: #64748B; padding: 8px;")
+        self.kanban_created_layout.addWidget(self.lbl_kanban_empty_created)
+        self.kanban_created_layout.addStretch()
+        self.scroll_created.setWidget(self.created_cards_host)
+        created_col_lay.addWidget(self.scroll_created)
+        kanban_h.addWidget(self.created_col_frame, stretch=1)
+
+        comp_layout.addWidget(self.kanban_container)
+
+        # Batch progress bar (visible while BatchMasterBomWorker runs)
+        self.batch_progress_bar = QProgressBar()
+        self.batch_progress_bar.setRange(0, 100)
+        self.batch_progress_bar.setValue(0)
+        self.batch_progress_bar.setMaximumHeight(16)
+        self.batch_progress_bar.setVisible(False)
+        comp_layout.addWidget(self.batch_progress_bar)
+
+        # Active Machine + Primary Action Row
         h_sel_row1 = QHBoxLayout()
         h_sel_row1.setSpacing(8)
         self.lbl_active_machine = QLabel(t("leader.step4.lbl_active_machine"))
         h_sel_row1.addWidget(self.lbl_active_machine)
-        self.combo_active_machine = QComboBox()
-        self.combo_active_machine.setMinimumWidth(160)
+        self.combo_active_machine = NoScrollComboBox()
+        self.combo_active_machine.setMinimumWidth(190)
+        self.combo_active_machine.setEditable(True)
+        self.combo_active_machine.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        completer = self.combo_active_machine.completer()
+        if completer is not None:
+            completer.setFilterMode(Qt.MatchFlag.MatchContains)
+            completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+            completer.setCompletionMode(QCompleter.CompletionMode.PopupCompletion)
         self.combo_active_machine.currentTextChanged.connect(self._on_active_machine_changed)
         h_sel_row1.addWidget(self.combo_active_machine)
 
@@ -6495,7 +8574,7 @@ class Step4ComparisonReportingWidget(QWidget):
         self.btn_gen_report.setStyleSheet(
             "background-color: #10B981; color: white; padding: 6px 14px; border-radius: 4px;"
         )
-        self.btn_gen_report.clicked.connect(self.generate_master_bom_file)
+        self.btn_gen_report.clicked.connect(self._on_generate_bom_clicked)
         self.btn_generate_master = self.btn_gen_report
         h_sel_row1.addWidget(self.btn_gen_report)
 
@@ -6524,6 +8603,24 @@ class Step4ComparisonReportingWidget(QWidget):
         self.btn_open_bom.setStyleSheet("padding: 6px 10px;")
         self.btn_open_bom.clicked.connect(self._open_bom_file)
         h_sel_row2.addWidget(self.btn_open_bom)
+
+        self.btn_quick_view_cttt = QPushButton(t("leader.step4.btn_quick_view_cttt"))
+        self.btn_quick_view_cttt.setIcon(get_theme_manager().get_styled_icon("search", color="#FFFFFF"))
+        self.btn_quick_view_cttt.setStyleSheet(
+            "background-color: #0284C7; color: white; font-weight: bold; padding: 6px 12px; border-radius: 4px;"
+        )
+        self.btn_quick_view_cttt.setToolTip(t("leader.step4.tip_quick_view_cttt"))
+        self.btn_quick_view_cttt.clicked.connect(lambda _=False: self._on_quick_view_cttt_total())
+        h_sel_row2.addWidget(self.btn_quick_view_cttt)
+
+        self.btn_rev_list_compare = QPushButton(t("leader.step4.btn_rev_list_compare"))
+        self.btn_rev_list_compare.setIcon(get_theme_manager().get_styled_icon("check-circle", color="#FFFFFF"))
+        self.btn_rev_list_compare.setStyleSheet(
+            "background-color: #0F766E; color: white; font-weight: bold; padding: 6px 12px; border-radius: 4px;"
+        )
+        self.btn_rev_list_compare.setToolTip(t("leader.step4.tip_rev_list_compare"))
+        self.btn_rev_list_compare.clicked.connect(lambda _=False: self._on_open_rev_list_compare())
+        h_sel_row2.addWidget(self.btn_rev_list_compare)
 
         self.btn_open_folder = QPushButton(t("leader.step4.btn_open_folder"))
         self.btn_open_folder.setIcon(get_theme_manager().get_styled_icon("folder"))
@@ -6744,7 +8841,7 @@ class Step4ComparisonReportingWidget(QWidget):
 
         self._mail_expanded = False
         self._apply_theme_styles()
-        self._refresh_mail_previews()
+        self._refresh_mail_previews(allow_disk_probe=False)
 
     def toggle_mail_expand(self) -> bool:
         """Toggle collapsing sections 4.1 & 4.2 so section 4.3 (Email editor) expands to fill Step 4."""
@@ -6758,18 +8855,350 @@ class Step4ComparisonReportingWidget(QWidget):
     def _apply_theme_styles(self, is_dark: bool | None = None) -> None:
         if is_dark is None:
             is_dark = get_theme_manager().is_dark()
+        col_bg = "#0F172A" if is_dark else "#F8FAFC"
+        col_border = "#334155" if is_dark else "#E2E8F0"
+        col_style = (
+            f"QFrame {{ background-color: {col_bg}; border: 1px solid {col_border}; border-radius: 6px; }}"
+        )
+        if hasattr(self, "pending_col_frame"):
+            self.pending_col_frame.setStyleSheet(col_style)
+        if hasattr(self, "created_col_frame"):
+            self.created_col_frame.setStyleSheet(col_style)
+        curr_active = self.combo_active_machine.currentText().strip() if hasattr(self, "combo_active_machine") else ""
+        for code, card in self._kanban_cards_by_code.items():
+            card.set_active_highlight(code == curr_active)
         if hasattr(self.t1_browser, "apply_theme"):
             self.t1_browser.apply_theme(is_dark)
         if hasattr(self.t2_browser, "apply_theme"):
             self.t2_browser.apply_theme(is_dark)
 
+    def _update_template_controls_state(self) -> None:
+        is_legacy = self.get_selected_form_mode() == "legacy_form_ssbom"
+        has_custom = bool(self._custom_template_path)
+        self.btn_browse_template.setEnabled(is_legacy)
+        self.btn_reset_template.setEnabled(is_legacy and has_custom)
+        self.btn_reset_template.setVisible(has_custom)
+        active_tpl = self._custom_template_path or DEFAULT_UNC_FORM_SSBOM_PATH
+        tip = t("leader.step4.tip_template_path", path=active_tpl)
+        self.radio_form_legacy.setToolTip(tip)
+        self.btn_browse_template.setToolTip(tip)
+
+    def _on_form_mode_toggled(self, checked: bool = False) -> None:
+        del checked
+        self._update_template_controls_state()
+        self._save_step4_preferences()
+
+    def _on_browse_template_clicked(self) -> None:
+        start_dir = (
+            str(Path(self._custom_template_path).parent)
+            if self._custom_template_path
+            else str(self.state.base_dir)
+        )
+        chosen, _ = QFileDialog.getOpenFileName(
+            self,
+            t("leader.step4.dlg_select_template_title"),
+            safe_dialog_start_dir(start_dir, fallback=self._get_app_data_dir()),
+            t("leader.step4.bom_spreadsheet_filter"),
+        )
+        if chosen:
+            self._custom_template_path = chosen
+            self._update_template_controls_state()
+            self._save_step4_preferences()
+
+    def _on_reset_template_clicked(self) -> None:
+        self._custom_template_path = ""
+        self._update_template_controls_state()
+        self._save_step4_preferences()
+
+    def _toggle_kanban_visibility(self) -> None:
+        self._kanban_collapsed = not self._kanban_collapsed
+        self.kanban_container.setVisible(not self._kanban_collapsed)
+        btn_key = (
+            "leader.step4.btn_expand_kanban"
+            if self._kanban_collapsed
+            else "leader.step4.btn_collapse_kanban"
+        )
+        self.btn_toggle_kanban.setText(t(btn_key))
+
+    def _resolve_machine_dir_and_files(
+        self,
+        m_code: str,
+        model: str,
+        m_target: Any,
+        create_dir: bool = False,
+    ) -> tuple[Path, Path | None, Path | None, Path | None, int]:
+        resolved_dir = resolve_existing_machine_dir(
+            self.state.base_dir,
+            model,
+            m_code,
+            m_target.folder_path if m_target else None,
+        )
+        m_dir = resolved_dir or (
+            m_target.folder_path
+            if m_target and m_target.folder_path
+            else (self.state.base_dir / model / m_code)
+        )
+        if create_dir:
+            m_dir.mkdir(parents=True, exist_ok=True)
+        if m_target is not None and (resolved_dir is not None or create_dir):
+            m_target.folder_path = m_dir
+
+        bom_file: Path | None = None
+        primary_bom = m_dir / f"BOM_{m_code}.xlsm"
+        if primary_bom.exists():
+            bom_file = primary_bom
+        elif m_dir.is_dir():
+            cands = [
+                f
+                for f in m_dir.glob("BOM_*.xls*")
+                if f.is_file() and not f.name.startswith("~$") and m_code.upper() in f.name.upper()
+            ]
+            if cands:
+                cands.sort(key=lambda f: f.stat().st_mtime, reverse=True)
+                bom_file = cands[0]
+
+        plm_p: Path | None = m_target.plm_file if (m_target and m_target.plm_file and m_target.plm_file.exists()) else None
+        if plm_p is None and m_dir.is_dir():
+            plm_cands = [
+                f
+                for f in m_dir.glob("*PLM*.*")
+                if f.is_file() and not f.name.startswith("~$") and "capnhat" not in str(f).lower()
+            ]
+            if not plm_cands:
+                for sub_arch in (m_dir / "capnhat", m_dir / "capnhat" / "old"):
+                    if sub_arch.is_dir():
+                        plm_cands.extend(
+                            f for f in sub_arch.glob("*PLM*.*") if f.is_file() and not f.name.startswith("~$")
+                        )
+            plm_p = pick_latest_file(plm_cands)
+
+        r3_p: Path | None = m_target.r3_file if (m_target and m_target.r3_file and m_target.r3_file.exists()) else None
+        if r3_p is None and m_dir.is_dir():
+            r3_cands = [
+                f
+                for f in m_dir.glob("*R3*.*")
+                if f.is_file() and not f.name.startswith("~$") and "capnhat" not in str(f).lower()
+            ]
+            if not r3_cands:
+                for sub_arch in (m_dir / "capnhat", m_dir / "capnhat" / "old"):
+                    if sub_arch.is_dir():
+                        r3_cands.extend(
+                            f for f in sub_arch.glob("*R3*.*") if f.is_file() and not f.name.startswith("~$")
+                        )
+            r3_p = pick_latest_file(r3_cands)
+
+        member_stems: set[str] = set()
+        for scan_d in (m_dir / "phutrach", m_dir):
+            if scan_d.is_dir():
+                for mf in scan_d.glob("*.xls*"):
+                    if not mf.is_file() or mf.name.startswith("~$"):
+                        continue
+                    up_name = mf.name.upper()
+                    if any(tok in up_name for tok in ("TONGHOP", "BOM_", "R3", "PLM", "FORM_SSBOM")):
+                        continue
+                    if mf.name.startswith("BOM"):
+                        continue
+                    member_stems.add(mf.stem.lower())
+
+        return m_dir, bom_file, plm_p, r3_p, len(member_stems)
+
+    def _inspect_machine_kanban_status(
+        self, m_code: str, model: str, m_target: Any
+    ) -> MachineKanbanStatus:
+        m_dir, bom_file, plm_p, r3_p, member_count = self._resolve_machine_dir_and_files(
+            m_code=m_code, model=model, m_target=m_target, create_dir=False
+        )
+        has_bom = bool(bom_file and bom_file.exists())
+        size_kb = 0
+        mtime_str = ""
+        if has_bom and bom_file is not None:
+            try:
+                st = bom_file.stat()
+                size_kb = max(1, st.st_size // 1024) if st.st_size > 0 else 0
+                mtime_str = datetime.datetime.fromtimestamp(st.st_mtime).strftime("%d/%m %H:%M")
+            except OSError:
+                pass
+        return MachineKanbanStatus(
+            machine_code=m_code,
+            model_name=model,
+            folder_path=m_dir,
+            bom_file=bom_file,
+            has_master_bom=has_bom,
+            bom_size_kb=size_kb,
+            bom_mtime_str=mtime_str,
+            has_plm=bool(plm_p and plm_p.exists()),
+            has_r3=bool(r3_p and r3_p.exists()),
+            plm_file=plm_p,
+            r3_file=r3_p,
+            member_count=member_count,
+        )
+
+    def refresh_kanban_board(self) -> None:
+        """Scan all active machines in project and populate Pending vs Created Kanban columns."""
+        for old_card in self._kanban_pending_cards:
+            self.kanban_pending_layout.removeWidget(old_card)
+            old_card.setParent(None)
+            old_card.deleteLater()
+        for old_card in self._kanban_created_cards:
+            self.kanban_created_layout.removeWidget(old_card)
+            old_card.setParent(None)
+            old_card.deleteLater()
+
+        self._kanban_pending_cards.clear()
+        self._kanban_created_cards.clear()
+        self._kanban_cards_by_code.clear()
+
+        active_machines = [m for m in self.state.machines if not m.is_excluded]
+        valid_codes = {m.machine_code for m in active_machines}
+        self._selected_codes &= valid_codes
+
+        distinct_models = {m.model_name or self.state.model_name for m in active_machines}
+        show_model_badge = len(distinct_models) > 1
+        curr_active = self.combo_active_machine.currentText().strip()
+
+        for m in active_machines:
+            model = m.model_name or self.state.model_name
+            st = self._inspect_machine_kanban_status(m.machine_code, model, m)
+            card = BomKanbanCardWidget(
+                status=st,
+                is_checked=(m.machine_code in self._selected_codes),
+                is_active=(m.machine_code == curr_active),
+                show_model_badge=show_model_badge,
+                parent=self,
+            )
+            card.checked_changed.connect(self._on_kanban_card_checked)
+            card.card_clicked.connect(self._on_kanban_card_clicked)
+            card.open_bom_requested.connect(self._open_bom_for_machine)
+            card.quick_inspect_requested.connect(self._on_quick_view_cttt_total)
+            card.open_folder_requested.connect(self._open_folder_for_machine)
+
+            self._kanban_cards_by_code[m.machine_code] = card
+            if st.has_master_bom:
+                insert_idx = max(0, self.kanban_created_layout.count() - 1)
+                self.kanban_created_layout.insertWidget(insert_idx, card)
+                self._kanban_created_cards.append(card)
+            else:
+                insert_idx = max(0, self.kanban_pending_layout.count() - 1)
+                self.kanban_pending_layout.insertWidget(insert_idx, card)
+                self._kanban_pending_cards.append(card)
+
+        self.lbl_kanban_pending_hdr.setText(
+            t("leader.step4.kanban_col_pending", count=len(self._kanban_pending_cards))
+        )
+        self.lbl_kanban_created_hdr.setText(
+            t("leader.step4.kanban_col_created", count=len(self._kanban_created_cards))
+        )
+        self.lbl_kanban_empty_pending.setVisible(len(self._kanban_pending_cards) == 0)
+        self.lbl_kanban_empty_created.setVisible(len(self._kanban_created_cards) == 0)
+
+        self._filter_kanban_cards(self.edit_bom_search.text())
+        self._update_selection_summary_ui()
+
+    def _filter_kanban_cards(self, query: str = "") -> None:
+        q = (query or "").strip().lower()
+        for card in self._kanban_cards_by_code.values():
+            matched = (
+                not q
+                or q in card.status.machine_code.lower()
+                or q in (card.status.model_name or "").lower()
+            )
+            card.setVisible(matched)
+
+    def _on_kanban_card_checked(self, m_code: str, checked: bool) -> None:
+        if checked:
+            self._selected_codes.add(m_code)
+        else:
+            self._selected_codes.discard(m_code)
+        self._update_selection_summary_ui()
+
+    def _on_kanban_card_clicked(self, m_code: str) -> None:
+        idx = self.combo_active_machine.findText(m_code)
+        if idx >= 0:
+            self.combo_active_machine.setCurrentIndex(idx)
+        else:
+            self.combo_active_machine.setCurrentText(m_code)
+
+    def get_selected_machine_codes(self) -> list[str]:
+        return [
+            m.machine_code
+            for m in self.state.machines
+            if not m.is_excluded and m.machine_code in self._selected_codes
+        ]
+
+    def _set_cards_checked(self, codes_to_check: set[str]) -> None:
+        self._selected_codes = set(codes_to_check)
+        for code, card in self._kanban_cards_by_code.items():
+            card.chk_select.blockSignals(True)
+            try:
+                card.chk_select.setChecked(code in self._selected_codes)
+            finally:
+                card.chk_select.blockSignals(False)
+        self._update_selection_summary_ui()
+
+    def _select_all_machines(self) -> None:
+        has_filter = bool(self.edit_bom_search.text().strip())
+        target_set = set(self._selected_codes) if has_filter else set()
+        for code, card in self._kanban_cards_by_code.items():
+            if not has_filter or not card.isHidden():
+                target_set.add(code)
+        self._set_cards_checked(target_set)
+
+    def _deselect_all_machines(self) -> None:
+        self._set_cards_checked(set())
+
+    def _select_missing_bom_machines(self) -> None:
+        has_filter = bool(self.edit_bom_search.text().strip())
+        target_set = {
+            code
+            for code, card in self._kanban_cards_by_code.items()
+            if not card.status.has_master_bom and (not has_filter or not card.isHidden())
+        }
+        self._set_cards_checked(target_set)
+
+    def _update_selection_summary_ui(self) -> None:
+        total = len(self._kanban_cards_by_code)
+        selected = len(self.get_selected_machine_codes())
+        self.lbl_selected_summary.setText(
+            t("leader.step4.lbl_selected_count", selected=selected, total=total)
+        )
+        if selected >= 2:
+            self.btn_gen_report.setText(t("leader.step4.btn_gen_report_batch", count=selected))
+            self.btn_undo_sources.setText(t("leader.step4.btn_undo_sources_batch", count=selected))
+        else:
+            self.btn_gen_report.setText(t("leader.step4.btn_gen_report"))
+            self.btn_undo_sources.setText(t("leader.step4.btn_undo_sources"))
+
     def retranslate_ui(self) -> None:
         self.comp_group.setTitle(t("leader.step4.grp_comp"))
+        self.edit_bom_search.setPlaceholderText(t("leader.step4.ph_search_bom"))
+        self.btn_select_all.setText(t("leader.step4.btn_select_all"))
+        self.btn_deselect_all.setText(t("leader.step4.btn_deselect_all"))
+        self.btn_select_missing.setText(t("leader.step4.btn_select_missing"))
+        self.btn_refresh_kanban.setText(t("leader.step4.btn_refresh_kanban"))
+        self.btn_toggle_kanban.setText(
+            t("leader.step4.btn_expand_kanban")
+            if self._kanban_collapsed
+            else t("leader.step4.btn_collapse_kanban")
+        )
+        self.lbl_form_mode.setText(t("leader.step4.lbl_form_mode"))
+        self.radio_form_legacy.setText(t("leader.step4.radio_form_legacy"))
+        self.radio_form_modern.setText(t("leader.step4.radio_form_modern"))
+        self.btn_browse_template.setText(t("leader.step4.btn_browse_template"))
+        self.btn_reset_template.setText(t("leader.step4.btn_reset_template"))
+        self.btn_undo_sources.setToolTip(t("leader.step4.tip_undo_sources"))
+        self.btn_undo_external.setText(t("leader.step4.btn_undo_external"))
+        self.btn_undo_external.setToolTip(t("leader.step4.tip_undo_external"))
+        self.lbl_kanban_empty_pending.setText(t("leader.step4.kanban_empty_pending"))
+        self.lbl_kanban_empty_created.setText(t("leader.step4.kanban_empty_created"))
+        self._update_template_controls_state()
         self.lbl_active_machine.setText(t("leader.step4.lbl_active_machine"))
-        self.btn_gen_report.setText(t("leader.step4.btn_gen_report"))
         self.btn_send_manager_email.setText(t("leader.step4.btn_send_manager_email"))
         self.btn_preview_emails.setText(t("leader.step4.btn_preview_emails"))
         self.btn_open_bom.setText(t("leader.step4.btn_open_bom"))
+        self.btn_quick_view_cttt.setText(t("leader.step4.btn_quick_view_cttt"))
+        self.btn_quick_view_cttt.setToolTip(t("leader.step4.tip_quick_view_cttt"))
+        self.btn_rev_list_compare.setText(t("leader.step4.btn_rev_list_compare"))
+        self.btn_rev_list_compare.setToolTip(t("leader.step4.tip_rev_list_compare"))
         self.btn_open_folder.setText(t("leader.step4.btn_open_folder"))
         self.lbl_update_bom.setText(t("leader.step4.lbl_update_bom"))
         self.btn_update_plm.setText(t("leader.step4.btn_update_plm"))
@@ -6803,10 +9232,23 @@ class Step4ComparisonReportingWidget(QWidget):
         self.btn_t1_send.setText(t("leader.email_dialog.btn_send"))
         self.btn_t2_disp.setText(t("leader.email_dialog.btn_display"))
         self.btn_t2_send.setText(t("leader.email_dialog.btn_send"))
-        self._refresh_mail_previews()
+        self._retranslate_kanban_labels()
+        self._update_selection_summary_ui()
+        self._refresh_mail_previews(allow_disk_probe=False)
+
+    def _retranslate_kanban_labels(self) -> None:
+        """Update cached Kanban headers & card labels without any SMB directory scans."""
+        for card in self._kanban_cards_by_code.values():
+            card.retranslate_labels()
+        self.lbl_kanban_pending_hdr.setText(
+            t("leader.step4.kanban_col_pending", count=len(self._kanban_pending_cards))
+        )
+        self.lbl_kanban_created_hdr.setText(
+            t("leader.step4.kanban_col_created", count=len(self._kanban_created_cards))
+        )
 
     def sync_machine_combo(self) -> None:
-        """Update machine combobox with active machines and refresh machine context."""
+        """Update machine combobox with active machines and refresh Kanban + machine context."""
         curr = self.combo_active_machine.currentText()
         self.combo_active_machine.blockSignals(True)
         try:
@@ -6819,11 +9261,16 @@ class Step4ComparisonReportingWidget(QWidget):
                 self.combo_active_machine.setCurrentIndex(idx)
         finally:
             self.combo_active_machine.blockSignals(False)
+        self.refresh_kanban_board()
         self._on_active_machine_changed(self.combo_active_machine.currentText())
 
     def _on_active_machine_changed(self, text: str = "") -> None:
-        """Synchronize BOM status label and email previews when active machine selection changes."""
+        """Synchronize BOM status label, Kanban card highlight, and email previews when active machine changes."""
+        del text
         m_code, m_target, model, m_dir, bom_file = self._get_active_machine_context()
+        del m_target, model, m_dir
+        for code, card in self._kanban_cards_by_code.items():
+            card.set_active_highlight(code == m_code)
         if bom_file.exists():
             self.state.last_bom_file = bom_file
             try:
@@ -6847,7 +9294,7 @@ class Step4ComparisonReportingWidget(QWidget):
         else:
             self._send_tier1_display()
 
-    def _get_active_machine_context(self) -> tuple[str, Any, str, Path, Path]:
+    def _get_active_machine_context(self, create_dir: bool = False) -> tuple[str, Any, str, Path, Path]:
         """Resolve current active machine code, model, machine dir, and BOM path strictly for the selected machine."""
         m_code = self.combo_active_machine.currentText().strip() or (
             self.state.machines[0].machine_code if self.state.machines else "110C103NL0"
@@ -6861,7 +9308,8 @@ class Step4ComparisonReportingWidget(QWidget):
             m_target.folder_path if m_target else None,
         )
         m_dir = resolved_dir or (m_target.folder_path if m_target and m_target.folder_path else (self.state.base_dir / model / m_code))
-        m_dir.mkdir(parents=True, exist_ok=True)
+        if create_dir:
+            m_dir.mkdir(parents=True, exist_ok=True)
         if m_target is not None:
             m_target.folder_path = m_dir
         bom_file = m_dir / f"BOM_{m_code}.xlsm"
@@ -6869,7 +9317,7 @@ class Step4ComparisonReportingWidget(QWidget):
             cands = [
                 f for f in m_dir.glob("BOM_*.xls*")
                 if f.is_file() and not f.name.startswith("~$") and m_code.upper() in f.name.upper()
-            ]
+            ] if m_dir.exists() and m_dir.is_dir() else []
             if cands:
                 cands.sort(key=lambda f: f.stat().st_mtime, reverse=True)
                 bom_file = cands[0]
@@ -6919,17 +9367,26 @@ class Step4ComparisonReportingWidget(QWidget):
                 + list(o_dir.glob("R3_*.xls*"))
             )
             for p in candidates:
-                if not p.is_file() or p.name.startswith("~$"):
+                if not p.is_file() or p.name.startswith(("~$", ".~")):
                     continue
                 fname = p.name.upper()
                 for t_code, t_dir, t_obj in targets:
                     code_up = t_code.strip().upper()
-                    core_7 = code_up[3:] if len(code_up) >= 10 and code_up.startswith(("110", "T10")) else code_up
-                    if code_up in fname or (len(core_7) >= 6 and core_7 in fname):
+                    # Strict exact machine-code matching only (never mix 110... MP and T10... prototype BOMs)
+                    if code_up and code_up in fname:
                         t_dir.mkdir(parents=True, exist_ok=True)
                         dest = t_dir / p.name
                         if p.resolve() != dest.resolve():
-                            shutil.copyfile(str(p), str(dest))
+                            tmp_dest = t_dir / f".~pickup_{p.name}.tmp"
+                            try:
+                                shutil.copy2(str(p), str(tmp_dest))
+                                tmp_dest.replace(dest)
+                            finally:
+                                if tmp_dest.exists():
+                                    try:
+                                        tmp_dest.unlink()
+                                    except OSError:
+                                        pass
                             try:
                                 p.unlink()
                             except Exception:
@@ -6970,7 +9427,7 @@ class Step4ComparisonReportingWidget(QWidget):
         chosen, _ = QFileDialog.getOpenFileName(
             self,
             dialog_title,
-            str(folder),
+            safe_dialog_start_dir(folder, fallback=self._get_app_data_dir()),
             t("leader.step4.bom_spreadsheet_filter"),
         )
         return Path(chosen) if chosen else None
@@ -6982,12 +9439,12 @@ class Step4ComparisonReportingWidget(QWidget):
 
         member_files = [
             f for f in m_dir.glob("*.xls*")
-            if f.is_file() and not any(k in f.name for k in ("tonghop", "BOM", "R3", "PLM", "~$"))
+            if f.is_file() and not f.name.startswith(("~$", ".~")) and not any(k in f.name for k in ("tonghop", "BOM", "R3", "PLM"))
         ]
         if not member_files and (m_dir / "phutrach").is_dir():
             member_files = [
                 f for f in (m_dir / "phutrach").glob("*.xls*")
-                if f.is_file() and not any(k in f.name for k in ("tonghop", "BOM", "R3", "PLM", "~$"))
+                if f.is_file() and not f.name.startswith(("~$", ".~")) and not any(k in f.name for k in ("tonghop", "BOM", "R3", "PLM"))
             ]
 
         if member_files:
@@ -7065,102 +9522,287 @@ class Step4ComparisonReportingWidget(QWidget):
             ]
         return cttt_rows, msi_rows
 
-    def generate_master_bom_file(self) -> Path | None:
-        """Generate BOM_<Machine_Code>.xlsm matching form_ssbom layout and refresh Pivot Tables."""
+    def _on_generate_bom_clicked(self) -> None:
+        run_async = "PYTEST_CURRENT_TEST" not in os.environ
+        self.execute_batch_master_bom(run_async=run_async)
+
+    def execute_batch_master_bom(
+        self,
+        target_codes: list[str] | None = None,
+        run_async: bool = True,
+    ) -> dict[str, Any] | None:
+        """Execute Master BOM generation for selected machines (or active machine if none checked)."""
+        if self._batch_worker is not None and self._batch_worker.isRunning():
+            return None
+
         self._auto_pickup_outer_bom_files()
-        m_code, m_target, model, m_dir, out_path = self._get_active_machine_context()
+        self.refresh_kanban_board()
+
+        if target_codes is not None:
+            codes = [c.strip() for c in target_codes if c.strip()]
+        else:
+            sel = self.get_selected_machine_codes()
+            codes = sel if sel else [self._get_active_machine_context()[0]]
+
+        if not codes:
+            return None
+
+        mode = self.get_selected_form_mode()
+
+        # Pre-flight check for existing Master BOM files -> ask overwrite policy ONCE
+        existing_codes: list[str] = []
+        tasks: list[dict[str, Any]] = []
+        for code in codes:
+            m_target = next((m for m in self.state.machines if m.machine_code == code), None)
+            model = m_target.model_name if m_target and m_target.model_name else self.state.model_name
+            m_dir, bom_p, plm_p, r3_p, member_cnt = self._resolve_machine_dir_and_files(
+                m_code=code, model=model, m_target=m_target, create_dir=True
+            )
+            has_existing = bool(bom_p and bom_p.exists())
+            if has_existing:
+                existing_codes.append(code)
+            cttt_rows, msi_rows = self._collect_machine_cttt_and_msi(code, m_dir)
+            label_rows = [
+                r
+                for r in self.state.consolidated_labels
+                if not r.get("machine_code") or r.get("machine_code") == code
+            ]
+            tasks.append(
+                {
+                    "machine_code": code,
+                    "model_name": model,
+                    "machine_dir": m_dir,
+                    "has_existing_bom": has_existing,
+                    "plm_file": plm_p,
+                    "r3_file": r3_p,
+                    "member_count": member_cnt,
+                    "cttt_rows": cttt_rows,
+                    "msi_rows": msi_rows,
+                    "label_rows": label_rows,
+                }
+            )
+
+        overwrite_existing = True
+        if existing_codes:
+            preview_codes = ", ".join(existing_codes[:10])
+            if len(existing_codes) > 10:
+                preview_codes = f"{preview_codes} (+{len(existing_codes) - 10})"
+            ans = QMessageBox.question(
+                self,
+                t("leader.step4.msg_overwrite_batch_title"),
+                t(
+                    "leader.step4.msg_overwrite_batch_body",
+                    existing=len(existing_codes),
+                    total=len(codes),
+                    codes=preview_codes,
+                ),
+                QMessageBox.StandardButton.Yes
+                | QMessageBox.StandardButton.No
+                | QMessageBox.StandardButton.Cancel,
+            )
+            if ans == QMessageBox.StandardButton.Cancel:
+                return None
+            overwrite_existing = ans == QMessageBox.StandardButton.Yes
+
+        if not overwrite_existing and len(existing_codes) == len(codes):
+            QMessageBox.information(
+                self,
+                t("common.notice"),
+                t("leader.step4.msg_no_machine_to_run"),
+            )
+            return {
+                "ok": [],
+                "skipped": list(codes),
+                "errors": [],
+                "outputs": {},
+                "mode": mode,
+            }
+
+        worker = BatchMasterBomWorker(
+            tasks=tasks,
+            form_mode=mode,
+            template_path=self._custom_template_path or None,
+            base_dir=self.state.base_dir,
+            staff_roster=list(self.state.staff_roster),
+            overwrite_existing=overwrite_existing,
+            strict_inputs=True,
+            parent=self,
+        )
+
+        if not run_async:
+            summary_holder: list[dict[str, Any]] = []
+            worker.batch_finished.connect(lambda s: summary_holder.append(s))
+            worker.run()
+            final_summary = (
+                summary_holder[0]
+                if summary_holder
+                else {"ok": [], "skipped": [], "errors": [], "outputs": {}, "mode": mode}
+            )
+            self._finalize_batch_summary(final_summary)
+            return final_summary
+
+        self._batch_worker = worker
+        self.btn_gen_report.setEnabled(False)
+        self.batch_progress_bar.setRange(0, max(1, len(tasks)))
+        self.batch_progress_bar.setValue(0)
+        self.batch_progress_bar.setVisible(True)
+        worker.progress.connect(self._on_batch_progress)
+        worker.batch_finished.connect(self._on_batch_worker_finished)
+        worker.start()
+        return None
+
+    def _on_batch_progress(self, current: int, total: int, m_code: str) -> None:
+        self.batch_progress_bar.setRange(0, max(1, total))
+        self.batch_progress_bar.setValue(current)
+        self.lbl_bom_status.setText(
+            t("leader.step4.batch_progress_running", current=current, total=total, code=m_code)
+        )
+        self.lbl_bom_status.setStyleSheet("color: #0284C7; font-weight: bold;")
+
+    def _on_batch_worker_finished(self, summary: dict[str, Any]) -> None:
+        self.btn_gen_report.setEnabled(True)
+        self.batch_progress_bar.setVisible(False)
+        self._batch_worker = None
+        self._finalize_batch_summary(summary)
+
+    def _finalize_batch_summary(self, summary: dict[str, Any]) -> None:
+        outputs: dict[str, str] = summary.get("outputs", {})
+        ok_codes: list[str] = summary.get("ok", [])
+        skip_codes: list[str] = summary.get("skipped", [])
+        err_items: list[tuple[str, str]] = summary.get("errors", [])
+
+        for code in ok_codes:
+            out_str = outputs.get(code, "")
+            if not out_str:
+                continue
+            res_p = Path(out_str)
+            self.state.last_bom_file = res_p
+            m_target = next((m for m in self.state.machines if m.machine_code == code), None)
+            if m_target is not None:
+                m_target.bom_output_file = res_p
+                capnhat_old = res_p.parent / "capnhat" / "old"
+                if m_target.plm_file and not m_target.plm_file.exists():
+                    cand_plm = capnhat_old / m_target.plm_file.name
+                    if cand_plm.exists():
+                        m_target.plm_file = cand_plm
+                if m_target.r3_file and not m_target.r3_file.exists():
+                    cand_r3 = capnhat_old / m_target.r3_file.name
+                    if cand_r3.exists():
+                        m_target.r3_file = cand_r3
+            phutrach_dir = res_p.parent / "phutrach"
+            for sub in self.state.submissions:
+                if sub.machine_code == code and sub.file_path and not sub.file_path.exists():
+                    cand_sub = phutrach_dir / sub.file_path.name
+                    if cand_sub.exists():
+                        sub.file_path = cand_sub
+
+        if ok_codes:
+            self.state.step4_completed = True
+            self.step_completed.emit(True)
+
+        self.refresh_kanban_board()
+        self._on_active_machine_changed(self.combo_active_machine.currentText())
+
+        detail_lines: list[str] = []
+        if len(ok_codes) == 1 and ok_codes[0] in outputs:
+            detail_lines.append(outputs[ok_codes[0]])
+        for e_code, e_reason in err_items[:12]:
+            detail_lines.append(f"- {e_code}: {e_reason}")
+        if len(err_items) > 12:
+            detail_lines.append(f"... (+{len(err_items) - 12})")
+        details_txt = ("\n" + "\n".join(detail_lines)) if detail_lines else ""
+
+        mode_label = (
+            t("leader.step4.radio_form_legacy")
+            if summary.get("mode") == "legacy_form_ssbom"
+            else t("leader.step4.radio_form_modern")
+        )
+        QMessageBox.information(
+            self,
+            t("leader.step4.msg_batch_summary_title"),
+            t(
+                "leader.step4.msg_batch_summary_body",
+                mode=mode_label,
+                ok_count=len(ok_codes),
+                skip_count=len(skip_codes),
+                err_count=len(err_items),
+                details=details_txt,
+            ),
+        )
+
+    def generate_master_bom_file(self) -> Path | None:
+        """Generate BOM_<Machine_Code>.xlsm synchronously for the currently active machine."""
+        self._auto_pickup_outer_bom_files()
+        m_code, m_target, model, m_dir, out_path = self._get_active_machine_context(create_dir=True)
         out_path = m_dir / f"BOM_{m_code}.xlsm"
 
         try:
-            plm_p = m_target.plm_file if m_target else None
-            r3_p = m_target.r3_file if m_target else None
-
-            # Auto-discover PLM and R3 files if not explicitly linked (also check capnhat/old/ on regeneration)
-            if plm_p is None or not plm_p.exists():
-                plm_candidates = [
-                    f for f in m_dir.glob("*PLM*.*")
-                    if f.is_file() and not f.name.startswith("~$") and "capnhat" not in str(f).lower()
-                ]
-                if not plm_candidates:
-                    for sub_arch in (m_dir / "capnhat", m_dir / "capnhat" / "old"):
-                        if sub_arch.is_dir():
-                            plm_candidates.extend(
-                                f for f in sub_arch.glob("*PLM*.*")
-                                if f.is_file() and not f.name.startswith("~$")
-                            )
-                plm_p = pick_latest_file(plm_candidates)
-
-            if r3_p is None or not r3_p.exists():
-                r3_candidates = [
-                    f for f in m_dir.glob("*R3*.*")
-                    if f.is_file() and not f.name.startswith("~$") and "capnhat" not in str(f).lower()
-                ]
-                if not r3_candidates:
-                    for sub_arch in (m_dir / "capnhat", m_dir / "capnhat" / "old"):
-                        if sub_arch.is_dir():
-                            r3_candidates.extend(
-                                f for f in sub_arch.glob("*R3*.*")
-                                if f.is_file() and not f.name.startswith("~$")
-                            )
-                r3_p = pick_latest_file(r3_candidates)
-
-            import pandas as pd
-            machine_cttt, machine_msi = self._collect_machine_cttt_and_msi(m_code, m_dir)
-            df_msi = pd.DataFrame(machine_msi) if machine_msi else None
-
-            res_path = self.excel_generator.generate_report(
-                output_path=out_path,
-                cttt_data=machine_cttt,
-                plm_data=plm_p,
-                r3_data=r3_p,
-                msi_data=df_msi,
-                model_name=model,
-                target_date=datetime.date.today().strftime("%d/%m/%Y"),
+            _, _, plm_p, r3_p, _ = self._resolve_machine_dir_and_files(
+                m_code=m_code, model=model, m_target=m_target, create_dir=True
             )
-
-            # Move raw superseded files to capnhat/old/ (matching VBA md_TaoFileSSB) and keep m_target pointing to archived copy
-            capnhat_old = m_dir / "capnhat" / "old"
-            capnhat_old.mkdir(parents=True, exist_ok=True)
-            if plm_p and plm_p.exists() and plm_p.parent != capnhat_old:
-                try:
-                    dest_old_plm = capnhat_old / plm_p.name
-                    shutil.copyfile(str(plm_p), str(dest_old_plm))
-                    plm_p.unlink()
-                    if m_target:
-                        m_target.plm_file = dest_old_plm
-                except Exception:
-                    pass
-            if r3_p and r3_p.exists() and r3_p.parent != capnhat_old:
-                try:
-                    dest_old_r3 = capnhat_old / r3_p.name
-                    shutil.copyfile(str(r3_p), str(dest_old_r3))
-                    r3_p.unlink()
-                    if m_target:
-                        m_target.r3_file = dest_old_r3
-                except Exception:
-                    pass
-
-            # Archive member .xlsm files to phutrach/ now that BOM_<Machine_Code>.xlsm is created
-            active_member_files = [
-                f for f in m_dir.glob("*.xls*")
-                if f.is_file() and not any(k in f.name for k in ("tonghop", "BOM", "R3", "PLM", "~$"))
+            machine_cttt, machine_msi = self._collect_machine_cttt_and_msi(m_code, m_dir)
+            machine_labels = [
+                r
+                for r in self.state.consolidated_labels
+                if not r.get("machine_code") or r.get("machine_code") == m_code
             ]
-            if active_member_files:
-                phutrach_dir = m_dir / "phutrach"
-                phutrach_dir.mkdir(parents=True, exist_ok=True)
-                for mf in active_member_files:
-                    dest_mf = phutrach_dir / mf.name
-                    try:
-                        shutil.move(str(mf), str(dest_mf))
-                        for sub in self.state.submissions:
-                            if sub.file_path == mf:
-                                sub.file_path = dest_mf
-                    except Exception as mv_exc:
-                        logger.warning("Could not archive member file %s to %s: %s", mf, dest_mf, mv_exc)
+
+            if self.get_selected_form_mode() == "legacy_form_ssbom":
+                builder = FormSsbomTemplateBuilder(
+                    template_path=self._custom_template_path or None,
+                    base_dir=self.state.base_dir,
+                )
+                res_path = builder.build_for_machine(
+                    machine_code=m_code,
+                    machine_dir=m_dir,
+                    plm_path=plm_p,
+                    r3_path=r3_p,
+                    staff_roster=list(self.state.staff_roster),
+                    fallback_cttt=machine_cttt,
+                    fallback_msi=machine_msi,
+                    fallback_labels=machine_labels,
+                    overwrite=True,
+                    archive_inputs=True,
+                )
+            else:
+                import pandas as pd
+
+                if out_path.exists():
+                    FormSsbomTemplateBuilder._backup_existing_bom(
+                        out_path, m_dir / "capnhat" / "old"
+                    )
+                df_msi = pd.DataFrame(machine_msi) if machine_msi else None
+                res_path = self.excel_generator.generate_report(
+                    output_path=out_path,
+                    cttt_data=machine_cttt,
+                    plm_data=plm_p,
+                    r3_data=r3_p,
+                    msi_data=df_msi,
+                    model_name=model,
+                    target_date=datetime.date.today().strftime("%d/%m/%Y"),
+                )
+                FormSsbomTemplateBuilder._archive_inputs_after_build(
+                    machine_dir=m_dir,
+                    plm_path=plm_p,
+                    r3_path=r3_p,
+                )
+
+            capnhat_old = m_dir / "capnhat" / "old"
+            if m_target is not None:
+                m_target.bom_output_file = res_path
+                if plm_p and not plm_p.exists() and (capnhat_old / plm_p.name).exists():
+                    m_target.plm_file = capnhat_old / plm_p.name
+                if r3_p and not r3_p.exists() and (capnhat_old / r3_p.name).exists():
+                    m_target.r3_file = capnhat_old / r3_p.name
+
+            phutrach_dir = m_dir / "phutrach"
+            for sub in self.state.submissions:
+                if sub.file_path and not sub.file_path.exists():
+                    cand_mf = phutrach_dir / sub.file_path.name
+                    if cand_mf.exists():
+                        sub.file_path = cand_mf
 
             self.state.last_bom_file = res_path
-            if m_target:
-                m_target.bom_output_file = res_path
             self.state.step4_completed = True
             self.step_completed.emit(True)
 
@@ -7175,6 +9817,7 @@ class Step4ComparisonReportingWidget(QWidget):
                 },
             )
 
+            self.refresh_kanban_board()
             self.lbl_bom_status.setText(
                 t("leader.step4.lbl_bom_status_created", name=res_path.name, size=res_path.stat().st_size // 1024)
             )
@@ -7197,9 +9840,134 @@ class Step4ComparisonReportingWidget(QWidget):
             )
             return None
 
+    def _on_undo_sources_clicked(self) -> UndoBatchResult | None:
+        """Open Undo preview dialog for checked Kanban machines (or active machine if none checked)."""
+        if self._batch_worker is not None and self._batch_worker.isRunning():
+            return None
+        active_machines = [m for m in self.state.machines if not m.is_excluded]
+        if not active_machines:
+            return self._on_undo_external_folder_clicked()
+
+        sel_codes = self.get_selected_machine_codes()
+        codes = sel_codes if sel_codes else [self._get_active_machine_context()[0]]
+        targets: list[tuple[Path, str, str]] = []
+        for code in codes:
+            m_target = next((m for m in self.state.machines if m.machine_code == code), None)
+            model = m_target.model_name if m_target and m_target.model_name else self.state.model_name
+            m_dir, _, _, _, _ = self._resolve_machine_dir_and_files(
+                m_code=code, model=model, m_target=m_target, create_dir=False
+            )
+            targets.append((m_dir, code, model))
+
+        dlg = BomSourceUndoDialog(
+            initial_targets=targets,
+            source_label=t("leader.step4.undo_source_kanban", count=len(targets)),
+            default_browse_dir=self.state.base_dir,
+            parent=self,
+        )
+        if dlg.exec() == QDialog.DialogCode.Accepted and dlg.undo_result is not None:
+            self._finalize_undo_result(dlg.undo_result)
+            return dlg.undo_result
+        return None
+
+    def _on_undo_external_folder_clicked(
+        self, chosen_dir: Path | None = None
+    ) -> UndoBatchResult | None:
+        """Browse any machine or multi-model container folder, scan BOM subdirs, and open Undo preview."""
+        if self._batch_worker is not None and self._batch_worker.isRunning():
+            return None
+        if chosen_dir is None:
+            picked = QFileDialog.getExistingDirectory(
+                self,
+                t("leader.step4.undo_dlg_pick_folder_title"),
+                safe_dialog_start_dir(self.state.base_dir, fallback=self._get_app_data_dir()),
+            )
+            if not picked:
+                return None
+            chosen_dir = Path(picked)
+
+        found_dirs = discover_undo_machine_dirs(chosen_dir)
+        if not found_dirs:
+            QMessageBox.warning(
+                self,
+                t("common.notice"),
+                t("leader.step4.undo_msg_no_bom_dirs_body", path=chosen_dir),
+            )
+            return None
+
+        targets: list[tuple[Path, str, str]] = [(d, "", "") for d in found_dirs]
+        dlg = BomSourceUndoDialog(
+            initial_targets=targets,
+            source_label=str(chosen_dir),
+            default_browse_dir=chosen_dir,
+            parent=self,
+        )
+        if dlg.exec() == QDialog.DialogCode.Accepted and dlg.undo_result is not None:
+            self._finalize_undo_result(dlg.undo_result)
+            return dlg.undo_result
+        return None
+
+    def _finalize_undo_result(self, res: UndoBatchResult) -> None:
+        """Synchronize session paths, Kanban status, and display Undo completion summary."""
+        for code, info in res.restored_by_code.items():
+            m_dir: Path = info["machine_dir"]
+            m_dir_resolved = m_dir.resolve() if m_dir.exists() else m_dir
+            m_target = next(
+                (
+                    m
+                    for m in self.state.machines
+                    if m.machine_code == code
+                    or (m.folder_path and m.folder_path.resolve() == m_dir_resolved)
+                ),
+                None,
+            )
+            if m_target is not None:
+                if info.get("plm_file"):
+                    m_target.plm_file = info["plm_file"]
+                if info.get("r3_file"):
+                    m_target.r3_file = info["r3_file"]
+                if info.get("bom_archived"):
+                    m_target.bom_output_file = None
+            if info.get("bom_archived") and self.state.last_bom_file:
+                try:
+                    if self.state.last_bom_file.parent.resolve() == m_dir_resolved:
+                        self.state.last_bom_file = None
+                except OSError:
+                    pass
+            for sub in self.state.submissions:
+                if sub.file_path:
+                    cand_root = m_dir / sub.file_path.name
+                    if cand_root.exists():
+                        sub.file_path = cand_root
+
+        self.refresh_kanban_board()
+        self._on_active_machine_changed(self.combo_active_machine.currentText())
+
+        detail_lines: list[str] = []
+        for e_code, e_reason in res.errors[:10]:
+            detail_lines.append(f"- {e_code}: {e_reason}")
+        if len(res.errors) > 10:
+            detail_lines.append(f"... (+{len(res.errors) - 10})")
+        details_txt = ("\n" + "\n".join(detail_lines)) if detail_lines else ""
+
+        QMessageBox.information(
+            self,
+            t("leader.step4.undo_msg_done_title"),
+            t(
+                "leader.step4.undo_msg_done_body",
+                ok_count=len(res.ok_codes),
+                pt_count=res.moved_member_count,
+                plm_r3_count=res.moved_plm_r3_count,
+                bom_count=res.archived_bom_count,
+                err_count=len(res.errors),
+                details=details_txt,
+            ),
+        )
+
     def _on_update_plm_clicked(self) -> None:
         """Update PLM sheet in BOM comparison workbook with annotation inheritance."""
         m_code, m_target, model, m_dir, bom_file = self._get_active_machine_context()
+        del model
         if not bom_file.exists():
             reply = QMessageBox.question(
                 self,
@@ -7235,6 +10003,7 @@ class Step4ComparisonReportingWidget(QWidget):
                 new_plm_data=plm_file,
                 source_raw_file=plm_file,
             )
+            self.refresh_kanban_board()
             self.lbl_bom_status.setText(
                 t(
                     "leader.step4.lbl_bom_status_plm_updated",
@@ -7265,6 +10034,7 @@ class Step4ComparisonReportingWidget(QWidget):
     def _on_update_r3_clicked(self) -> None:
         """Update R3 sheet in BOM comparison workbook and refresh Pivot Table."""
         m_code, m_target, model, m_dir, bom_file = self._get_active_machine_context()
+        del model
         if not bom_file.exists():
             reply = QMessageBox.question(
                 self,
@@ -7300,6 +10070,7 @@ class Step4ComparisonReportingWidget(QWidget):
                 new_r3_data=r3_file,
                 source_raw_file=r3_file,
             )
+            self.refresh_kanban_board()
             self.lbl_bom_status.setText(
                 t(
                     "leader.step4.lbl_bom_status_r3_updated",
@@ -7334,6 +10105,7 @@ class Step4ComparisonReportingWidget(QWidget):
     def _on_filter_discrepancies_clicked(self) -> None:
         """Filter BOM comparison workbook to show only discrepancy rows (NG / #N/A) matching legacy locdl_ss."""
         m_code, m_target, model, m_dir, bom_file = self._get_active_machine_context()
+        del m_code, m_target, model, m_dir
         if not bom_file.exists():
             QMessageBox.warning(
                 self,
@@ -7364,15 +10136,25 @@ class Step4ComparisonReportingWidget(QWidget):
                 t("leader.step4.msg_discrepancies_err_body", error=sanitize_error_for_user(exc)),
             )
 
-    def _open_bom_file(self) -> None:
-        """Open BOM_<Machine_Code>.xlsm for the currently selected machine in combo_active_machine."""
-        m_code, m_target, model, m_dir, bom_file = self._get_active_machine_context()
+    def _launch_os_path(self, target_path: Path) -> None:
+        try:
+            os.startfile(str(target_path))
+        except Exception:
+            subprocess.Popen(["explorer", str(target_path)], shell=False)
+
+    def _open_bom_for_machine(self, m_code: str) -> None:
+        self._on_kanban_card_clicked(m_code)
+        card = self._kanban_cards_by_code.get(m_code)
+        bom_file = card.status.bom_file if card and card.status.bom_file else None
+        if bom_file is None or not bom_file.exists():
+            m_target = next((m for m in self.state.machines if m.machine_code == m_code), None)
+            model = m_target.model_name if m_target and m_target.model_name else self.state.model_name
+            _, bom_file, _, _, _ = self._resolve_machine_dir_and_files(
+                m_code=m_code, model=model, m_target=m_target, create_dir=False
+            )
         if bom_file and bom_file.exists():
             self.state.last_bom_file = bom_file
-            try:
-                os.startfile(str(bom_file))
-            except Exception:
-                subprocess.Popen(["explorer", str(bom_file)], shell=True)
+            self._launch_os_path(bom_file)
         else:
             QMessageBox.warning(
                 self,
@@ -7380,13 +10162,83 @@ class Step4ComparisonReportingWidget(QWidget):
                 t("leader.step4.msg_no_bom_for_open"),
             )
 
+    def _open_folder_for_machine(self, m_code: str) -> None:
+        self._on_kanban_card_clicked(m_code)
+        card = self._kanban_cards_by_code.get(m_code)
+        if card is not None and card.status.folder_path.exists():
+            self._launch_os_path(card.status.folder_path)
+            return
+        m_target = next((m for m in self.state.machines if m.machine_code == m_code), None)
+        model = m_target.model_name if m_target and m_target.model_name else self.state.model_name
+        m_dir, _, _, _, _ = self._resolve_machine_dir_and_files(
+            m_code=m_code, model=model, m_target=m_target, create_dir=False
+        )
+        t_dir = m_dir if m_dir.exists() else (self.state.base_dir / model)
+        self._launch_os_path(t_dir if t_dir.exists() else self.state.base_dir)
+
+    def _open_bom_file(self) -> None:
+        """Open BOM_<Machine_Code>.xlsm for the currently selected machine in combo_active_machine."""
+        m_code, m_target, model, m_dir, bom_file = self._get_active_machine_context()
+        del m_code, m_target, model, m_dir
+        if bom_file and bom_file.exists():
+            self.state.last_bom_file = bom_file
+            self._launch_os_path(bom_file)
+        else:
+            QMessageBox.warning(
+                self,
+                t("leader.step4.msg_no_bom_short_title"),
+                t("leader.step4.msg_no_bom_for_open"),
+            )
+
+    def _gather_step4_bom_context(self, m_code: str | None = None) -> tuple[Path | None, dict[str, Path], str | None]:
+        """Resolve BOM path, created machine->BOM map, and active machine code for Step 4 dialogs."""
+        if m_code:
+            self._on_kanban_card_clicked(m_code)
+
+        machine_bom_map: dict[str, Path] = {}
+        for code, card in self._kanban_cards_by_code.items():
+            if card.status.bom_file and card.status.bom_file.exists():
+                machine_bom_map[code] = card.status.bom_file
+
+        active_code, _, _, _, active_bom = self._get_active_machine_context()
+        target_code = m_code or active_code
+        target_bom = machine_bom_map.get(target_code) or (active_bom if active_bom and active_bom.exists() else None)
+        if target_bom is not None and target_code and target_code not in machine_bom_map:
+            machine_bom_map[target_code] = target_bom
+        initial_machine = target_code if target_code in machine_bom_map else None
+        return target_bom, machine_bom_map, initial_machine
+
+    def _on_quick_view_cttt_total(self, m_code: str | None = None) -> None:
+        """Open read-only Quick-View dialog for Sheet 'CTTT_Total' and member over/under attribution."""
+        from src.gui.cttt_total_quick_view_dialog import CtttTotalQuickViewDialog
+
+        target_bom, machine_bom_map, initial_machine = self._gather_step4_bom_context(m_code)
+        dlg = CtttTotalQuickViewDialog(
+            bom_path=target_bom,
+            machine_bom_map=machine_bom_map,
+            initial_machine=initial_machine,
+            parent=self,
+        )
+        dlg.exec()
+
+    def _on_open_rev_list_compare(self, m_code: str | None = None) -> None:
+        """Open DMT/PMT Design Rev List comparison & `Rev_List` sheet injection dialog."""
+        from src.gui.rev_list_compare_dialog import RevListCompareDialog
+
+        target_bom, machine_bom_map, initial_machine = self._gather_step4_bom_context(m_code)
+        dlg = RevListCompareDialog(
+            bom_path=target_bom,
+            machine_bom_map=machine_bom_map,
+            initial_machine=initial_machine,
+            parent=self,
+        )
+        dlg.exec()
+
     def _open_machine_folder(self) -> None:
         m_code, m_target, model, m_dir, _ = self._get_active_machine_context()
+        del m_code, m_target
         t_dir = m_dir if m_dir.exists() else (self.state.base_dir / model)
-        try:
-            os.startfile(str(t_dir))
-        except Exception:
-            subprocess.Popen(["explorer", str(t_dir)], shell=True)
+        self._launch_os_path(t_dir if t_dir.exists() else self.state.base_dir)
 
     def load_master_jig_catalog(self) -> None:
         """Load JIG records from 'List JIG thay doi, khi bo sung ma hang.xlsx'."""
@@ -7417,9 +10269,34 @@ class Step4ComparisonReportingWidget(QWidget):
     def _on_4m_toggled(self, checked: bool) -> None:
         self.state.has_4m_change = checked
 
-    def _refresh_mail_previews(self, force_tier1: bool = False, force_tier2: bool = False) -> None:
+    def _refresh_mail_previews(
+        self,
+        force_tier1: bool = False,
+        force_tier2: bool = False,
+        *,
+        allow_disk_probe: bool = True,
+    ) -> None:
         """Render HTML for Tier 1 and Tier 2 email previews matching sheet 'Mail' in tonghop_new12052026_ma1.xlsm."""
-        m_code, m_target, model, m_dir, bom_file = self._get_active_machine_context()
+        if allow_disk_probe:
+            m_code, m_target, model, m_dir, bom_file = self._get_active_machine_context()
+            project_folder = m_dir.parent if (m_dir and safe_is_dir(m_dir.parent) and m_dir.name == m_code) else m_dir
+        else:
+            m_code = self.combo_active_machine.currentText().strip() or (
+                self.state.machines[0].machine_code if self.state.machines else "110C103NL0"
+            )
+            m_target = next((m for m in self.state.machines if m.machine_code == m_code), None)
+            model = m_target.model_name if m_target and m_target.model_name else self.state.model_name
+            m_dir = (
+                m_target.folder_path
+                if (m_target and m_target.folder_path)
+                else (self.state.base_dir / model / m_code)
+            )
+            bom_file = (
+                m_target.bom_output_file
+                if (m_target and m_target.bom_output_file)
+                else (self.state.last_bom_file or (m_dir / f"BOM_{m_code}.xlsm"))
+            )
+            project_folder = m_dir.parent if (m_dir and m_dir.name == m_code and m_dir.parent != m_dir) else m_dir
 
         active_machines = [m for m in self.state.machines if not m.is_excluded]
         machine_count = len(active_machines) if active_machines else 1
@@ -7442,7 +10319,6 @@ class Step4ComparisonReportingWidget(QWidget):
         diff_deadline = (prod_dt - datetime.timedelta(days=3)).strftime("%d.%m.%Y")
 
         # Project folder path & .xlsm file list (matching Mail!A3 & Mail!A4)
-        project_folder = m_dir.parent if (m_dir and m_dir.parent.exists() and m_dir.name == m_code) else m_dir
         attachment_path = str(project_folder)
 
         codes_for_list = [m.machine_code for m in active_machines] if active_machines else [m_code]
@@ -7512,13 +10388,16 @@ class Step4ComparisonReportingWidget(QWidget):
     def _send_tier1_display(self) -> None:
         p = self._build_tier1_preview()
         dlg = EmailPreviewDialog(p, self.mailer, parent=self)
-        dlg.exec()
-        self.t1_to.setText(dlg.preview.to_string)
-        self.t1_cc.setText(dlg.preview.cc_string)
-        self.t1_subject.setText(dlg.preview.subject)
-        if dlg.browser.is_user_modified():
-            self.t1_browser.setHtml(dlg.preview.html_body, is_template=False)
-            self.t1_browser._user_modified = True
+        try:
+            dlg.exec()
+            self.t1_to.setText(dlg.preview.to_string)
+            self.t1_cc.setText(dlg.preview.cc_string)
+            self.t1_subject.setText(dlg.preview.subject)
+            if dlg.browser.is_user_modified():
+                self.t1_browser.setHtml(dlg.preview.html_body, is_template=False)
+                self.t1_browser._user_modified = True
+        finally:
+            dlg.deleteLater()
 
     def _send_tier1_send(self) -> None:
         p = self._build_tier1_preview()
@@ -7530,13 +10409,16 @@ class Step4ComparisonReportingWidget(QWidget):
     def _send_tier2_display(self) -> None:
         p = self._build_tier2_preview()
         dlg = EmailPreviewDialog(p, self.mailer, parent=self)
-        dlg.exec()
-        self.t2_to.setText(dlg.preview.to_string)
-        self.t2_cc.setText(dlg.preview.cc_string)
-        self.t2_subject.setText(dlg.preview.subject)
-        if dlg.browser.is_user_modified():
-            self.t2_browser.setHtml(dlg.preview.html_body, is_template=False)
-            self.t2_browser._user_modified = True
+        try:
+            dlg.exec()
+            self.t2_to.setText(dlg.preview.to_string)
+            self.t2_cc.setText(dlg.preview.cc_string)
+            self.t2_subject.setText(dlg.preview.subject)
+            if dlg.browser.is_user_modified():
+                self.t2_browser.setHtml(dlg.preview.html_body, is_template=False)
+                self.t2_browser._user_modified = True
+        finally:
+            dlg.deleteLater()
 
     def _send_tier2_send(self) -> None:
         p = self._build_tier2_preview()
@@ -7558,7 +10440,10 @@ class Step4ComparisonReportingWidget(QWidget):
             attachment_path=bom_file,
         )
         dlg = EmailPreviewDialog(preview, self.mailer, parent=self)
-        dlg.exec()
+        try:
+            dlg.exec()
+        finally:
+            dlg.deleteLater()
 
 
 # =============================================================================
@@ -7679,10 +10564,36 @@ class LeaderWorkspaceView(QWidget):
         self,
         parent: QWidget | None = None,
         base_dir: Path | None = None,
+        config_path: Path | None = None,
+        app_install_dir: Path | None = None,
     ) -> None:
         super().__init__(parent)
-        self.base_dir = Path(base_dir) if base_dir else get_app_base_dir()
-        self.state = LeaderSessionState(base_dir=self.base_dir)
+        self.config_path: Path | None = Path(config_path) if config_path is not None else None
+        if app_install_dir is not None and not is_unc_path(app_install_dir):
+            self.app_install_dir = Path(app_install_dir)
+        elif base_dir is not None and not is_unc_path(base_dir):
+            self.app_install_dir = Path(base_dir)
+        else:
+            self.app_install_dir = get_app_base_dir()
+        self.base_dir = self.app_install_dir
+
+        if base_dir is not None:
+            persisted_ws: Path | None = None
+            if self.config_path is not None:
+                persisted_ws = get_persisted_workspace_base_dir(config_path=self.config_path)
+            elif not is_unc_path(base_dir):
+                local_cfg = Path(base_dir) / "config" / "settings.json"
+                if safe_is_file(local_cfg):
+                    persisted_ws = get_persisted_workspace_base_dir(config_path=local_cfg)
+            initial_workspace = persisted_ws if persisted_ws is not None else Path(base_dir)
+        else:
+            persisted_ws = get_persisted_workspace_base_dir(
+                config_path=self.config_path,
+                app_dir=self.app_install_dir,
+            )
+            initial_workspace = persisted_ws if persisted_ws is not None else _get_default_leader_base_dir()
+
+        self.state = LeaderSessionState(base_dir=initial_workspace)
 
         # Services & state
         self.excel_generator = ExcelReportGenerator()
@@ -7694,7 +10605,7 @@ class LeaderWorkspaceView(QWidget):
 
         self._init_ui()
         self._wire_signals()
-        self.refresh_kpi_cards()
+        self.refresh_kpi_cards(allow_disk_probe=False)
         get_i18n().subscribe(self.retranslate_ui)
 
         import sys
@@ -7804,24 +10715,106 @@ class LeaderWorkspaceView(QWidget):
 
     def reset_workspace(self) -> None:
         self.switch_to_step(0)
-        self.state = LeaderSessionState(base_dir=self.base_dir)
+        self.state.reset_in_place(base_dir=self.state.base_dir or self.base_dir)
         self.current_result = None
         self.last_report_path = None
-        self.refresh_kpi_cards()
+        self.refresh_kpi_cards(allow_disk_probe=False)
 
-    def refresh_kpi_cards(self) -> None:
-        """Update KPI metrics across all 4 cards."""
-        total_machines = len(self.state.machines)
+    def closeEvent(self, event: Any) -> None:
+        for attr in ("step1_widget", "step2_widget", "step3_widget", "step4_widget"):
+            w = getattr(self, attr, None)
+            if w is not None:
+                for timer_name in ("_base_dir_debounce_timer", "poll_timer"):
+                    tm = getattr(w, timer_name, None)
+                    if tm is not None:
+                        tm.stop()
+                for ctrl_name in (
+                    "_resume_scan_ctrl",
+                    "_persist_base_dir_ctrl",
+                    "_sourcing_scan_ctrl",
+                    "_submission_scan_ctrl",
+                ):
+                    ctrl = getattr(w, ctrl_name, None)
+                    if ctrl is not None:
+                        ctrl.dispose()
+                try:
+                    get_i18n().unsubscribe(w.retranslate_ui)
+                except Exception:
+                    pass
+        try:
+            get_i18n().unsubscribe(self.retranslate_ui)
+        except Exception:
+            pass
+        if hasattr(self, "nav_header"):
+            try:
+                get_i18n().unsubscribe(self.nav_header.retranslate_ui)
+            except Exception:
+                pass
+        super().closeEvent(event)
+
+    def set_workspace_base_dir(
+        self,
+        new_base: Path | str,
+        *,
+        persist: bool = True,
+        refresh: bool = True,
+    ) -> bool:
+        """Synchronize Step 1 workspace_root (e.g. from SettingsDialog) into UI & state."""
+        clean = str(new_base).strip().strip('"').strip("'") if new_base is not None else ""
+        if not clean or is_incomplete_unc_path(clean):
+            return False
+        norm = normalize_cross_factory_unc_path(clean) if is_unc_path(clean) else clean
+        step1 = getattr(self, "step1_widget", None)
+        if step1 is None:
+            self.state.base_dir = Path(norm)
+            return True
+        if hasattr(step1, "_base_dir_debounce_timer"):
+            step1._base_dir_debounce_timer.stop()
+        if hasattr(step1, "edit_base_dir"):
+            step1.edit_base_dir.blockSignals(True)
+            step1.edit_base_dir.setText(norm)
+            step1.edit_base_dir.blockSignals(False)
+        changed = step1._apply_base_dir_memory_state(norm)
+        if persist:
+            step1._persist_base_dir_if_valid(norm)
+        if refresh:
+            step1.refresh_resume_banner()
+        return changed
+
+    def _get_workspace_root(self) -> Path:
+        """Return active project workspace_root (self.state.base_dir), distinct from app_install_dir."""
+        edit_txt = (
+            self.step1_widget.edit_base_dir.text().strip().strip('"').strip("'")
+            if hasattr(self, "step1_widget") and hasattr(self.step1_widget, "edit_base_dir")
+            else ""
+        )
+        if edit_txt and not is_incomplete_unc_path(edit_txt):
+            return Path(edit_txt)
+        return self.state.base_dir or self.base_dir
+
+    def refresh_kpi_cards(self, *, allow_disk_probe: bool = True) -> None:
+        """Update KPI metrics across all 4 cards (cached-only when allow_disk_probe=False)."""
+        active_machines = [m for m in self.state.machines if not getattr(m, "is_excluded", False)]
+        total_machines = len(active_machines)
         self.lbl_kpi_total_models.setText(str(total_machines))
 
+        kpi_base = (
+            self.state.base_dir
+            if (self.state.base_dir is not None and not is_incomplete_unc_path(self.state.base_dir))
+            else None
+        )
         ready_count = 0
-        for m in self.state.machines:
-            has_plm = m.plm_file is not None and m.plm_file.exists()
-            has_r3 = m.r3_file is not None and m.r3_file.exists()
-            if (not has_plm or not has_r3) and m.folder_path and m.folder_path.exists():
-                info = inspect_machine_project_dir(m.folder_path, m.machine_code, self.base_dir)
-                has_plm = has_plm or bool(info.get("has_plm", False))
-                has_r3 = has_r3 or bool(info.get("has_r3", False))
+        for m in active_machines:
+            if allow_disk_probe:
+                has_plm = m.plm_file is not None and safe_is_file(m.plm_file)
+                has_r3 = m.r3_file is not None and safe_is_file(m.r3_file)
+                if (not has_plm or not has_r3) and m.folder_path and safe_is_dir(m.folder_path):
+                    info = inspect_machine_project_dir(m.folder_path, m.machine_code, kpi_base)
+                    has_plm = has_plm or bool(info.get("plm_file"))
+                    has_r3 = has_r3 or bool(info.get("r3_file"))
+            else:
+                has_plm = m.plm_file is not None
+                has_r3 = m.r3_file is not None
             if has_plm and has_r3:
                 ready_count += 1
         self.lbl_kpi_ready_models.setText(f"{ready_count}/{total_machines}" if total_machines > 0 else "0")
@@ -7877,8 +10870,8 @@ class LeaderWorkspaceView(QWidget):
             self.btn_quick_reset.setIcon(theme_mgr.get_styled_icon("refresh"))
         if hasattr(self, "nav_header"):
             self.nav_header._refresh_styles()
-        if hasattr(self, "step2_widget") and hasattr(self.step2_widget, "refresh_sourcing_table"):
-            self.step2_widget.refresh_sourcing_table()
+        if hasattr(self, "step2_widget") and hasattr(self.step2_widget, "apply_theme_styles"):
+            self.step2_widget.apply_theme_styles(is_dark)
         if hasattr(self, "step4_widget") and hasattr(self.step4_widget, "_apply_theme_styles"):
             self.step4_widget._apply_theme_styles(is_dark)
 
@@ -7964,7 +10957,7 @@ class LeaderWorkspaceView(QWidget):
         self.btn_next.setText(t("leader.footer.btn_next"))
         if self.progress_bar.value() == 0:
             self.lbl_progress_status.setText(t("common.ready"))
-        self.refresh_kpi_cards()
+        self.refresh_kpi_cards(allow_disk_probe=False)
 
     def _wire_signals(self) -> None:
         self.nav_header.step_clicked.connect(self.switch_to_step)
@@ -7974,48 +10967,76 @@ class LeaderWorkspaceView(QWidget):
         self.step4_widget.step_completed.connect(lambda ok: self.nav_header.set_step_completed(3, ok))
         self.step1_widget.resume_project_requested.connect(self.resume_project_from_info)
         self.step1_widget.jump_to_step_requested.connect(self._on_jump_to_step_from_banner)
-        self.step1_widget.existing_project_detected.connect(self.sync_and_detect_existing_project_state)
+        self.step1_widget.existing_project_detected.connect(
+            lambda: self.sync_and_detect_existing_project_state(
+                detected_infos=self.step1_widget._consume_last_detected_infos(),
+                dir_index=self.step1_widget._consume_last_dir_index(),
+            )
+        )
 
-    def sync_and_detect_existing_project_state(self) -> bool:
-        """Detect existing machine project artifacts on disk and restore session state."""
+    def sync_and_detect_existing_project_state(
+        self,
+        detected_infos: list[dict[str, Any]] | None = None,
+        dir_index: MachineDirIndex | None = None,
+    ) -> bool:
+        """Detect existing machine project artifacts on disk and restore session state.
+
+        Reuses ``detected_infos`` and ``dir_index`` passed from ``refresh_resume_banner()``
+        to eliminate redundant SMB directory & openpyxl scans on the UI thread.
+        """
         model = self.step1_widget.model_combo.currentText().strip()
-        edit_dir_txt = self.step1_widget.edit_base_dir.text().strip() if hasattr(self.step1_widget, "edit_base_dir") else ""
-        base_dir = Path(edit_dir_txt or str(self.base_dir))
-        found_existing = False
+        base_dir = self._get_workspace_root()
+        if is_incomplete_unc_path(base_dir):
+            return False
 
-        for r in range(self.step1_widget.machine_table.rowCount()):
-            code_item = self.step1_widget.machine_table.item(r, 1)
-            model_item = self.step1_widget.machine_table.item(r, 2)
-            code = code_item.text().strip() if code_item else ""
-            if not code:
-                continue
-            chk_widget = self.step1_widget.machine_table.cellWidget(r, 3)
-            is_excluded = False
-            if chk_widget:
-                chk = chk_widget.findChild(QCheckBox)
-                if chk:
-                    is_excluded = chk.isChecked()
-            if is_excluded:
-                continue
-            m_model = model_item.text().strip() if model_item and model_item.text().strip() else model
-            explicit_path_str = code_item.data(Qt.ItemDataRole.UserRole) if code_item else None
-            if explicit_path_str and Path(str(explicit_path_str)).exists():
-                m_dir: Path | None = Path(str(explicit_path_str))
-            else:
-                m_dir = resolve_existing_machine_dir(base_dir, m_model, code)
-            if m_dir is not None and m_dir.exists():
-                info = inspect_machine_project_dir(m_dir)
-                if info.get("has_artifacts", False):
-                    found_existing = True
-                    break
+        infos_by_code: dict[str, dict[str, Any]] = {}
+        shared_index: MachineDirIndex | None = dir_index
+
+        if detected_infos is not None:
+            for item in detected_infos:
+                code_k = str(item.get("machine_code") or "").strip().upper()
+                if code_k and item.get("has_artifacts", False):
+                    infos_by_code[code_k] = item
+            found_existing = bool(infos_by_code)
+        else:
+            shared_index = MachineDirIndex(base_dir)
+            eff_base = shared_index.base_dir or base_dir
+            found_existing = False
+            for r in range(self.step1_widget.machine_table.rowCount()):
+                code_item = self.step1_widget.machine_table.item(r, 1)
+                model_item = self.step1_widget.machine_table.item(r, 2)
+                code = code_item.text().strip().upper() if code_item else ""
+                if not code:
+                    continue
+                chk_widget = self.step1_widget.machine_table.cellWidget(r, 3)
+                is_excluded = False
+                if chk_widget:
+                    chk = chk_widget.findChild(QCheckBox)
+                    if chk:
+                        is_excluded = chk.isChecked()
+                if is_excluded:
+                    continue
+                m_model = model_item.text().strip() if model_item and model_item.text().strip() else model
+                explicit_path_str = code_item.data(Qt.ItemDataRole.UserRole) if code_item else None
+                custom_dir = Path(str(explicit_path_str)) if explicit_path_str else None
+                m_dir = resolve_existing_machine_dir(
+                    eff_base, m_model, code, custom_dir, dir_index=shared_index
+                )
+                if m_dir is not None and safe_is_dir(m_dir):
+                    info = inspect_machine_project_dir(m_dir, machine_code=code, base_dir=eff_base)
+                    if info.get("has_artifacts", False):
+                        infos_by_code[code] = info
+                        found_existing = True
 
         if not found_existing:
             return False
 
-        self.step1_widget.sync_state_from_ui()
+        self.step1_widget.sync_state_from_ui(dir_index=shared_index, detected_infos=infos_by_code)
         active_existing = [
             m for m in self.state.machines
-            if not m.is_excluded and m.folder_path is not None and m.folder_path.exists()
+            if not m.is_excluded
+            and m.folder_path is not None
+            and (m.machine_code.strip().upper() in infos_by_code or safe_is_dir(m.folder_path))
         ]
         if not active_existing:
             return False
@@ -8029,7 +11050,11 @@ class LeaderWorkspaceView(QWidget):
         needs_submission_scan = self.step_stack.currentIndex() == 2
         for m in active_existing:
             assert m.folder_path is not None
-            info = inspect_machine_project_dir(m.folder_path)
+            code_k = m.machine_code.strip().upper()
+            info = infos_by_code.get(code_k)
+            if info is None:
+                info = inspect_machine_project_dir(m.folder_path, machine_code=code_k, base_dir=base_dir)
+                infos_by_code[code_k] = info
             if not info.get("step2_done", False):
                 all_step2 = False
             if info.get("step3_done", False):
@@ -8058,8 +11083,8 @@ class LeaderWorkspaceView(QWidget):
             self.nav_header.set_step_completed(3, True)
 
         if needs_submission_scan:
-            self.step3_widget.scan_submissions()
-        self.refresh_kpi_cards()
+            self.step3_widget.scan_submissions(dir_index=shared_index)
+        self.refresh_kpi_cards(allow_disk_probe=False)
         return True
 
     def _on_jump_to_step_from_banner(self, target_step: int) -> None:
@@ -8081,15 +11106,36 @@ class LeaderWorkspaceView(QWidget):
         is_container = bool(info.get("is_container") or info.get("machines"))
         machines_list: list[dict[str, Any]] = info.get("machines") or []
 
-        # If project folder moved across drives / shares, update Thư mục gốc (base_dir)
-        if folder_path.exists():
-            if is_container:
-                new_base = folder_path.parent if folder_path.name.upper().endswith("_BOM") else folder_path
-            else:
-                new_base = folder_path.parent
+        # If project folder moved across drives / shares, update Thư mục gốc (base_dir).
+        # Preserve exact container folder path (including _BOM suffix such as ...\LEO\DMT_BOM)
+        # so resuming matches manually pasted workspace paths consistently.
+        folder_accessible = False
+        folder_str = str(folder_path).strip()
+        if folder_str and not is_incomplete_unc_path(folder_str):
+            if is_unc_path(folder_str):
+                resolved_fp = resolve_accessible_unc_path(folder_str, timeout=0.35)
+                if resolved_fp and safe_is_dir(resolved_fp):
+                    folder_path = Path(normalize_cross_factory_unc_path(resolved_fp))
+                    folder_accessible = True
+            elif safe_is_dir(folder_path):
+                folder_accessible = True
+
+        if folder_accessible:
+            new_base = folder_path if is_container else folder_path.parent
+            norm_base = (
+                normalize_cross_factory_unc_path(str(new_base))
+                if is_unc_path(new_base)
+                else str(new_base)
+            )
             try:
-                self.step1_widget.edit_base_dir.setText(str(new_base))
-                self.state.base_dir = Path(new_base)
+                self.step1_widget._base_dir_debounce_timer.stop()
+                self.step1_widget.edit_base_dir.blockSignals(True)
+                self.step1_widget.edit_base_dir.setText(norm_base)
+                self.step1_widget.edit_base_dir.blockSignals(False)
+                self.state.base_dir = Path(norm_base)
+                self.step1_widget._persist_base_dir_if_valid(
+                    norm_base, require_accessible=not is_unc_path(norm_base)
+                )
             except Exception:
                 pass
 
@@ -8129,37 +11175,39 @@ class LeaderWorkspaceView(QWidget):
             if is_container and machines_list:
                 for m_info in machines_list:
                     m_code = str(m_info.get("machine_code", "")).strip()
-                    m_mod = str(m_info.get("model_name") or model_name).strip()
+                    m_mod = str(m_info.get("variant_model") or m_info.get("model_name") or model_name).strip()
                     m_p = Path(str(m_info.get("folder_path", "")))
                     if m_code:
                         self.step1_widget._add_machine_row(code=m_code, model_name=m_mod, is_excluded=False)
                         r = self.step1_widget.machine_table.rowCount() - 1
                         code_item = self.step1_widget.machine_table.item(r, 1)
-                        if code_item is not None and m_p.exists():
+                        if code_item is not None and folder_accessible and safe_exists(m_p):
                             code_item.setData(Qt.ItemDataRole.UserRole, str(m_p))
             else:
-                self.step1_widget._add_machine_row(code=machine_code, model_name=model_name, is_excluded=False)
+                single_mod = str(info.get("variant_model") or model_name).strip()
+                self.step1_widget._add_machine_row(code=machine_code, model_name=single_mod, is_excluded=False)
                 code_item = self.step1_widget.machine_table.item(0, 1)
-                if code_item is not None and folder_path.exists():
+                if code_item is not None and folder_accessible and safe_exists(folder_path):
                     code_item.setData(Qt.ItemDataRole.UserRole, str(folder_path))
                 sister_list = info.get("sister_machines") or []
                 for s_info in sister_list:
                     s_code = str(s_info.get("machine_code", "")).strip()
-                    s_mod = str(s_info.get("model_name") or model_name).strip()
+                    s_mod = str(s_info.get("variant_model") or s_info.get("model_name") or model_name).strip()
                     s_p = Path(str(s_info.get("folder_path", "")))
                     if s_code and s_code != machine_code:
                         self.step1_widget._add_machine_row(code=s_code, model_name=s_mod, is_excluded=False)
                         r = self.step1_widget.machine_table.rowCount() - 1
                         s_item = self.step1_widget.machine_table.item(r, 1)
-                        if s_item is not None and s_p.exists():
+                        if s_item is not None and folder_accessible and safe_exists(s_p):
                             s_item.setData(Qt.ItemDataRole.UserRole, str(s_p))
         finally:
             self.step1_widget._is_updating_machine_table = was_updating
 
         self.step1_widget._sync_models_and_staff_from_machine_table(sync_model_combo=False)
         self.step1_widget._save_project_config()
-        self.step1_widget.refresh_resume_banner()
-        self.sync_and_detect_existing_project_state()
+        detected = self.step1_widget.refresh_resume_banner(async_scan=False)
+        if not detected:
+            self.sync_and_detect_existing_project_state()
 
         step_to_open = target_step if target_step >= 0 else int(info.get("recommended_step", 2))
         step_to_open = max(0, min(3, step_to_open))
@@ -8180,12 +11228,20 @@ class LeaderWorkspaceView(QWidget):
             if step_idx >= 1:
                 self.step1_widget.sync_state_from_ui()
                 for m in self.state.machines:
-                    if not m.is_excluded and m.folder_path and m.folder_path.exists():
-                        if (m.folder_path / PROJECT_STATE_FILENAME).exists() or self.state.step1_completed:
+                    if not m.is_excluded and m.folder_path and not is_incomplete_unc_path(m.folder_path):
+                        if is_unc_path(m.folder_path) and not resolve_accessible_unc_path(m.folder_path, timeout=0.35):
+                            continue
+                        if not safe_is_dir(m.folder_path):
+                            continue
+                        if safe_is_file(m.folder_path / PROJECT_STATE_FILENAME) or self.state.step1_completed:
+                            folder_mod = self.step1_widget._resolve_project_folder_model(
+                                m.model_name or self.state.model_name
+                            )
                             save_machine_project_state(
                                 m.folder_path,
                                 {
-                                    "model_name": m.model_name or self.state.model_name,
+                                    "model_name": folder_mod or self.state.model_name,
+                                    "variant_model": m.model_name or self.state.model_name,
                                     "machine_code": m.machine_code,
                                     "stage": self.state.stage,
                                     "last_active_step": step_idx,
@@ -8200,11 +11256,15 @@ class LeaderWorkspaceView(QWidget):
             # Context hooks on switching
             if step_idx == 1:
                 self.step2_widget.refresh_sourcing_table()
+                self.refresh_kpi_cards(allow_disk_probe=False)
             elif step_idx == 2:
                 self.step3_widget.scan_submissions()
+                self.refresh_kpi_cards(allow_disk_probe=False)
             elif step_idx == 3:
                 self.step4_widget.sync_machine_combo()
-            self.refresh_kpi_cards()
+                self.refresh_kpi_cards(allow_disk_probe=False)
+            else:
+                self.refresh_kpi_cards(allow_disk_probe=False)
 
     def go_previous_step(self) -> None:
         curr = self.step_stack.currentIndex()
@@ -8237,7 +11297,7 @@ class LeaderWorkspaceView(QWidget):
                         return
             if curr == 2:
                 if not self.state.step3_completed:
-                    self.step3_widget.scan_submissions()
+                    self.step3_widget.scan_submissions(async_scan=False)
                     if self.state.all_members_ok:
                         self.step3_widget.execute_consolidation(silent=True)
                 if not self.state.step3_completed:
@@ -8274,8 +11334,8 @@ class LeaderWorkspaceView(QWidget):
 
     def scan_member_submissions(self) -> dict[str, dict[str, Any]]:
         """Real-time scan for member submissions."""
-        res = self.step3_widget.scan_submissions()
-        self.refresh_kpi_cards()
+        res = self.step3_widget.scan_submissions(async_scan=False)
+        self.refresh_kpi_cards(allow_disk_probe=False)
         return res
 
     def get_sub_unit_statuses(self) -> dict[str, str]:
@@ -8291,20 +11351,87 @@ class LeaderWorkspaceView(QWidget):
         self.step2_widget._open_download_dialog()
 
     def trigger_batch_reconciliation(self) -> None:
-        """Trigger asynchronous batch reconciliation worker."""
+        """Trigger asynchronous batch reconciliation worker using active workspace_root & Mode A layout."""
         model = self.model_combo.currentText().strip()
-        model_dir = self.base_dir / model
+        workspace_root = self._get_workspace_root()
+        ws_accessible = True
+        if is_incomplete_unc_path(workspace_root):
+            ws_accessible = False
+        elif is_unc_path(workspace_root):
+            resolved_ws = resolve_accessible_unc_path(workspace_root, timeout=0.5)
+            if resolved_ws:
+                workspace_root = Path(resolved_ws)
+            else:
+                ws_accessible = False
+        model_dir = workspace_root / model if model else workspace_root
 
         collected = list(self.state.consolidated_cttt)
 
+        plm_path: Path | None = None
+        r3_path: Path | None = None
 
-        plm_dir = model_dir / "PLM"
-        plm_files = list(plm_dir.glob("*.xlsx")) if plm_dir.exists() else []
-        plm_path = plm_files[0] if plm_files else None
+        # Mode A: active <MachineCode>/ directories under workspace_root
+        active_machines = [m for m in self.state.machines if not m.is_excluded]
+        if ws_accessible and not active_machines and hasattr(self.step1_widget, "sync_state_from_ui"):
+            self.step1_widget.sync_state_from_ui()
+            active_machines = [m for m in self.state.machines if not m.is_excluded]
 
-        r3_dir = model_dir / "R3"
-        r3_files = list(r3_dir.glob("*.xls")) + list(r3_dir.glob("*.xlsx")) if r3_dir.exists() else []
-        r3_path = r3_files[0] if r3_files else None
+        dir_index = MachineDirIndex(workspace_root) if (ws_accessible and safe_is_dir(workspace_root)) else None
+        for m in active_machines:
+            if plm_path is None and m.plm_file and (not is_unc_path(m.plm_file) or resolve_accessible_unc_path(m.plm_file, timeout=0.35)) and safe_is_file(m.plm_file):
+                plm_path = m.plm_file
+            if r3_path is None and m.r3_file and (not is_unc_path(m.r3_file) or resolve_accessible_unc_path(m.r3_file, timeout=0.35)) and safe_is_file(m.r3_file):
+                r3_path = m.r3_file
+            if plm_path is not None and r3_path is not None:
+                break
+            if not ws_accessible and (m.folder_path is None or is_unc_path(m.folder_path)):
+                continue
+            m_dir = resolve_existing_machine_dir(
+                workspace_root,
+                m.model_name or model,
+                m.machine_code,
+                m.folder_path,
+                dir_index=dir_index,
+            )
+            if m_dir is None or not safe_is_dir(m_dir):
+                continue
+            if plm_path is None:
+                plm_cands = [
+                    p for p in (list(m_dir.glob("PLM_*.xlsx")) + list(m_dir.glob("PLM_*.xlsm")))
+                    if p.is_file() and not p.name.startswith(("~$", ".~"))
+                ]
+                plm_path = pick_latest_file(plm_cands)
+            if r3_path is None:
+                r3_cands = [
+                    p for p in list(m_dir.glob("R3_*.xls*"))
+                    if p.is_file() and not p.name.startswith(("~$", ".~"))
+                ]
+                r3_path = pick_latest_file(r3_cands)
+            if plm_path is not None and r3_path is not None:
+                break
+
+        # Legacy fallback: <workspace_root>/<model>/PLM & R3 (or <workspace_root>/PLM & R3)
+        if ws_accessible and plm_path is None:
+            for plm_dir in (model_dir / "PLM", workspace_root / "PLM"):
+                if safe_is_dir(plm_dir):
+                    plm_files = [
+                        f for f in (list(plm_dir.glob("*.xlsx")) + list(plm_dir.glob("*.xlsm")))
+                        if f.is_file() and not f.name.startswith(("~$", ".~"))
+                    ]
+                    plm_path = pick_latest_file(plm_files)
+                    if plm_path is not None:
+                        break
+
+        if ws_accessible and r3_path is None:
+            for r3_dir in (model_dir / "R3", workspace_root / "R3"):
+                if safe_is_dir(r3_dir):
+                    r3_files = [
+                        f for f in (list(r3_dir.glob("*.xls")) + list(r3_dir.glob("*.xlsx")))
+                        if f.is_file() and not f.name.startswith(("~$", ".~"))
+                    ]
+                    r3_path = pick_latest_file(r3_files)
+                    if r3_path is not None:
+                        break
 
         if self.thread is not None and self.thread.isRunning():
             logger.warning("Batch reconciliation thread is already running.")
@@ -8375,16 +11502,59 @@ class LeaderWorkspaceView(QWidget):
         )
 
     def trigger_consolidated_report(self) -> Path | None:
-        """Trigger report generation matching form_ssbom.xlsm layout."""
+        """Trigger report generation matching form_ssbom.xlsm layout inside active workspace_root."""
         model = self.model_combo.currentText().strip()
-        model_dir = self.base_dir / model
-        reports_dir = model_dir / "Reports"
-        reports_dir.mkdir(parents=True, exist_ok=True)
-
-        timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-        report_file = reports_dir / f"form_ssbom_{model}_{timestamp}.xlsx"
+        workspace_root = self._get_workspace_root()
+        if is_incomplete_unc_path(workspace_root):
+            err = OSError(f"Incomplete UNC path: {workspace_root}")
+            logger.error("Failed to generate consolidated report: %s", err)
+            QMessageBox.critical(
+                self,
+                t("leader.report.msg_export_err_title"),
+                t("leader.report.msg_export_err_body", error=sanitize_error_for_user(err)),
+            )
+            return None
+        if is_unc_path(workspace_root):
+            resolved_ws = resolve_accessible_unc_path(workspace_root, timeout=0.5)
+            if not resolved_ws:
+                err = OSError(f"UNC path unreachable: {workspace_root}")
+                logger.error("Failed to generate consolidated report: %s", err)
+                QMessageBox.critical(
+                    self,
+                    t("leader.report.msg_export_err_title"),
+                    t("leader.report.msg_export_err_body", error=sanitize_error_for_user(err)),
+                )
+                return None
+            workspace_root = Path(resolved_ws)
 
         try:
+            active_existing: list[Path] = []
+            for m in self.state.machines:
+                if m.is_excluded or m.folder_path is None or is_incomplete_unc_path(m.folder_path):
+                    continue
+                fp = m.folder_path
+                if is_unc_path(fp):
+                    acc_fp = resolve_accessible_unc_path(fp, timeout=0.35)
+                    if not acc_fp:
+                        continue
+                    fp = Path(acc_fp)
+                if safe_is_dir(fp):
+                    active_existing.append(fp)
+
+            model_dir = workspace_root / model if model else workspace_root
+            if safe_is_dir(model_dir):
+                reports_dir = model_dir / "Reports"
+            elif len(active_existing) == 1:
+                reports_dir = active_existing[0] / "Reports"
+            elif len(active_existing) > 1:
+                reports_dir = workspace_root / "Reports"
+            else:
+                reports_dir = model_dir / "Reports"
+            reports_dir.mkdir(parents=True, exist_ok=True)
+
+            timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+            report_file = reports_dir / f"form_ssbom_{model}_{timestamp}.xlsx"
+
             self.lbl_progress_status.setText(t("leader.report.status_exporting"))
             res_path = self.excel_generator.generate_report(
                 output_path=report_file,
@@ -8393,7 +11563,7 @@ class LeaderWorkspaceView(QWidget):
                 sub_unit_statuses=self.get_sub_unit_statuses(),
             )
             self.last_report_path = res_path
-            self.refresh_kpi_cards()
+            self.refresh_kpi_cards(allow_disk_probe=False)
             self.lbl_progress_status.setText(t("leader.report.status_exported", name=res_path.name))
             self.report_generated.emit(str(res_path))
 
@@ -8441,4 +11611,7 @@ class LeaderWorkspaceView(QWidget):
         )
 
         dlg = EmailPreviewDialog(preview=preview, mailer=self.mailer, parent=self)
-        dlg.exec()
+        try:
+            dlg.exec()
+        finally:
+            dlg.deleteLater()

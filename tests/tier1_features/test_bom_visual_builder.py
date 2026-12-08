@@ -952,3 +952,176 @@ class TestBOMVisualRuleBuilderDialog:
             assert not outer_r3.exists()
         finally:
             view.close()
+
+    def test_snapshot_autoload_and_filter_dialog_badge(self, qapp, sample_plm_excel_file: Path, tmp_path: Path):
+        """Verify loading a BOM Excel file auto-saves snapshot, displays 🌳 badge, and auto-rebuilds without Excel."""
+        from src.gui.bom_filter_dialog import BOMFilterConfigDialog
+
+        db_path = tmp_path / "snap_autoload.db"
+        mgr = BOMFilterManager(base_dir=tmp_path, remote_db_path=db_path)
+        mgr.add_rule("TestSnapModel", "POLYGON MOTOR ASSY", "Full_name", "302FP94010", "Quy tắc mặc định (Cắt con)")
+
+        # First open with BOM file -> automatically saves snapshot
+        dlg1 = BOMVisualRuleBuilderDialog(
+            filter_manager=mgr,
+            initial_model="TestSnapModel",
+            initial_file=sample_plm_excel_file,
+        )
+        try:
+            assert dlg1.tree_widget.topLevelItemCount() >= 2
+            snap = mgr.get_tree_snapshot("TestSnapModel")
+            assert snap is not None
+        finally:
+            dlg1.close()
+
+        # Verify BOMFilterConfigDialog shows 🌳 badge on TestSnapModel
+        cfg_dlg = BOMFilterConfigDialog(filter_manager=mgr, initial_model="TestSnapModel")
+        try:
+            labels = [cfg_dlg.model_list.item(i).text() for i in range(cfg_dlg.model_list.count())]
+            snap_items = [lbl for lbl in labels if "TestSnapModel" in lbl]
+            assert snap_items and "🌳" in snap_items[0]
+        finally:
+            cfg_dlg.close()
+
+        # Reopen Visual Builder WITHOUT initial_file -> tree auto-builds from DB snapshot!
+        dlg2 = BOMVisualRuleBuilderDialog(filter_manager=mgr, initial_model="TestSnapModel")
+        try:
+            assert dlg2._loaded_from_snapshot is True
+            assert dlg2.raw_tree is not None
+            assert dlg2.tree_widget.topLevelItemCount() >= 2
+            assert len(dlg2.configured_nodes) >= 1
+        finally:
+            dlg2.close()
+
+    def test_part_name_rule_preserved_without_duplication(self, qapp, sample_plm_excel_file: Path, tmp_path: Path):
+        """Verify saving after adding another rule preserves existing Part_name rule's exact ID and match_mode."""
+        db_path = tmp_path / "diff_preserve.db"
+        mgr = BOMFilterManager(base_dir=tmp_path, remote_db_path=db_path)
+        orig_id = mgr.add_rule(
+            model_name="PresModel",
+            item_name="POLYGON MOTOR",
+            match_mode="Part_name",
+            part_code=None,
+            notes="Quy tắc cũ (Cắt con)",
+        )
+        other_id = mgr.add_rule(
+            model_name="PresModel",
+            item_name="OTHER VARIANT PART",
+            match_mode="Full_name",
+            part_code="999VAR",
+            notes="Biến thể khác (Loại bỏ cả cụm)",
+        )
+
+        dlg = BOMVisualRuleBuilderDialog(
+            filter_manager=mgr,
+            initial_model="PresModel",
+            initial_file=sample_plm_excel_file,
+        )
+        try:
+            # Verify Part_name matched POLYGON MOTOR ASSY node with exact orig_id
+            lsu = dlg.tree_widget.topLevelItem(0)
+            poly = lsu.child(0)
+            poly_data = poly.data(0, Qt.ItemDataRole.UserRole)
+            assert orig_id in poly_data.get("matched_rule_ids", [])
+
+            # Add one new rule on FUSER UNIT without touching POLYGON MOTOR ASSY
+            dlg._on_action_changed("FUSER UNIT", "prune_node")
+
+            with patch("PyQt6.QtWidgets.QMessageBox.question", return_value=pytest.importorskip("PyQt6.QtWidgets").QMessageBox.StandardButton.Yes):
+                with patch("PyQt6.QtWidgets.QMessageBox.information"):
+                    dlg._on_save_rules()
+
+            rules = mgr.get_rules_for_model("PresModel")
+            assert len(rules) == 3
+            by_id = {r.id: r for r in rules}
+            assert orig_id in by_id
+            assert by_id[orig_id].match_mode == "Part_name"
+            assert by_id[orig_id].item_name == "POLYGON MOTOR"
+            assert other_id in by_id
+            assert any(r.item_name == "FUSER UNIT" for r in rules)
+        finally:
+            dlg.close()
+
+    def test_toggle_matched_rule_updates_in_place_and_clear_deletes(self, qapp, sample_plm_excel_file: Path, tmp_path: Path):
+        """Verify toggling a matched rule updates the same rule.id in-place, and clearing to 'none' deletes it."""
+        db_path = tmp_path / "diff_update_delete.db"
+        mgr = BOMFilterManager(base_dir=tmp_path, remote_db_path=db_path)
+        rid = mgr.add_rule(
+            model_name="EditModel",
+            item_name="POLYGON MOTOR",
+            match_mode="Part_name",
+            part_code=None,
+            notes="Quy tắc ban đầu (Cắt con)",
+        )
+
+        # 1. Toggle prune_children -> prune_node -> updates existing rule in place
+        dlg1 = BOMVisualRuleBuilderDialog(
+            filter_manager=mgr,
+            initial_model="EditModel",
+            initial_file=sample_plm_excel_file,
+        )
+        try:
+            lsu = dlg1.tree_widget.topLevelItem(0)
+            poly = lsu.child(0)
+            dlg1._on_tree_item_action_changed(poly, "prune_node")
+            with patch("PyQt6.QtWidgets.QMessageBox.question", return_value=pytest.importorskip("PyQt6.QtWidgets").QMessageBox.StandardButton.Yes):
+                with patch("PyQt6.QtWidgets.QMessageBox.information"):
+                    dlg1._on_save_rules()
+        finally:
+            dlg1.close()
+
+        rules_after_upd = mgr.get_rules_for_model("EditModel")
+        assert len(rules_after_upd) == 1
+        assert rules_after_upd[0].id == rid
+        assert rules_after_upd[0].match_mode == "Part_name"
+        assert "Loại bỏ cả cụm" in rules_after_upd[0].notes
+
+        # 2. Clear rule on snapshot-loaded tree -> deletes rid cleanly
+        dlg2 = BOMVisualRuleBuilderDialog(filter_manager=mgr, initial_model="EditModel")
+        try:
+            assert dlg2._loaded_from_snapshot is True
+            lsu2 = dlg2.tree_widget.topLevelItem(0)
+            poly2 = lsu2.child(0)
+            dlg2._on_tree_item_action_changed(poly2, "none")
+            with patch("PyQt6.QtWidgets.QMessageBox.question", return_value=pytest.importorskip("PyQt6.QtWidgets").QMessageBox.StandardButton.Yes):
+                with patch("PyQt6.QtWidgets.QMessageBox.information"):
+                    dlg2._on_save_rules()
+        finally:
+            dlg2.close()
+
+        assert mgr.get_rules_for_model("EditModel") == []
+
+    def test_unmatched_rules_tab_and_inline_delete(self, qapp, sample_plm_excel_file: Path, tmp_path: Path):
+        """Verify Tab 2 displays unmatched DB rules, filters them, and inline delete removes from DB."""
+        db_path = tmp_path / "tab2_unmatched.db"
+        mgr = BOMFilterManager(base_dir=tmp_path, remote_db_path=db_path)
+        mgr.add_rule("TabModel", "POLYGON MOTOR ASSY", "Full_name", "302FP94010", "Khớp trên cây (Cắt con)")
+        unmatched_id = mgr.add_rule("TabModel", "EXTERNAL_MODULE", "Full_name", "888EXT", "Biến thể khác (Loại bỏ cả cụm)")
+
+        dlg = BOMVisualRuleBuilderDialog(
+            filter_manager=mgr,
+            initial_model="TabModel",
+            initial_file=sample_plm_excel_file,
+        )
+        try:
+            assert dlg.unmatched_rules_table.rowCount() == 1
+            assert dlg.unmatched_rules_table.item(0, 1).text() == "EXTERNAL_MODULE"
+            assert "(1)" in dlg.main_tabs.tabText(1)
+
+            # Filter misses -> hidden; filter hits -> visible
+            dlg.txt_unmatched_search.setText("NO_SUCH_ITEM")
+            assert dlg.unmatched_rules_table.isRowHidden(0) is True
+            dlg.txt_unmatched_search.setText("888EXT")
+            assert dlg.unmatched_rules_table.isRowHidden(0) is False
+
+            # Inline delete removes rule from DB and refreshes Tab 2
+            with patch("PyQt6.QtWidgets.QMessageBox.question", return_value=pytest.importorskip("PyQt6.QtWidgets").QMessageBox.StandardButton.Yes):
+                dlg._on_delete_unmatched_rule(unmatched_id)
+
+            assert dlg.unmatched_rules_table.rowCount() == 0
+            assert "(0)" in dlg.main_tabs.tabText(1)
+            remaining = mgr.get_rules_for_model("TabModel")
+            assert len(remaining) == 1
+            assert remaining[0].item_name == "POLYGON MOTOR ASSY"
+        finally:
+            dlg.close()

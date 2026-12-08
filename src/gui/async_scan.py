@@ -1,0 +1,195 @@
+"""Lightweight generational background scan runner for Qt GUI widgets.
+
+Moves potentially slow SMB directory traversal and workbook inspection off the
+Qt main UI thread using ``QThreadPool`` with monotonic ``generation_id`` tokens
+so stale results from superseded keystrokes/refreshes are discarded cleanly.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import threading
+import time
+from typing import Any, Callable
+
+from PyQt6.QtCore import QCoreApplication, QObject, QRunnable, Qt, QThreadPool, pyqtSignal
+
+logger = logging.getLogger(__name__)
+
+
+def should_run_async(explicit: bool | None = None) -> bool:
+    """Decide whether a UI scan should execute asynchronously in QThreadPool.
+
+    Callers can always override via ``explicit=True`` / ``explicit=False`` (including
+    unit tests exercising real QThreadPool + generation cancellation). Under headless
+    pytest runs without an explicit override, defaults to synchronous execution so
+    existing sequential UI assertions remain deterministic and race-free.
+    """
+    if explicit is not None:
+        return bool(explicit)
+    return not bool(os.environ.get("PYTEST_CURRENT_TEST"))
+
+
+class _ScanRunnable(QRunnable):
+    """Auto-deleted QRunnable whose C++ lifetime is safely managed by QThreadPool."""
+
+    def __init__(
+        self,
+        gen_id: int,
+        fn: Callable[[], Any],
+        controller: GenerationalScanController,
+    ) -> None:
+        super().__init__()
+        # Let QThreadPool own and destroy the C++ QRunnable AFTER run() returns.
+        self.setAutoDelete(True)
+        self._gen_id = gen_id
+        self._fn = fn
+        self._controller = controller
+
+    def run(self) -> None:
+        ctrl = self._controller
+        emitted = False
+        try:
+            if ctrl.is_stale(self._gen_id):
+                return
+            result = self._fn()
+            if ctrl.is_stale(self._gen_id):
+                return
+            try:
+                ctrl._sig_finished.emit(self._gen_id, result)
+                emitted = True
+            except RuntimeError:
+                pass
+        except Exception as exc:
+            if not ctrl.is_stale(self._gen_id):
+                try:
+                    ctrl._sig_failed.emit(self._gen_id, str(exc))
+                    emitted = True
+                except RuntimeError:
+                    pass
+        finally:
+            ctrl._mark_task_done(self._gen_id, emitted)
+
+
+class GenerationalScanController(QObject):
+    """Dispatches background scan callables and drops any superseded results."""
+
+    _sig_finished = pyqtSignal(int, object)
+    _sig_failed = pyqtSignal(int, str)
+
+    def __init__(self, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self._lock = threading.Lock()
+        self._generation: int = 0
+        self._disposed: bool = False
+        self._active_count: int = 0
+        self._callbacks: dict[int, tuple[Callable[[Any], None], Callable[[str], None] | None]] = {}
+        self._sig_finished.connect(self._on_finished, Qt.ConnectionType.QueuedConnection)
+        self._sig_failed.connect(self._on_failed, Qt.ConnectionType.QueuedConnection)
+
+    @property
+    def generation(self) -> int:
+        with self._lock:
+            return self._generation
+
+    @property
+    def is_busy(self) -> bool:
+        with self._lock:
+            return self._active_count > 0 or bool(self._callbacks)
+
+    def is_stale(self, gen_id: int) -> bool:
+        with self._lock:
+            return self._disposed or gen_id != self._generation
+
+    def next_generation(self) -> int:
+        """Advance the monotonic generation token, invalidating any earlier in-flight scan."""
+        with self._lock:
+            self._generation += 1
+            self._callbacks.clear()
+            return self._generation
+
+    def cancel(self) -> int:
+        """Cancel pending deliveries without blocking the UI thread."""
+        return self.next_generation()
+
+    def dispose(self) -> None:
+        """Mark controller closed so no future worker callback touches the owning widget."""
+        with self._lock:
+            self._disposed = True
+            self._generation += 1
+            self._callbacks.clear()
+
+    def _mark_task_done(self, gen_id: int, emitted: bool = True) -> None:
+        with self._lock:
+            self._active_count = max(0, self._active_count - 1)
+            if not emitted or self._disposed or gen_id != self._generation:
+                self._callbacks.pop(gen_id, None)
+
+    def _on_finished(self, gen_id: int, payload: Any) -> None:
+        with self._lock:
+            cb_pair = self._callbacks.pop(gen_id, None)
+            stale = self._disposed or gen_id != self._generation
+        if stale or cb_pair is None:
+            return
+        on_result, _ = cb_pair
+        try:
+            on_result(payload)
+        except RuntimeError as rt_exc:
+            if "deleted" not in str(rt_exc).lower():
+                raise
+
+    def _on_failed(self, gen_id: int, msg: str) -> None:
+        with self._lock:
+            cb_pair = self._callbacks.pop(gen_id, None)
+            stale = self._disposed or gen_id != self._generation
+        if stale or cb_pair is None:
+            return
+        _, on_error = cb_pair
+        if on_error is not None:
+            try:
+                on_error(msg)
+            except RuntimeError as rt_exc:
+                if "deleted" not in str(rt_exc).lower():
+                    raise
+        else:
+            logger.debug("Background scan failed (gen=%d): %s", gen_id, msg)
+
+    def submit(
+        self,
+        fn: Callable[[], Any],
+        on_result: Callable[[Any], None],
+        on_error: Callable[[str], None] | None = None,
+    ) -> int:
+        """Submit ``fn`` to ``QThreadPool.globalInstance()`` with a fresh generation id."""
+        with self._lock:
+            if self._disposed:
+                return self._generation
+            self._generation += 1
+            gen_id = self._generation
+            self._active_count += 1
+            self._callbacks.clear()
+            self._callbacks[gen_id] = (on_result, on_error)
+
+        runnable = _ScanRunnable(gen_id=gen_id, fn=fn, controller=self)
+        QThreadPool.globalInstance().start(runnable)
+        return gen_id
+
+    def wait_for_idle(self, timeout_s: float = 5.0) -> bool:
+        """Pump Qt events until all submitted tasks and queued deliveries finish."""
+        deadline = time.monotonic() + max(0.01, float(timeout_s))
+        app = QCoreApplication.instance()
+        while time.monotonic() < deadline:
+            if app is not None:
+                app.processEvents()
+            with self._lock:
+                done = self._active_count == 0 and not self._callbacks
+            if done:
+                if app is not None:
+                    app.processEvents()
+                return True
+            time.sleep(0.01)
+        if app is not None:
+            app.processEvents()
+        with self._lock:
+            return self._active_count == 0 and not self._callbacks

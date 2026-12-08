@@ -1,4 +1,37 @@
 Attribute VB_Name = "Locdl_focus"
+Private Sub FilterCTTTTotal(ByVal ws As Worksheet)
+    Dim lrTotal As Long
+    Dim lrPivot As Long
+    Dim colArr As Variant
+    Dim colName As Variant
+    Dim lrCol As Long
+
+    ws.Select
+    ws.Columns("A:B").ColumnWidth = 24
+
+    On Error Resume Next
+    If ws.FilterMode Then ws.ShowAllData
+    If ws.AutoFilterMode Then ws.AutoFilterMode = False
+    On Error GoTo 0
+
+    lrTotal = ws.Cells(ws.Rows.Count, "C").End(xlUp).Row
+    lrPivot = ws.Cells(ws.Rows.Count, "A").End(xlUp).Row
+    If lrPivot > lrTotal Then lrTotal = lrPivot
+    If lrTotal < 2000 Then lrTotal = 2000
+
+    colArr = Array("C", "D", "E", "F", "G", "H", "I", "J")
+    For Each colName In colArr
+        lrCol = ws.Cells(ws.Rows.Count, CStr(colName)).End(xlUp).Row
+        If lrCol < lrTotal And ws.Range(CStr(colName) & "3").HasFormula Then
+            ws.Range(CStr(colName) & "3").AutoFill Destination:=ws.Range(CStr(colName) & "3:" & CStr(colName) & lrTotal)
+        End If
+    Next colName
+
+    On Error Resume Next
+    ws.Range("$C$1:$K$" & lrTotal).AutoFilter Field:=2, Criteria1:="=NG"
+    On Error GoTo 0
+End Sub
+
 Sub locdl_ss_cttt()
 Call Focus(True)
     tenwbth = ActiveWorkbook.Name
@@ -22,16 +55,7 @@ Call Focus(True)
         ws_Plm.Range("A1:S1").AutoFilter Field:=14, Criteria1:="#N/A"
 '        ws_Plm.Range("A1:S1").AutoFilter Field:=15, Criteria1:="="
 '        ws_Plm.Range("A1:S1").AutoFilter Field:=16, Criteria1:="="
-        ws_cttt_total.Select
-        Columns("A:A").Select
-        Selection.ColumnWidth = 24
-        Columns("B:B").Select
-        Selection.ColumnWidth = 24
-    On Error Resume Next
-    ws_cttt_total.ShowAllData
-    ws_cttt_total.Range("C1:H1").AutoFilter Field:=4, Criteria1:="=NG", _
-    Operator:=xlOr, Criteria2:="=#N/A"
-'    ws_cttt_total.Range("C1:H1").AutoFilter Field:=6, Criteria1:="="
+    Call FilterCTTTTotal(ws_cttt_total)
 '    wb_Bom.Close True
     On Error Resume Next
     ThisWorkbook.RefreshAll
@@ -54,8 +78,6 @@ Call Focus(True)
     ws_Cttt.ShowAllData
     ws_Cttt.Range("$A$2:$Y$5000").AutoFilter Field:=18, Criteria1:="=NG", _
         Operator:=xlOr, Criteria2:="=#N/A"
-'        ws_Cttt.Range("$A$2:$Y$5000").AutoFilter Field:=17, Criteria1:="="
-'        ws_Cttt.Range("$A$2:$Y$5000").AutoFilter Field:=19, Criteria1:="="
         ws_Plm.Select
      On Error Resume Next
      ws_Plm.ShowAllData
@@ -65,17 +87,7 @@ Call Focus(True)
         ws_Plm.Range("A1:S1").AutoFilter Field:=14, Criteria1:="#N/A"
 '        ws_Plm.Range("A1:S1").AutoFilter Field:=15, Criteria1:="="
 '        ws_Plm.Range("A1:S1").AutoFilter Field:=16, Criteria1:="="
-     ws_cttt_total.Select
-     On Error Resume Next
-     ws_cttt_total.ShowAllData
-        Columns("A:A").Select
-        Selection.ColumnWidth = 24
-        Columns("B:B").Select
-        Selection.ColumnWidth = 24
-    'ws_cttt_total.ShowAllData
-    Range("C1:H1").AutoFilter Field:=4, Criteria1:="=NG", _
-    Operator:=xlOr, Criteria2:="=#N/A"
-'    Range("C1:H1").AutoFilter Field:=6, Criteria1:="="
+    Call FilterCTTTTotal(ws_cttt_total)
 '    wb_Bom.Close True
   On Error Resume Next
     ThisWorkbook.RefreshAll
@@ -99,8 +111,6 @@ Call Focus(True)
     ws_Cttt.ShowAllData
     ws_Cttt.Range("$A$2:$Y$5000").AutoFilter Field:=18, Criteria1:="=NG", _
         Operator:=xlOr, Criteria2:="=#N/A"
-'        ws_Cttt.Range("$A$2:$Y$5000").AutoFilter Field:=17, Criteria1:="="
-'        ws_Cttt.Range("$A$2:$Y$5000").AutoFilter Field:=19, Criteria1:="="
         ws_Plm.Select
         On Error Resume Next
         ws_Plm.ShowAllData
@@ -110,17 +120,7 @@ Call Focus(True)
         ws_Plm.Range("A1:S1").AutoFilter Field:=14, Criteria1:="#N/A"
 '        ws_Plm.Range("A1:S1").AutoFilter Field:=15, Criteria1:="="
 '        ws_Plm.Range("A1:S1").AutoFilter Field:=16, Criteria1:="="
-        ws_cttt_total.Select
-         On Error Resume Next
-        ws_cttt_total.ShowAllData
-        Columns("A:A").Select
-        Selection.ColumnWidth = 24
-        Columns("B:B").Select
-        Selection.ColumnWidth = 24
-    'ws_cttt_total.ShowAllData
-    ws_cttt_total.Range("C1:H1").AutoFilter Field:=4, Criteria1:="=NG", _
-    Operator:=xlOr, Criteria2:="=#N/A"
-'    ws_cttt_total.Range("C1:H1").AutoFilter Field:=6, Criteria1:="="
+    Call FilterCTTTTotal(ws_cttt_total)
 '    wb_Bom.Close True
   On Error Resume Next
     ThisWorkbook.RefreshAll
@@ -135,5 +135,3 @@ Sub Focus(ByVal Flag As Boolean)
         .Calculation = IIf(Flag, xlCalculationManual, xlCalculationAutomatic)
     End With
 End Sub
-
-

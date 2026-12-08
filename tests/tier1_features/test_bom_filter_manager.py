@@ -140,3 +140,70 @@ class TestBOMFilterManager:
         pruned = pruner.prune_tree(tree, model_name="Titan")
         assert pruned.size() == 2
         assert pruned.roots[0].children[0].item_id == "T02"
+
+    def test_save_and_get_tree_snapshot_roundtrip(self, temp_filter_manager):
+        """Verify compressed BOMTree snapshot persistence, metadata map, and cascade delete."""
+        root = BOMNode(level=0, item_id="110M01", item_name="MACHINE ROOT", has_children=True, quantity=1.0, revision="01")
+        unit = BOMNode(level=2, item_id="302U01", item_name="LSU UNIT", has_children=True, quantity=1.0, revision="02")
+        leaf_zero = BOMNode(level=3, item_id="302P00", item_name="ALT SPACER", has_children=False, quantity=0.0, revision="00")
+        unit.add_child(leaf_zero)
+        root.add_child(unit)
+        tree = BOMTree(roots=[root], source_file="PLM_110M01.xlsx")
+
+        assert temp_filter_manager.save_tree_snapshot("TitanSnap", tree, source_filename="PLM_110M01.xlsx")
+
+        meta_map = temp_filter_manager.get_snapshot_metadata_map()
+        assert "titansnap" in meta_map
+        assert meta_map["titansnap"]["source_filename"] == "PLM_110M01.xlsx"
+        assert meta_map["titansnap"]["node_count"] == 3
+
+        loaded = temp_filter_manager.get_tree_snapshot("TitanSnap")
+        assert loaded is not None
+        assert loaded.size() == 3
+        assert loaded.roots[0].item_id == "110M01"
+        assert loaded.roots[0].children[0].children[0].quantity == 0.0
+        assert loaded.metadata.get("snapshot_source_filename") == "PLM_110M01.xlsx"
+
+        # Deleting model also deletes snapshot alongside rules
+        temp_filter_manager.add_rule("TitanSnap", "LSU UNIT", "Full_name", "302U01")
+        assert temp_filter_manager.delete_model("TitanSnap") is True
+        assert temp_filter_manager.get_tree_snapshot("TitanSnap") is None
+
+        # Standalone delete_tree_snapshot works cleanly too
+        assert temp_filter_manager.save_tree_snapshot("SoloSnap", tree, "solo.xlsx")
+        assert temp_filter_manager.delete_tree_snapshot("SoloSnap") is True
+        assert temp_filter_manager.get_tree_snapshot("SoloSnap") is None
+
+    def test_snapshot_table_migrated_on_legacy_db(self, tmp_path: Path):
+        """Verify existing DBs missing bolocbom_tree_snapshots are migrated on startup."""
+        import sqlite3
+
+        legacy_db = tmp_path / "legacy_ssbom.db"
+        with sqlite3.connect(legacy_db) as conn:
+            conn.execute(
+                """
+                CREATE TABLE bolocbom_rules (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    model_name TEXT NOT NULL,
+                    item_name TEXT,
+                    match_mode TEXT DEFAULT 'Full_name',
+                    part_code TEXT,
+                    notes TEXT DEFAULT '',
+                    is_active INTEGER DEFAULT 1,
+                    created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                    updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+                );
+                """
+            )
+            conn.execute(
+                "INSERT INTO bolocbom_rules (model_name, item_name, match_mode) VALUES ('LegacyModel', 'OLD ITEM', 'Full_name');"
+            )
+            conn.commit()
+
+        mgr = BOMFilterManager(base_dir=tmp_path, remote_db_path=legacy_db)
+        assert mgr.get_snapshot_metadata_map() == {}
+        root = BOMNode(level=1, item_id="L100", item_name="LEGACY ASSY", has_children=False)
+        assert mgr.save_tree_snapshot("LegacyModel", BOMTree(roots=[root]), "legacy.xlsx") is True
+        loaded = mgr.get_tree_snapshot("LegacyModel")
+        assert loaded is not None
+        assert loaded.roots[0].item_id == "L100"

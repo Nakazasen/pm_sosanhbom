@@ -1,19 +1,23 @@
 """Update Dialog for SSBOM Manager.
 
-Provides a clean, professional PyQt6 interface for checking, reviewing release notes,
-downloading, and installing application updates from LAN sources.
+Provides a clean PyQt6 interface for checking, reviewing release notes,
+downloading (.mpdelta / .mpupdate with automatic full fallback), installing,
+and deterministically restarting via SSBOM_Launcher --wait-for-pid.
 """
 
 from __future__ import annotations
 
 import logging
+import os
 import subprocess
 import sys
+import threading
 from typing import Optional
 
 from PyQt6.QtCore import Qt, QThread, pyqtSignal, pyqtSlot
 from PyQt6.QtGui import QFont
 from PyQt6.QtWidgets import (
+    QApplication,
     QDialog,
     QFrame,
     QHBoxLayout,
@@ -67,8 +71,28 @@ class UpdateWorker(QThread):
             )
 
             self.status_signal.emit(t("update_dialog.status_verifying"))
-            self.update_manager.install_update_package(cached_pkg)
+            try:
+                self.update_manager.install_update_package(cached_pkg)
+            except Exception as delta_exc:
+                if (
+                    getattr(self.candidate, "is_delta", False)
+                    and getattr(self.candidate, "fallback_package_name", None)
+                ):
+                    logger.warning(
+                        "Delta install failed (%s); falling back to full package %s",
+                        delta_exc,
+                        self.candidate.fallback_package_name,
+                    )
+                    self.status_signal.emit(t("update_dialog.status_fallback_full"))
+                    full_pkg = self.delivery_service.download_fallback_package(
+                        self.candidate, progress_callback=on_progress
+                    )
+                    self.status_signal.emit(t("update_dialog.status_verifying"))
+                    self.update_manager.install_update_package(full_pkg)
+                else:
+                    raise
 
+            self.delivery_service.clear_pending_update_marker()
             self.status_signal.emit(t("update_dialog.status_success"))
             self.finished_signal.emit(
                 True,
@@ -120,6 +144,20 @@ class UpdateDialog(QDialog):
         super().showEvent(event)  # type: ignore[arg-type]
         ensure_window_fits_screen(self, margin_bottom=20)
 
+    def _unsubscribe_i18n(self) -> None:
+        try:
+            get_i18n().unsubscribe(self.retranslate_ui)
+        except Exception:
+            pass
+
+    def done(self, result: int) -> None:
+        self._unsubscribe_i18n()
+        super().done(result)
+
+    def closeEvent(self, event: object) -> None:
+        self._unsubscribe_i18n()
+        super().closeEvent(event)  # type: ignore[arg-type]
+
     @staticmethod
     def _palette(is_dark: bool) -> dict[str, str]:
         """Theme-aware colors: every background is paired with an explicit text color."""
@@ -135,6 +173,16 @@ class UpdateDialog(QDialog):
             "edit_bg": "#FFFFFF", "ok": "#15803D", "err": "#B91C1C",
         }
 
+    def _format_meta_info_text(self) -> str:
+        size_mb = format_number(self.candidate.package_size / (1024 * 1024), decimals=2)
+        if getattr(self.candidate, "is_delta", False):
+            return t(
+                "update_dialog.meta_info_delta",
+                size_mb=size_mb,
+                changed=int(getattr(self.candidate, "changed_files", 0) or 0),
+            )
+        return t("update_dialog.meta_info", size_mb=size_mb)
+
     def _init_ui(self) -> None:
         theme_mgr = get_theme_manager()
         self.setWindowIcon(theme_mgr.get_styled_icon("refresh"))
@@ -143,7 +191,6 @@ class UpdateDialog(QDialog):
         layout = QVBoxLayout(self)
         layout.setSpacing(12)
 
-        # Header card (child labels inherit explicit text color via QLabel selector)
         header_card = QFrame()
         header_card.setObjectName("update_header_card")
         header_card.setStyleSheet(
@@ -175,16 +222,12 @@ class UpdateDialog(QDialog):
         self.version_info.setTextFormat(Qt.TextFormat.RichText)
         card_layout.addWidget(self.version_info)
 
-        size_mb = self.candidate.package_size / (1024 * 1024)
-        self.meta_info = QLabel(
-            t("update_dialog.meta_info", size_mb=format_number(size_mb, decimals=2))
-        )
+        self.meta_info = QLabel(self._format_meta_info_text())
         self.meta_info.setStyleSheet(f"color: {c['muted']}; font-size: 11px;")
         card_layout.addWidget(self.meta_info)
 
         layout.addWidget(header_card)
 
-        # Notes section
         self.notes_lbl = QLabel(t("update_dialog.notes_label"))
         self.notes_lbl.setStyleSheet(f"font-weight: bold; color: {c['text']};")
         layout.addWidget(self.notes_lbl)
@@ -198,7 +241,6 @@ class UpdateDialog(QDialog):
         )
         layout.addWidget(self.notes_edit)
 
-        # Progress bar (hidden initially)
         self.progress_bar = QProgressBar()
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
@@ -206,12 +248,10 @@ class UpdateDialog(QDialog):
         self.progress_bar.setVisible(False)
         layout.addWidget(self.progress_bar)
 
-        # Status text
         self.status_lbl = QLabel(t("update_dialog.status_ready_lan"))
         self.status_lbl.setStyleSheet(f"color: {c['muted']}; font-style: italic;")
         layout.addWidget(self.status_lbl)
 
-        # Action buttons
         btn_layout = QHBoxLayout()
         btn_layout.addStretch()
 
@@ -244,10 +284,7 @@ class UpdateDialog(QDialog):
                 new_version=self.candidate.version,
             )
         )
-        size_mb = self.candidate.package_size / (1024 * 1024)
-        self.meta_info.setText(
-            t("update_dialog.meta_info", size_mb=format_number(size_mb, decimals=2))
-        )
+        self.meta_info.setText(self._format_meta_info_text())
         self.notes_lbl.setText(t("update_dialog.notes_label"))
         if not self.candidate.release_notes:
             self.notes_edit.setPlainText(t("update_dialog.no_notes"))
@@ -260,6 +297,24 @@ class UpdateDialog(QDialog):
             self.btn_action.setText(t("update_dialog.btn_update_now"))
             if not self.progress_bar.isVisible():
                 self.status_lbl.setText(t("update_dialog.status_ready_lan"))
+
+    def reject(self) -> None:
+        """If user postpones an available delta update, pre-cache it for next startup promotion."""
+        if (
+            self._state == "idle"
+            and getattr(self.candidate, "is_delta", False)
+            and "PYTEST_CURRENT_TEST" not in os.environ
+            and "pytest" not in sys.modules
+        ):
+            def _bg_cache_delta() -> None:
+                try:
+                    cached = self.delivery_service.download_package(self.candidate)
+                    self.delivery_service.write_pending_update_marker(self.candidate, cached)
+                except Exception as exc:
+                    logger.debug("Background delta pre-cache skipped: %s", exc)
+
+            threading.Thread(target=_bg_cache_delta, daemon=True).start()
+        super().reject()
 
     def _start_update(self) -> None:
         """Start downloading and updating."""
@@ -316,20 +371,46 @@ class UpdateDialog(QDialog):
             self.btn_action.clicked.connect(self._start_update)
 
     def _restart_app(self) -> None:
-        """Trigger application restart via SSBOM_Launcher."""
+        """Trigger deterministic process handoff via SSBOM_Launcher --wait-for-pid (Rule 5)."""
         logger.info("Restarting SSBOM application after update...")
         install_root = self.update_manager.install_root
+        try:
+            self.update_manager.clean_staging_cache()
+        except Exception:
+            pass
 
-        # Check for SSBOM_Launcher.exe or SSBOM_Launcher.bat
+        wait_args = ["--wait-for-pid", str(os.getpid())]
         launcher_exe = install_root / "SSBOM_Launcher.exe"
         launcher_bat = install_root / "SSBOM_Launcher.bat"
         launcher_py = install_root / "SSBOM_Launcher.py"
 
         if launcher_exe.is_file():
-            subprocess.Popen([str(launcher_exe)], cwd=str(install_root))
+            subprocess.Popen([str(launcher_exe)] + wait_args, cwd=str(install_root))
         elif launcher_bat.is_file():
-            subprocess.Popen(["cmd.exe", "/c", str(launcher_bat)], cwd=str(install_root))
+            subprocess.Popen(["cmd.exe", "/c", str(launcher_bat)] + wait_args, cwd=str(install_root))
         elif launcher_py.is_file():
-            subprocess.Popen([sys.executable, str(launcher_py)], cwd=str(install_root))
+            subprocess.Popen([sys.executable, str(launcher_py)] + wait_args, cwd=str(install_root))
 
-        sys.exit(0)
+        parent_win = self.parentWidget()
+        try:
+            self.close()
+        except Exception:
+            pass
+        if parent_win is not None:
+            try:
+                parent_win.close()
+            except Exception:
+                pass
+
+        for stream in (sys.stdout, sys.stderr):
+            try:
+                if stream is not None:
+                    stream.flush()
+            except Exception:
+                pass
+
+        if "PYTEST_CURRENT_TEST" not in os.environ and "pytest" not in sys.modules:
+            os._exit(0)
+        app = QApplication.instance()
+        if app is not None:
+            app.quit()

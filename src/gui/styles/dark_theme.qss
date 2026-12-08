@@ -304,6 +304,16 @@ QDateEdit::drop-down:hover, QTimeEdit::drop-down:hover, QDateTimeEdit::drop-down
     background-color: #243044;
 }
 
+QDateEdit::down-arrow, QTimeEdit::down-arrow, QDateTimeEdit::down-arrow {
+    image: url("src/gui/assets/icons/chevron-down-dark.svg");
+    width: 12px;
+    height: 12px;
+}
+
+QDateEdit::down-arrow:disabled, QTimeEdit::down-arrow:disabled, QDateTimeEdit::down-arrow:disabled {
+    image: url("src/gui/assets/icons/chevron-down-disabled.svg");
+}
+
 QSpinBox::up-button, QDoubleSpinBox::up-button,
 QSpinBox::down-button, QDoubleSpinBox::down-button {
     background-color: #1A2436;
@@ -398,6 +408,23 @@ QComboBox::drop-down {
     subcontrol-position: top right;
     width: 20px;
     border-left: 1px solid #2A374A;
+    background-color: #1A2436;
+    border-top-right-radius: 3px;
+    border-bottom-right-radius: 3px;
+}
+
+QComboBox::drop-down:hover {
+    background-color: #243044;
+}
+
+QComboBox::down-arrow {
+    image: url("src/gui/assets/icons/chevron-down-dark.svg");
+    width: 12px;
+    height: 12px;
+}
+
+QComboBox::down-arrow:disabled {
+    image: url("src/gui/assets/icons/chevron-down-disabled.svg");
 }
 
 QComboBox QAbstractItemView {

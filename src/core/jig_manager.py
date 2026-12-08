@@ -222,11 +222,11 @@ class JIGManager:
             matched_sheet = self.find_matching_sheet_name(src_wb.sheetnames, series_name)
             if not matched_sheet:
                 logger.warning("Series sheet '%s' not found in master catalog.", series_name)
-                src_wb.close()
                 return False
 
             ws_src = src_wb[matched_sheet]
-            dest_wb = openpyxl.load_workbook(dest_path)
+            dest_keep_vba = dest_path.suffix.lower() in (".xlsm", ".xltm")
+            dest_wb = openpyxl.load_workbook(dest_path, keep_vba=dest_keep_vba)
 
             if "List JIG" not in dest_wb.sheetnames:
                 ws_dest = dest_wb.create_sheet("List JIG")
@@ -290,23 +290,22 @@ class JIGManager:
                     if src_col_dim.width:
                         ws_dest.column_dimensions[col_letter].width = src_col_dim.width
 
-            src_wb.close()
             dest_wb.save(dest_path)
-            dest_wb.close()
             return True
         except Exception as exc:
             logger.error("Error populating JIG sheet: %s", exc)
-            if src_wb:
+            return False
+        finally:
+            if src_wb is not None:
                 try:
                     src_wb.close()
                 except Exception:
                     pass
-            if dest_wb:
+            if dest_wb is not None:
                 try:
                     dest_wb.close()
                 except Exception:
                     pass
-            return False
 
     def clear_jig_sheet(self, target_workbook_path: str | Path) -> bool:
         """Clear contents and unmerge cells in A3:H50 of Sheet 'List JIG'."""
@@ -314,10 +313,11 @@ class JIGManager:
         if not dest_path.exists():
             return False
 
+        wb = None
         try:
-            wb = openpyxl.load_workbook(dest_path)
+            keep_vba = dest_path.suffix.lower() in (".xlsm", ".xltm")
+            wb = openpyxl.load_workbook(dest_path, keep_vba=keep_vba)
             if "List JIG" not in wb.sheetnames:
-                wb.close()
                 return False
 
             ws = wb["List JIG"]
@@ -339,11 +339,16 @@ class JIGManager:
                     ws.cell(row=r, column=c).value = None
 
             wb.save(dest_path)
-            wb.close()
             return True
         except Exception as exc:
             logger.error("Failed to clear JIG sheet: %s", exc)
             return False
+        finally:
+            if wb is not None:
+                try:
+                    wb.close()
+                except Exception:
+                    pass
 
     def write_4m_assessment(
         self,
@@ -364,8 +369,10 @@ class JIGManager:
             logger.error("Target workbook does not exist: %s", dest_path)
             return False
 
+        wb = None
         try:
-            wb = openpyxl.load_workbook(dest_path)
+            keep_vba = dest_path.suffix.lower() in (".xlsm", ".xltm")
+            wb = openpyxl.load_workbook(dest_path, keep_vba=keep_vba)
             if "List JIG" not in wb.sheetnames:
                 ws = wb.create_sheet("List JIG")
             else:
@@ -391,11 +398,16 @@ class JIGManager:
                 ws["V41"] = "Chưa xác nhận KTSX"
 
             wb.save(dest_path)
-            wb.close()
             return True
         except Exception as exc:
             logger.error("Failed to write 4M assessment: %s", exc)
             return False
+        finally:
+            if wb is not None:
+                try:
+                    wb.close()
+                except Exception:
+                    pass
 
     def read_4m_assessment(
         self,
@@ -406,18 +418,16 @@ class JIGManager:
         if not dest_path.exists():
             return None
 
+        wb = None
         try:
             wb = openpyxl.load_workbook(dest_path, data_only=True)
             if "List JIG" not in wb.sheetnames:
-                wb.close()
                 return None
 
             ws = wb["List JIG"]
             v37_val = str(ws["V37"].value or "").strip()
             v40_val = str(ws["V40"].value or "").strip()
             v41_val = str(ws["V41"].value or "").strip()
-
-            wb.close()
 
             # Map V37 to presence
             if v37_val == Presence4M.YES.value:
@@ -470,6 +480,12 @@ class JIGManager:
         except Exception as exc:
             logger.error("Failed to read 4M assessment: %s", exc)
             return None
+        finally:
+            if wb is not None:
+                try:
+                    wb.close()
+                except Exception:
+                    pass
 
     def extract_master_path_from_sheet(
         self, workbook_path: str | Path
@@ -479,15 +495,20 @@ class JIGManager:
         if not p.exists():
             return None
 
+        wb = None
         try:
             wb = openpyxl.load_workbook(p, data_only=True)
             if "List JIG" not in wb.sheetnames:
-                wb.close()
                 return None
             val = wb["List JIG"]["V24"].value
-            wb.close()
             if val and str(val).strip():
                 return Path(str(val).strip())
             return None
         except Exception:
             return None
+        finally:
+            if wb is not None:
+                try:
+                    wb.close()
+                except Exception:
+                    pass

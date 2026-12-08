@@ -16,11 +16,12 @@ import sys
 from pathlib import Path
 from typing import Any, Optional
 
-from PyQt6.QtCore import QObject, QThread, Qt, QTimer, pyqtSignal, pyqtSlot
-from PyQt6.QtGui import QAction, QFont
+from PyQt6.QtCore import QObject, QThread, Qt, QTimer, QUrl, pyqtSignal, pyqtSlot
+from PyQt6.QtGui import QAction, QDesktopServices, QFont
 from PyQt6.QtWidgets import (
     QApplication,
     QComboBox,
+    QDialog,
     QDockWidget,
     QLabel,
     QMainWindow,
@@ -34,7 +35,15 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from src.core.path_utils import get_app_base_dir, get_asset_path, safe_exists, safe_is_file
+from src.core.path_utils import (
+    get_app_base_dir,
+    get_asset_path,
+    is_incomplete_unc_path,
+    normalize_cross_factory_unc_path,
+    safe_exists,
+    safe_is_dir,
+    safe_is_file,
+)
 from src.gui.leader_view import LeaderWorkspaceView
 from src.gui.member_view import MemberWorkspaceView
 from src.gui.styles import (
@@ -165,6 +174,20 @@ class SSBOMMainWindow(QMainWindow):
                 except Exception:
                     pass
 
+        if hasattr(self, "leader_view") and self.leader_view is not None:
+            try:
+                self.leader_view.close()
+            except Exception:
+                pass
+        if hasattr(self, "theme_mgr") and self.theme_mgr is not None:
+            try:
+                self.theme_mgr.theme_changed.disconnect(self._on_theme_changed)
+            except Exception:
+                pass
+        try:
+            get_i18n().unsubscribe(self.retranslate_ui)
+        except Exception:
+            pass
         if hasattr(self, "log_handler") and self.log_handler in logging.getLogger().handlers:
             logging.getLogger().removeHandler(self.log_handler)
         super().closeEvent(event)
@@ -175,8 +198,9 @@ class SSBOMMainWindow(QMainWindow):
         config_path: Path | None = None,
     ) -> None:
         super().__init__()
+        self._explicit_base_dir = base_dir is not None
         self.base_dir = Path(base_dir) if base_dir else get_app_base_dir()
-        self.config_path = config_path
+        self.config_path = Path(config_path) if config_path is not None else None
         self._update_check_worker: SilentUpdateCheckWorker | None = None
         self._active_update_dialog: UpdateDialog | None = None
         self._periodic_update_timer: QTimer | None = None
@@ -224,6 +248,7 @@ class SSBOMMainWindow(QMainWindow):
             self._attach_update_log()
             QTimer.singleShot(1500, self._show_whats_new_once)
             QTimer.singleShot(2500, self._check_updates_silent)
+            QTimer.singleShot(8000, self._prune_old_updates_background)
 
             # Periodic background update check every 60 minutes
             self._periodic_update_timer = QTimer(self)
@@ -250,7 +275,12 @@ class SSBOMMainWindow(QMainWindow):
         self.tabs.setFont(QFont("Calibri", 10, QFont.Weight.Bold))
 
         # View 1: Leader Workspace
-        self.leader_view = LeaderWorkspaceView(parent=self, base_dir=self.base_dir)
+        self.leader_view = LeaderWorkspaceView(
+            parent=self,
+            base_dir=self.base_dir if self._explicit_base_dir else None,
+            config_path=self.config_path,
+            app_install_dir=self.base_dir,
+        )
         self.tabs.addTab(self.leader_view, self.theme_mgr.get_styled_icon("users"), t("app.tab.leader"))
 
         # View 2: Member Workspace
@@ -309,6 +339,20 @@ class SSBOMMainWindow(QMainWindow):
         self.action_bom_update.triggered.connect(lambda: self.open_bom_update_dialog())
         self.file_menu.addAction(self.action_bom_update)
 
+        self.action_quick_view_cttt = QAction(t("app.action.quick_view_cttt"), self)
+        self.action_quick_view_cttt.setIcon(self.theme_mgr.get_styled_icon("search"))
+        self.action_quick_view_cttt.setShortcut("Ctrl+Shift+V")
+        self.action_quick_view_cttt.setToolTip(t("app.action.quick_view_cttt_tooltip"))
+        self.action_quick_view_cttt.triggered.connect(lambda: self.open_cttt_total_quick_view_dialog())
+        self.file_menu.addAction(self.action_quick_view_cttt)
+
+        self.action_rev_list_compare = QAction(t("app.action.rev_list_compare"), self)
+        self.action_rev_list_compare.setIcon(self.theme_mgr.get_styled_icon("check-circle"))
+        self.action_rev_list_compare.setShortcut("Ctrl+Shift+R")
+        self.action_rev_list_compare.setToolTip(t("app.action.rev_list_compare_tooltip"))
+        self.action_rev_list_compare.triggered.connect(lambda: self.open_rev_list_compare_dialog())
+        self.file_menu.addAction(self.action_rev_list_compare)
+
         self.action_theme = QAction(t("app.action.toggle_theme"), self)
         self.action_theme.setShortcut("Ctrl+T")
         self.action_theme.triggered.connect(self._toggle_theme)
@@ -354,8 +398,16 @@ class SSBOMMainWindow(QMainWindow):
             self.lang_menu.addAction(act)
             self.lang_actions[code] = act
 
-        # Menu: Trợ giúp (Help)
+        # Menu: Help
         self.help_menu = menu_bar.addMenu(t("app.menu.help"))
+        self.action_user_guide = QAction(t("app.action.user_guide"), self)
+        self.action_user_guide.setIcon(self.theme_mgr.get_styled_icon("info"))
+        self.action_user_guide.setShortcut("F1")
+        self.action_user_guide.setToolTip(t("app.action.user_guide_tooltip"))
+        self.action_user_guide.triggered.connect(self._open_user_guide)
+        self.help_menu.addAction(self.action_user_guide)
+        self.help_menu.addSeparator()
+
         self.action_check_updates = QAction(t("app.action.check_updates"), self)
         self.action_check_updates.setIcon(self.theme_mgr.get_styled_icon("refresh"))
         self.action_check_updates.triggered.connect(lambda: self.check_for_updates(interactive=True))
@@ -388,6 +440,8 @@ class SSBOMMainWindow(QMainWindow):
         self.toolbar.addAction(self.action_bom_filter)
         self.toolbar.addAction(self.action_standalone_filter)
         self.toolbar.addAction(self.action_bom_update)
+        self.toolbar.addAction(self.action_quick_view_cttt)
+        self.toolbar.addAction(self.action_rev_list_compare)
         self.toolbar.addSeparator()
         self.toolbar.addAction(self.action_goto_leader)
         self.toolbar.addAction(self.action_goto_member)
@@ -447,13 +501,13 @@ class SSBOMMainWindow(QMainWindow):
         self.lbl_author.setStyleSheet("font-weight: bold; margin-right: 16px;")
         self.status_bar.addPermanentWidget(self.lbl_author)
 
-        # Connection indicators
+        # Source mode indicators (neutral static labels — do NOT block startup probing TC/SAP)
         self.lbl_tc_indicator = QLabel(t("app.status.tc_connected"))
-        self.lbl_tc_indicator.setStyleSheet("color: #10B981; font-weight: bold; margin-right: 10px;")
+        self.lbl_tc_indicator.setStyleSheet("color: #64748B; font-weight: 600; margin-right: 10px;")
         self.status_bar.addPermanentWidget(self.lbl_tc_indicator)
 
         self.lbl_sap_indicator = QLabel(t("app.status.sap_ready"))
-        self.lbl_sap_indicator.setStyleSheet("color: #10B981; font-weight: bold; margin-right: 10px;")
+        self.lbl_sap_indicator.setStyleSheet("color: #64748B; font-weight: 600; margin-right: 10px;")
         self.status_bar.addPermanentWidget(self.lbl_sap_indicator)
 
         try:
@@ -499,6 +553,10 @@ class SSBOMMainWindow(QMainWindow):
         self.action_standalone_filter.setToolTip(t("app.action.standalone_filter_tooltip"))
         self.action_bom_update.setText(t("app.action.bom_update"))
         self.action_bom_update.setToolTip(t("app.action.bom_update_tooltip"))
+        self.action_quick_view_cttt.setText(t("app.action.quick_view_cttt"))
+        self.action_quick_view_cttt.setToolTip(t("app.action.quick_view_cttt_tooltip"))
+        self.action_rev_list_compare.setText(t("app.action.rev_list_compare"))
+        self.action_rev_list_compare.setToolTip(t("app.action.rev_list_compare_tooltip"))
         self._update_theme_action(self.theme_mgr.current_theme)
         self.action_toggle_log.setText(t("app.action.toggle_log"))
         self.action_toggle_log.setToolTip(t("app.action.toggle_log_tooltip"))
@@ -522,6 +580,9 @@ class SSBOMMainWindow(QMainWindow):
                 self.lang_combo.blockSignals(False)
 
         self.help_menu.setTitle(t("app.menu.help"))
+        if hasattr(self, "action_user_guide"):
+            self.action_user_guide.setText(t("app.action.user_guide"))
+            self.action_user_guide.setToolTip(t("app.action.user_guide_tooltip"))
         self.action_check_updates.setText(t("app.action.check_updates"))
         self.action_open_logs.setText(t("app.action.open_logs"))
         self.action_open_logs.setToolTip(t("app.action.open_logs_tooltip"))
@@ -587,10 +648,38 @@ class SSBOMMainWindow(QMainWindow):
             self.tabs.setCurrentIndex(tab_index)
 
     def open_settings_dialog(self) -> None:
-        """Display configuration dialog."""
+        """Display configuration dialog and sync updated paths.base_dir back to LeaderWorkspaceView."""
         from src.gui.settings_dialog import SettingsDialog
-        dlg = SettingsDialog(parent=self, config_path=self.config_path)
-        dlg.exec()
+        eff_config_path = self.config_path
+        if (
+            eff_config_path is None
+            and hasattr(self, "leader_view")
+            and hasattr(self.leader_view, "step1_widget")
+            and hasattr(self.leader_view.step1_widget, "_get_settings_path")
+        ):
+            eff_config_path = self.leader_view.step1_widget._get_settings_path()
+
+        captured_cfg: list[dict[str, Any]] = []
+        dlg = SettingsDialog(parent=self, config_path=eff_config_path)
+        try:
+            dlg.settings_saved.connect(captured_cfg.append)
+            exec_res = dlg.exec()
+            saved_cfg: dict[str, Any] | None = None
+            if captured_cfg:
+                saved_cfg = captured_cfg[-1]
+            elif exec_res == QDialog.DialogCode.Accepted:
+                saved_cfg = dlg.get_settings()
+            if saved_cfg is not None:
+                paths_sec = saved_cfg.get("paths") or {}
+                new_base = str(paths_sec.get("base_dir") or "").strip()
+                if (
+                    new_base
+                    and hasattr(self, "leader_view")
+                    and hasattr(self.leader_view, "set_workspace_base_dir")
+                ):
+                    self.leader_view.set_workspace_base_dir(new_base, persist=False)
+        finally:
+            dlg.deleteLater()
 
     def open_bom_filter_dialog(self) -> None:
         """Display BOM filter rules configuration dialog."""
@@ -599,7 +688,10 @@ class SSBOMMainWindow(QMainWindow):
         if hasattr(self, "leader_view") and hasattr(self.leader_view, "state"):
             current_model = getattr(self.leader_view.state, "model_name", None)
         dlg = BOMFilterConfigDialog(initial_model=current_model, parent=self)
-        dlg.exec()
+        try:
+            dlg.exec()
+        finally:
+            dlg.deleteLater()
 
     def open_standalone_bom_filter_dialog(self) -> None:
         """Display standalone BOM filtering dialog for existing files."""
@@ -608,7 +700,10 @@ class SSBOMMainWindow(QMainWindow):
         if hasattr(self, "leader_view") and hasattr(self.leader_view, "state"):
             current_model = getattr(self.leader_view.state, "model_name", None)
         dlg = StandaloneBOMFilterDialog(initial_model=current_model, parent=self)
-        dlg.exec()
+        try:
+            dlg.exec()
+        finally:
+            dlg.deleteLater()
 
     def open_bom_update_dialog(
         self,
@@ -618,10 +713,174 @@ class SSBOMMainWindow(QMainWindow):
         """Display standalone BOM update dialog for new PLM & R3 files (legacy VBA Buttons 7 & 8)."""
         from src.gui.bom_update_dialog import BOMUpdateDialog
 
+        if initial_dir is None and initial_bom_file is not None:
+            initial_dir = Path(initial_bom_file).parent
+        if (
+            initial_dir is None
+            and hasattr(self, "tabs")
+            and self.tabs.currentIndex() == 1
+            and hasattr(self, "member_view")
+        ):
+            m_dir = getattr(self.member_view, "current_machine_dir", None)
+            if m_dir and not is_incomplete_unc_path(m_dir) and safe_is_dir(m_dir):
+                initial_dir = Path(m_dir)
         if initial_dir is None and hasattr(self, "leader_view"):
-            initial_dir = getattr(self.leader_view, "current_machine_dir", None)
+            lv = self.leader_view
+            state = getattr(lv, "state", None)
+            step4 = getattr(lv, "step4_widget", None)
+            active_code = ""
+            if step4 is not None and hasattr(step4, "combo_active_machine"):
+                active_code = step4.combo_active_machine.currentText().strip().upper()
+            candidates: list[Path] = []
+            if state is not None:
+                if active_code:
+                    for m in getattr(state, "machines", []):
+                        if (
+                            not getattr(m, "is_excluded", False)
+                            and getattr(m, "machine_code", "").strip().upper() == active_code
+                            and getattr(m, "folder_path", None)
+                        ):
+                            candidates.append(Path(m.folder_path))
+                last_bom = getattr(state, "last_bom_file", None)
+                if last_bom:
+                    candidates.append(Path(last_bom).parent)
+                for m in getattr(state, "machines", []):
+                    if not getattr(m, "is_excluded", False) and getattr(m, "folder_path", None):
+                        candidates.append(Path(m.folder_path))
+                if getattr(state, "base_dir", None):
+                    candidates.append(Path(state.base_dir))
+            if hasattr(lv, "_get_workspace_root"):
+                try:
+                    ws_root = lv._get_workspace_root()
+                    if ws_root is not None:
+                        candidates.append(Path(ws_root))
+                except Exception:
+                    pass
+            for cand in candidates:
+                if not is_incomplete_unc_path(cand) and safe_is_dir(cand):
+                    initial_dir = cand
+                    break
+            if initial_dir is None and state is not None and getattr(state, "base_dir", None):
+                if not is_incomplete_unc_path(state.base_dir):
+                    initial_dir = Path(state.base_dir)
         dlg = BOMUpdateDialog(parent=self, initial_dir=initial_dir, initial_bom_file=initial_bom_file)
-        dlg.exec()
+        try:
+            dlg.exec()
+        finally:
+            dlg.deleteLater()
+
+    def _collect_bom_dialog_context(
+        self,
+        initial_bom_file: Optional[Path] = None,
+    ) -> tuple[Optional[Path], dict[str, Path], str | None]:
+        """Resolve active BOM path, machine->BOM map, and active machine code across workspaces."""
+        machine_bom_map: dict[str, Path] = {}
+        active_machine: str | None = None
+        if hasattr(self, "leader_view") and hasattr(self.leader_view, "step4_widget"):
+            step4 = self.leader_view.step4_widget
+            for code, card in getattr(step4, "_kanban_cards_by_code", {}).items():
+                if card.status.bom_file and card.status.bom_file.exists():
+                    machine_bom_map[code] = card.status.bom_file
+            if hasattr(step4, "combo_active_machine"):
+                active_machine = step4.combo_active_machine.currentText().strip() or None
+            if initial_bom_file is None:
+                last_bom = getattr(self.leader_view.state, "last_bom_file", None)
+                if last_bom and Path(last_bom).exists():
+                    initial_bom_file = Path(last_bom)
+        if initial_bom_file is None and hasattr(self, "member_view"):
+            m_dir = getattr(self.member_view, "current_machine_dir", None)
+            m_code = getattr(self.member_view, "machine_code", "")
+            if m_dir and m_code:
+                for ext in (".xlsm", ".xlsx"):
+                    cand = Path(m_dir) / f"BOM_{m_code}{ext}"
+                    if safe_is_file(cand):
+                        initial_bom_file = cand
+                        break
+        return initial_bom_file, machine_bom_map, active_machine
+
+    def open_cttt_total_quick_view_dialog(
+        self,
+        initial_bom_file: Optional[Path] = None,
+    ) -> None:
+        """Display read-only CTTT_Total Quick-View & Member Over/Under-Entry Inspector."""
+        from src.gui.cttt_total_quick_view_dialog import CtttTotalQuickViewDialog
+
+        bom_file, machine_bom_map, active_machine = self._collect_bom_dialog_context(initial_bom_file)
+        dlg = CtttTotalQuickViewDialog(
+            bom_path=bom_file,
+            machine_bom_map=machine_bom_map,
+            initial_machine=active_machine,
+            parent=self,
+        )
+        try:
+            dlg.exec()
+        finally:
+            dlg.deleteLater()
+
+    def open_rev_list_compare_dialog(
+        self,
+        initial_bom_file: Optional[Path] = None,
+        initial_rev_list_file: Optional[Path] = None,
+    ) -> None:
+        """Display Design Rev List importer, R3 RevLev comparator, and Rev_List sheet injector."""
+        from src.gui.rev_list_compare_dialog import RevListCompareDialog
+
+        bom_file, machine_bom_map, active_machine = self._collect_bom_dialog_context(initial_bom_file)
+        dlg = RevListCompareDialog(
+            bom_path=bom_file,
+            rev_list_path=initial_rev_list_file,
+            machine_bom_map=machine_bom_map,
+            initial_machine=active_machine,
+            parent=self,
+        )
+        try:
+            dlg.exec()
+        finally:
+            dlg.deleteLater()
+
+    def _open_user_guide(self) -> None:
+        """Open standalone interactive HTML user guide in the active UI language."""
+        candidates: list[Path] = []
+        if getattr(sys, "frozen", False):
+            if hasattr(sys, "_MEIPASS"):
+                candidates.append(Path(getattr(sys, "_MEIPASS")) / "docs" / "HUONG_DAN_SU_DUNG.html")
+            exe_dir = Path(sys.executable).resolve().parent
+            candidates.append(exe_dir / "_internal" / "docs" / "HUONG_DAN_SU_DUNG.html")
+            candidates.append(exe_dir / "docs" / "HUONG_DAN_SU_DUNG.html")
+        candidates.append(self.base_dir / "docs" / "HUONG_DAN_SU_DUNG.html")
+        candidates.append(get_app_base_dir() / "docs" / "HUONG_DAN_SU_DUNG.html")
+        lan_guide = normalize_cross_factory_unc_path(
+            r"\\fstvn01.kdtvn.local\Data\00_KDTVN Common(KDTVN共通)\⑤Production Engineering(製造技術)"
+            r"\Hang muc can luu\Vinh\Pm_sosanhBOM\HUONG_DAN_SU_DUNG.html"
+        )
+        if lan_guide:
+            candidates.append(Path(lan_guide))
+
+        guide_path: Path | None = None
+        for cand in candidates:
+            if safe_is_file(cand):
+                guide_path = cand
+                break
+
+        if guide_path is None:
+            QMessageBox.information(
+                self,
+                t("app.msg.user_guide_not_found_title"),
+                t("app.msg.user_guide_not_found_body", path=self.base_dir / "docs" / "HUONG_DAN_SU_DUNG.html"),
+            )
+            return
+
+        lang = get_i18n().current_language
+        url = QUrl.fromLocalFile(str(guide_path))
+        if lang in ("vi", "ja", "zh"):
+            url.setFragment(lang)
+        if not QDesktopServices.openUrl(url):
+            try:
+                import os
+
+                os.startfile(str(guide_path))  # type: ignore[attr-defined]
+            except Exception as exc:
+                logger.warning("Failed to open user guide %s: %s", guide_path, exc)
 
     def _open_logs_folder(self) -> None:
         """Open diagnostic crash logs directory."""
@@ -689,6 +948,10 @@ class SSBOMMainWindow(QMainWindow):
             self.action_standalone_filter.setIcon(self.theme_mgr.get_styled_icon("filter"))
         if hasattr(self, "action_bom_update"):
             self.action_bom_update.setIcon(self.theme_mgr.get_styled_icon("refresh"))
+        if hasattr(self, "action_quick_view_cttt"):
+            self.action_quick_view_cttt.setIcon(self.theme_mgr.get_styled_icon("search"))
+        if hasattr(self, "action_rev_list_compare"):
+            self.action_rev_list_compare.setIcon(self.theme_mgr.get_styled_icon("check-circle"))
         if hasattr(self, "action_open_logs"):
             self.action_open_logs.setIcon(self.theme_mgr.get_styled_icon("folder"))
         if hasattr(self, "action_goto_leader"):
@@ -699,6 +962,8 @@ class SSBOMMainWindow(QMainWindow):
             self.action_settings.setIcon(self.theme_mgr.get_styled_icon("settings"))
         if hasattr(self, "action_toggle_log"):
             self.action_toggle_log.setIcon(self.theme_mgr.get_styled_icon("clipboard"))
+        if hasattr(self, "action_user_guide"):
+            self.action_user_guide.setIcon(self.theme_mgr.get_styled_icon("info"))
         if hasattr(self, "action_check_updates"):
             self.action_check_updates.setIcon(self.theme_mgr.get_styled_icon("refresh"))
         if hasattr(self, "action_send_error_log"):
@@ -810,6 +1075,13 @@ class SSBOMMainWindow(QMainWindow):
             logger.debug("Failed to display update dialog: %s", exc)
         finally:
             self._active_update_dialog = None
+
+    def _prune_old_updates_background(self) -> None:
+        """Run deferred cleanup of obsolete apps/downloads/backups after startup (Rule 4)."""
+        try:
+            AppUpdateManager(install_root=self.base_dir).prune_old_versions_async()
+        except Exception as exc:
+            logger.debug("Post-startup update prune skipped: %s", exc)
 
     def _on_silent_worker_finished(self, worker: Any) -> None:
         """Slot invoked when silent update worker finishes to clear reference cleanly."""

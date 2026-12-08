@@ -36,7 +36,11 @@ def _plain_text(fragment: str) -> str:
     return re.sub(r"\s+", " ", text).strip().lower()
 
 
-def convert_md_to_html(md_path: Path, img_cache: dict[str, str], lang: str) -> str:
+def convert_md_to_html(
+    md_path: Path,
+    img_cache: dict[str, str] | None,
+    lang: str,
+) -> tuple[str, str]:
     """Render markdown to HTML with working, language-unique internal anchors."""
     if not md_path.exists():
         return f"<p>Error: {md_path.name} not found.</p>"
@@ -104,17 +108,33 @@ def main() -> None:
     zh_md = doc_dir / "HUONG_DAN_SU_DUNG_ZH.md"
     html_file = doc_dir / "HUONG_DAN_SU_DUNG.html"
 
-    # Pre-cache all images into base64
     img_dir = doc_dir / "images"
-    img_cache: dict[str, str] = {}
-    if img_dir.exists():
-        for p in sorted(img_dir.glob("*.png")):
-            img_cache[p.name] = image_to_base64(p)
-    print(f"[+] Cached {len(img_cache)} images as Base64 data URIs.")
+    html_vi, nav_vi = convert_md_to_html(vi_md, None, "vi")
+    html_ja, nav_ja = convert_md_to_html(ja_md, None, "ja")
+    html_zh, nav_zh = convert_md_to_html(zh_md, None, "zh")
 
-    html_vi, nav_vi = convert_md_to_html(vi_md, img_cache, "vi")
-    html_ja, nav_ja = convert_md_to_html(ja_md, img_cache, "ja")
-    html_zh, nav_zh = convert_md_to_html(zh_md, img_cache, "zh")
+    # Embed strictly the screenshots referenced by at least one language guide
+    referenced_imgs = set(re.findall(r'data-img="([^"]+)"', html_vi + html_ja + html_zh))
+    img_cache: dict[str, str] = {}
+    missing_imgs: list[str] = []
+    for name in sorted(referenced_imgs):
+        p = img_dir / name
+        if p.is_file():
+            img_cache[name] = image_to_base64(p)
+        else:
+            missing_imgs.append(name)
+
+    disk_imgs = {p.name for p in img_dir.glob("*.png")} if img_dir.exists() else set()
+    unused_imgs = sorted(disk_imgs - referenced_imgs)
+    print(f"[+] Cached {len(img_cache)} referenced images as Base64 data URIs.")
+    print(
+        f"[check] referenced_images={len(referenced_imgs)} "
+        f"missing_images={len(missing_imgs)} unused_on_disk={len(unused_imgs)}"
+    )
+    if missing_imgs:
+        print(f"[WARN] Missing referenced images: {missing_imgs}")
+    if unused_imgs:
+        print(f"[INFO] Unused images on disk (excluded from HTML): {unused_imgs}")
 
     img_js = "{" + ",".join(f'{json.dumps(k)}:{json.dumps(v)}' for k, v in img_cache.items() if v) + "}"
 
@@ -583,14 +603,15 @@ def main() -> None:
             window.addEventListener('scroll', onScroll, {{ passive: true }});
             onScroll();
         }}
-        // Restore language preference (URL hash prefix wins, e.g. #ja-...)
+        // Restore language preference (URL query ?lang= or hash #vi/#ja/#zh wins)
         document.addEventListener('DOMContentLoaded', () => {{
-            const hashLang = (location.hash.match(/^#(vi|ja|zh)-/) || [])[1];
-            const savedLang = hashLang || localStorage.getItem('ssbom_guide_lang');
+            const queryLang = new URLSearchParams(location.search).get('lang');
+            const hashLang = (location.hash.match(/^#(vi|ja|zh)(?:-|$)/) || [])[1];
+            const savedLang = queryLang || hashLang || localStorage.getItem('ssbom_guide_lang');
             if (savedLang && ['vi', 'ja', 'zh'].includes(savedLang)) {{
                 switchLanguage(savedLang);
             }}
-            if (hashLang) {{
+            if (hashLang && location.hash.length > 3) {{
                 const el = document.getElementById(decodeURIComponent(location.hash.slice(1)));
                 if (el) el.scrollIntoView();
             }}

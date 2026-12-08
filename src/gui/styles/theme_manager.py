@@ -58,6 +58,14 @@ class ThemeManager(QObject):
 
         self._styles_dir = Path(__file__).resolve().parent
         self._icons_dir = self._styles_dir.parent / "assets" / "icons"
+        if not self._icons_dir.exists() and hasattr(sys, "_MEIPASS"):
+            meipass_icons = Path(getattr(sys, "_MEIPASS")) / "src" / "gui" / "assets" / "icons"
+            if meipass_icons.exists():
+                self._icons_dir = meipass_icons
+        if not self._styles_dir.exists() and hasattr(sys, "_MEIPASS"):
+            meipass_styles = Path(getattr(sys, "_MEIPASS")) / "src" / "gui" / "styles"
+            if meipass_styles.exists():
+                self._styles_dir = meipass_styles
 
         self._current_theme: str = "light"
         self._effective_theme: str = "light"
@@ -155,7 +163,11 @@ class ThemeManager(QObject):
         file_name = "dark_theme.qss" if target == "dark" else "light_theme.qss"
         qss_path = self._styles_dir / file_name
         if qss_path.exists():
-            return qss_path.read_text(encoding="utf-8")
+            qss = qss_path.read_text(encoding="utf-8")
+            icons_posix = self._icons_dir.resolve().as_posix()
+            qss = qss.replace('url("src/gui/assets/icons/', f'url("{icons_posix}/')
+            qss = qss.replace("url(src/gui/assets/icons/", f"url({icons_posix}/")
+            return qss
         logger.error(f"QSS stylesheet file not found: {qss_path}")
         return ""
 
@@ -274,7 +286,9 @@ class ThemeManager(QObject):
         app = QApplication.instance()
         if app is not None and isinstance(app, QApplication):
             self._sync_app_palette_and_scheme(app)
-            app.setStyleSheet(self.get_stylesheet(self._effective_theme))
+            qss = self.get_stylesheet(self._effective_theme)
+            if app.styleSheet() != qss:
+                app.setStyleSheet(qss)
 
     def get_icon_path(self, icon_name: str) -> Path:
         """Return Path to an SVG icon by base name."""
@@ -336,6 +350,11 @@ def get_theme_manager(
 ) -> ThemeManager:
     """Retrieve or create singleton ThemeManager instance."""
     global _global_theme_manager
+    if _global_theme_manager is not None:
+        try:
+            _ = _global_theme_manager.objectName()
+        except RuntimeError:
+            _global_theme_manager = None
     if _global_theme_manager is None:
         _global_theme_manager = ThemeManager(config_path=config_path, apply_stylesheet=apply_stylesheet)
     elif config_path is not None and _global_theme_manager._config_path != Path(config_path):

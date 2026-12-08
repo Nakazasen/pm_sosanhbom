@@ -162,3 +162,89 @@ class TestF24ConsolidatedReport:
 
         assert out_file.exists()
         assert out_file.stat().st_size > 5000
+
+    def test_f24_cttt_total_eleven_columns_plm_comparison_and_col_k_autofilter(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        """Test 6: Sheet CTTT_Total writes 11 columns (A..K), compares active PLM (ignoring PLM_old), and filters to Col K."""
+        plm_wb_path = tmp_path / "PLM_MultiSheet.xlsx"
+        wb_plm = openpyxl.Workbook()
+        ws_old = wb_plm.active
+        ws_old.title = "PLM_old"
+        ws_old.append(["Level", "Item Type", "Item Id", "Has Children", "Quantity", "Revision"])
+        ws_old.append([1, "Part", "302FP02010", "False", 99.0, "A"])  # Stale PLM_old must be ignored!
+        ws_act = wb_plm.create_sheet("PLM")
+        ws_act.append(["Level", "Item Type", "Item Id", "Has Children", "Quantity", "Revision"])
+        ws_act.append([1, "Part", "302FP02010", "False", 2.0, "A"])
+        ws_act.append([1, "Part", "302FP02010", "False", 3.0, "A"])  # Active sum = 5.0
+        ws_act.append([1, "Part", "302FP04010", "False", 1.0, "A"])  # Active sum = 1.0 (mismatch vs CTTT=4.0)
+        wb_plm.save(plm_wb_path)
+        wb_plm.close()
+
+        cttt_data = [
+            {"SUB": "LSU", "TRANG CTTT": "01", "MÃ LINH KIỆN": "302FP02010", "TÊN LINH KIỆN": "SCREW", "SỐ LƯỢNG": 2.0, "PHỤ TRÁCH": "Hai"},
+            {"SUB": "FUSER", "TRANG CTTT": "02", "MÃ LINH KIỆN": "302FP02010", "TÊN LINH KIỆN": "SCREW", "SỐ LƯỢNG": 3.0, "PHỤ TRÁCH": "Son"},
+            {"SUB": "LSU", "TRANG CTTT": "03", "MÃ LINH KIỆN": "302FP04010", "TÊN LINH KIỆN": "HEATER", "SỐ LƯỢNG": 4.0, "PHỤ TRÁCH": "Duy"},
+            {"SUB": "ISU", "TRANG CTTT": "04", "MÃ LINH KIỆN": "302FP09090", "TÊN LINH KIỆN": "CLIP", "SỐ LƯỢNG": 2.0, "PHỤ TRÁCH": "Nam"},
+        ]
+        r3_data = [
+            {"part_code": "302FP02010", "quantity": 5.0, "revision": "A"},
+            {"part_code": "302FP04010", "quantity": 4.0, "revision": "A"},  # R3 OK, PLM NG!
+            {"part_code": "302FP09090", "quantity": 2.0, "revision": "A"},  # R3 OK, PLM #N/A!
+        ]
+
+        out_file = tmp_path / "BOM_Test_10Col.xlsx"
+        ExcelReportGenerator().generate_report(
+            output_path=out_file,
+            cttt_data=cttt_data,
+            plm_data=plm_wb_path,
+            r3_data=r3_data,
+            model_name="Virgo",
+        )
+
+        wb = openpyxl.load_workbook(out_file)
+        try:
+            ws = wb["CTTT_Total"]
+            headers = [ws.cell(row=1, column=c).value for c in range(1, 12)]
+            assert headers == [
+                "Row Labels",
+                "合計 / Số lượng",
+                "SL CTTT",
+                "Check",
+                "So Sánh SL R3",
+                "KQ SS R3",
+                "So sánh SL PLM",
+                "KQ SS PLM",
+                "Tên linh kiện",
+                "Phụ trách",
+                "Giải thích sai khác SL CTTT/R3/PLM",
+            ]
+            assert ws.auto_filter.ref == "C1:K4"
+
+            rows_by_code = {
+                ws.cell(row=r, column=1).value: [ws.cell(row=r, column=c).value for c in range(1, 12)]
+                for r in range(2, 5)
+            }
+            # 302FP02010: CTTT=5, R3=5(OK), PLM=5(OK, not 99 from PLM_old!) -> Check='OK'
+            assert rows_by_code["302FP02010"][3] == "OK"
+            assert rows_by_code["302FP02010"][4] == 5.0
+            assert rows_by_code["302FP02010"][5] == "OK"
+            assert rows_by_code["302FP02010"][6] == 5.0
+            assert rows_by_code["302FP02010"][7] == "OK"
+            assert rows_by_code["302FP02010"][9] == "Hai, Son"
+
+            # 302FP04010: CTTT=4, R3=4(OK), PLM=1(NG) -> Check='NG'
+            assert rows_by_code["302FP04010"][3] == "NG"
+            assert rows_by_code["302FP04010"][5] == "OK"
+            assert rows_by_code["302FP04010"][6] == 1.0
+            assert rows_by_code["302FP04010"][7] == "NG"
+
+            # 302FP09090: CTTT=2, R3=2(OK), PLM='#N/A' -> Check='NG'
+            assert rows_by_code["302FP09090"][3] == "NG"
+            assert rows_by_code["302FP09090"][5] == "OK"
+            assert rows_by_code["302FP09090"][6] == "#N/A"
+            assert rows_by_code["302FP09090"][7] == "#N/A"
+            assert rows_by_code["302FP09090"][9] == "Nam"
+        finally:
+            wb.close()

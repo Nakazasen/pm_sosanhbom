@@ -1,41 +1,123 @@
-# Hướng dẫn sử dụng SSBOM Manager (v1.1.4)
+# Hướng dẫn sử dụng SSBOM Manager (v1.2.6)
 
-Tài liệu này mô tả phần mềm theo một lần chạy thật cho mã máy **110C3M3AK0** (Model Virgo). Ảnh chụp được lấy trực tiếp từ phần mềm trong lần chạy đó. Ảnh chụp trên v1.0.6 có thanh trạng thái ghi v1.0.6; thao tác nghiệp vụ của các bước này giữ nguyên ở v1.1.0 (từ v1.1.0 bổ sung chuyển đổi ngôn ngữ tức thì Tiếng Việt / 日本語 / 中文 cho toàn bộ giao diện).
+Tài liệu này mô tả toàn bộ chức năng của phần mềm **SSBOM Manager v1.2.6** qua một quy trình chạy thử đầy đủ trong môi trường cô lập (sandbox) bằng dữ liệu BOM sản xuất thực tế dòng máy **Leo** giai đoạn **DMT** (`T10C213NL1` – *LeoPRT* và `T10C2D3NL1` – *LeoMFP*), tuyệt đối không làm thay đổi dữ liệu gốc trên máy chủ LAN.
 
-Tài liệu có 3 ngôn ngữ (Tiếng Việt / 日本語 / 中文). Trong file HTML, dùng nút chuyển ngôn ngữ ở đầu trang và **menu bên trái** để nhảy tới từng mục.
+Tài liệu hỗ trợ 3 ngôn ngữ (**Tiếng Việt / 日本語 / 中文**). Trong phiên bản HTML, bạn có thể dùng nút chuyển ngôn ngữ ở đầu trang và **menu mục lục bên trái** để nhảy nhanh tới từng mục. Menu **Trợ giúp → Hướng dẫn sử dụng (F1)** trên phần mềm cũng tự động mở đúng phiên bản ngôn ngữ bạn đang sử dụng.
+
+## Điểm mới trong phiên bản v1.2.6 (và v1.2.5 / v1.2.4 / v1.2.3)
+
+### Bảng tra cứu nhanh: "Khi nào dùng tính năng nào?"
+
+| Khi bạn cần... | Mở ở đâu / Phím tắt | Xem chi tiết |
+|---|---|---|
+| **Xem nhanh sai khác SL `CTTT / R3 / PLM`, biết ai nhập thừa/thiếu và nhập & lưu giải thích Cột K ngay** | Thanh công cụ (`🔍 Xem Nhanh Sai Khác CTTT_Total`, **`Ctrl+Shift+V`**), Bước 4, thẻ Kanban, hoặc màn hình Thành viên | [Mục 4.14c](#414c-xem-nhanh-sai-khác-sl-cttt-r3-plm-truy-vết-thành-viên-sửalưu-cột-k-ctrlshiftv) |
+| **Xem & sửa quy tắc lọc `BolocBom` trực tiếp trên Cây BOM mẫu dùng chung LAN** | Thanh công cụ (**`Ctrl+B`**) / Bước 2 → chọn model có huy hiệu `🌳` → **`🌳 Xem / Sửa Trên Cây BOM...`** | [Mục 4.9](#49-cấu-hình-bộ-lọc-bom-plm-bolocbom) · [Mục 4.10](#410-xem-và-sửa-bộ-lọc-trực-quan-trực-tiếp-trên-cây-bom) |
+| **Nhập file Design Rev List (DMT/PMT), so sánh với `RevLev` của SAP R3 và nạp sheet `Rev_List`** | Thanh công cụ (`✅ Nhập & So Sánh Rev List`, **`Ctrl+Shift+R`**), Bước 4, hoặc màn hình Thành viên | [Mục 4.14d](#414d-nhập-so-sánh-design-rev-list-dmtpmt-với-r3-revlev-nạp-sheet-rev_list-ctrlshiftr) |
+| **Mở lại dự án đang làm dở từ ngày hôm trước hoặc từ thư mục container LAN** | Bước 1.1 (**`📂 Mở Dự Án Đang Làm Dở...`** hoặc banner tự nhận diện) | [Mục 4.1](#41-bước-1-lập-dự-án-và-phân-công) |
+| **Nhập liệu CTTT, MSI (35 Unit) và Nhãn LCP 7980 / 7990 phía thành viên** | Tab **`Thành Viên Công Đoạn`** | [Mục 4.12](#412-bước-3-phụ-trách-nhập-liệu-màn-hình-thành-viên-công-đoạn) |
+| **Gộp BOM Tổng (11 cột `A..K`), hoặc Hoàn tác file nguồn về thư mục gốc** | Tab **`4. So Sánh BOM Tổng & Báo Cáo`** | [Mục 4.14](#414-bước-4-bảng-kanban-trạng-thái-tìm-kiếm-nhanh-tạo-file-bom-tổng-đơn-lẻ-hàng-loạt-tab-4) · [Mục 4.14b](#414b-hoàn-tác-file-nguồn-bom-undo-lôi-file-phụ-trách-plmr3-ra-ngoài-thư-mục-bom) |
+| **Cập nhật file `PLM` / `SAP R3` mới vào file BOM đang có & Lọc bất đồng bộ (`NG/#N/A`)** | Thanh công cụ (**`Ctrl+U`**) hoặc Bước 4 mục **Cập nhật BOM mới** | [Mục 4.15](#415-cập-nhật-bom-mới-plm-r3-vào-file-bom) · [Mục 4.16](#416-lọc-dữ-liệu-bất-đồng-bộ-ng-na) |
+| **Tải BOM TC24 có cụm Second Source `3V...` (dòng `Iris*`) hoặc tải từ SAP R3** | Thanh công cụ (`Tải BOM (PLM/SAP)`, **`Ctrl+D`**) hoặc Bước 2 | [Mục 4.7](#47-tải-bom-tự-động-từ-plm-teamcenter-và-sap-r3) |
+| **Cấu hình tài khoản TC24, SAP R3 (Plant VN/CN), thư mục LAN, Giao diện & Email** | Menu **`Hệ thống → Cấu hình hệ thống`** (**`Ctrl+,`**) | [Mục 3.2](#32-cấu-hình-hệ-thống) |
+
+- **Sửa 3 Lỗi Excel COM / Phân Tích BOM & Đồng Bộ HDSD Leo DMT (v1.2.6 - Mới):**
+  - **Sheet `Rev_List` qua Excel COM:** Khắc phục lỗi gọi `CalculateFullRebuild()`, sửa điều kiện `ConditionalFormatting` và bỏ định dạng chuỗi `@` trên 2 cột công thức `I/J` để Excel tự tính giá trị `OK / NG / Thiếu R3 / Trống Rev TK`.
+  - **Lọc Bất Đồng Bộ sheet `PLM`:** Sửa tiêu chí `AutoFilter` cột 14 thành `=#N/A` giúp giữ đúng toàn bộ linh kiện thiếu CTTT khi lọc qua Excel COM.
+  - **Xem Nhanh `CTTT_Total`:** Giữ nguyên giá trị thô cột `C` (`Item Id`) khi đọc sheet `PLM`, tránh bị cột công thức `PART CODE` chưa cache ghi đè, đồng thời làm mới trọn bộ Sổ tay HDSD 3 ngôn ngữ (`F1`) theo dữ liệu Leo DMT.
+
+- **Sheet `Rev_List` 15 Cột Kèm Cột Động `Người Phụ Trách (CTTT)` & Tương Thích Form Kiểu Cũ (v1.2.5):**
+  - Bổ sung cột **`L: Người Phụ Trách (CTTT)`** kéo trực tiếp tên kỹ sư từ sheet `CTTT` bằng công thức động `INDEX/MATCH` (tô nổi nhóm tiêu đề `J4:L4` khi mở Excel để lọc `NG` và giao việc ngay), đồng thời hỗ trợ đọc thêm cột tên **`品目テキスト`** / **`部品名`** trên các file Rev List form cũ (như *Virgo / Spica / Sirius*).
+
+- **Xem Nhanh Sai Khác `CTTT_Total`, Truy Vết Thành Viên & Sửa/Lưu Cột K (`Ctrl+Shift+V` - v1.2.4):**
+  - Đọc trực tiếp `BOM_*.xlsm` ở chế độ chỉ đọc (**không khóa file trên mạng LAN**), tự tính lại tổng SL `CTTT / R3 / PLM` (bỏ qua `PLM_old*`), hỗ trợ 6 thẻ KPI bấm lọc nhanh (gồm cả bộ lọc **`Quên nhập (SL CTTT = 0)`** suy luận người phụ trách theo cụm Unit Level 2/3).
+  - **Sửa & ghi ngược trực tiếp Cột K (`Giải thích sai khác SL CTTT/R3/PLM`):** Nhấp đúp hoặc nhấn `F2` vào ô Cột K (ở cả Tab 1 Linh kiện lẫn Tab 2 Thành viên) để gõ giải trình → bấm **`💾 Lưu Cột K`** để ghi an toàn lại vào file BOM (ưu tiên Excel COM bảo toàn VBA/PivotTable, tự thêm tiêu đề `K1` nếu gặp form cũ 9 cột).
+
+- **Xem & Sửa Quy Tắc Lọc Trực Tiếp Trên Cây BOM + Đồng Bộ LAN (v1.2.4):**
+  - Tự động lưu **Cây BOM mẫu nén gzip** theo từng Model vào CSDL dùng chung LAN `ssbom_master.db` (`🌳`); khi mở lại từ **Quản lý Bộ lọc BOM PLM**, cây BOM tự dựng ngay mà không phải chọn lại file Excel.
+  - Gắn chặt từng node với **`rule.id`** gốc để lưu vi phân (`diff-save`), giữ nguyên chế độ khớp `Part_name`/`Full_name` và không nhân đôi quy tắc, đồng thời thêm **Tab 2 (`📋 Quy Tắc Chưa Khớp`)** để xem và xóa nhanh các quy tắc không nằm trên cây hiện tại.
+
+- **Nhập & So Sánh Design Rev List (DMT/PMT) vs SAP R3 `RevLev` + Nạp Sheet `Rev_List` (`Ctrl+Shift+R` - v1.2.4):**
+  - Tự động đọc multi-sheet (`本体` + `梱包`, bỏ qua `統合済` / `改訂履歴` / `Sheet1`), cho phép chọn chuẩn đối chiếu giữa **`本生産 Rev`** (mặc định) và **`先行組立 Rev`**, tự khớp cột mã máy (`110... ↔ T10...`), kiểm tra tức thì trên phần mềm hoặc nạp thẳng sheet **`Rev_List`** kèm công thức động `INDEX/MATCH` + Conditional Formatting vào từng file hoặc hàng loạt BOM.
+
+- **Chuẩn Hóa Biểu Mẫu `form_ssbom.xlsm` Cột K (`A..K`) & VBA `Locdl_focus` (v1.2.4):**
+  - Bổ sung tiêu đề Cột K `"Giải thích sai khác SL CTTT/R3/PLM"` và mở rộng dải lọc AutoFilter VBA `Locdl_focus` thành `$C$1:$K$` đến hết cột giải thích.
+
+- **Hotfix Bắt Đủ 7/7 Cụm Second Source `Iris*` Trên Teamcenter 2412 (v1.2.3):**
+  - Sửa khớp UID hậu tố `,,AWBCB` và thao tác Expand Level 2 trực tiếp qua ô `expansionLevel` giúp bắt đủ 100% cụm Second Source `3V...` cấp 2 (DLP K/M/C/Y, LSU, DRUM H/Y) và ổn định xuất Excel cụm `MBC_xxx`.
+
+## Điểm mới trong phiên bản v1.2.2
+
+- **Tự Động Tải, Lọc `BolocBom` & Gộp BOM Second Source Dòng Máy `Iris*` (v1.2.2):**
+  - Bổ sung hộp kiểm **`Tự động tải & gộp BOM cụm Second Source (3V...) cho dòng máy Iris*`** ngay trong tab **Siemens Teamcenter (TC24)** của hộp thoại Tải BOM.
+  - Tự động quét trường `Substitutes` trên Teamcenter theo cơ chế **chỉ đọc (Read-Only SOA)** — **tuyệt đối không bấm `Import`** và **không sửa cấu hình cột hiển thị `KTCT_Trong` dùng chung**.
+  - Chỉ tự động tải các cụm cấp 2 (`Level 2`) sản xuất tại Việt Nam bắt đầu bằng **`3V...`** (`DLP K/M/C/Y`, `LSU 4BEAM/2BEAM/MONO`, `DRUM H/Y`) khi mã cụm chính chưa bắt đầu bằng `3V...` (tránh đếm trùng các cụm VN có sẵn như `ISU L 3V2YP58420`).
+  - Lưu cache cụm theo cặp `(MBC_ID, Rev)`, áp dụng đúng bộ quy tắc **`BolocBom`** riêng của từng cụm, nhân hệ số theo số lượng cụm cha (ví dụ `DRUM x3`), gắn cờ **`2nd BOM Flag = True`** khi gộp vào `PLM_<Mã_máy>.xlsx` và xuất kèm từng file cụm độc lập vào `<Thư_mục_máy>\SecondSource\PLM_<Mã_2nd>.xlsx`.
+- **Tác Động `0 ms` Với Các Dòng Máy Khác (`Zero-Impact Gate` - v1.2.2):**
+  - Toàn bộ luồng quét và gộp Second Source được cô lập hoàn toàn theo họ máy `Iris*` — các dòng máy khác (`Leo`, `Virgo`, `Libra2`, `Spica`, `Polaris`, `Sirius2`, `Mebius`...) không phát sinh thêm thao tác JS/DOM, I/O hay độ trễ (`0 ms`).
+- **Tự Động Chuẩn Hóa Mã Hàng 10 Ký Tự Có Ghi Chú Ngày Tháng (v1.2.2):**
+  - Tự động cắt bỏ phần ghi chú ngày tháng do người thao tác thêm sau dấu chấm hoặc khoảng trắng (như `110C2G2US1. 13.11`, `110C2G9JP2.9.11`, `110C2R9JP1 9.11` → chuẩn 10 ký tự), không nhận nhầm làm ngày hiệu lực SAP R3, ưu tiên đúng thư mục máy đang hoạt động và tự động bỏ qua thư mục `SecondSource/` khi quét/định tuyến dự án.
+- **Cập Nhật Tự Động Vi Phân Siêu Nhẹ Qua LAN (`Delta CAS Auto-Update .mpdelta` - v1.2.2):**
+  - Đóng gói PyInstaller dạng module rời (`noarchive=True`), ưu tiên tải gói cập nhật vi phân **`.mpdelta`** siêu nhẹ (tái sử dụng các tệp không đổi bằng liên kết cứng NTFS `os.link`), kiểm tra `SHA-256` 1 lần, tự động tải nền khi người dùng bấm **`Để sau`**, tự động dự phòng sang gói đầy đủ `.mpupdate` nếu thiếu bản nền, khởi động lại an toàn qua `--wait-for-pid` và dọn phiên bản cũ chạy nền.
+
+## Điểm mới trong phiên bản v1.2.1
+
+- **Hoàn Tác File Nguồn BOM Hàng Loạt Tại Bước 4 (`Undo Source Files` - v1.2.1):**
+  - Bổ sung 2 nút trên thanh công cụ Bước 4: **`↩ Hoàn tác file nguồn`** (áp dụng cho các mã máy đang tích chọn trên bảng Kanban hoặc mã máy đang chọn) và **`📂 Chọn thư mục ngoài Undo...`** (cho phép chọn bất kỳ thư mục mã BOM đơn lẻ hoặc thư mục cha nhiều nhánh Model/Giai đoạn như `LEO\DMT_BOM` gồm `LeoMFP`, `LeoPRT`).
+  - Tự động đưa toàn bộ file người phụ trách từ `phutrach/` và đúng bộ `PLM` / `R3` gốc của lần tạo BOM Tổng gần nhất từ `capnhat/old/` trở lại thư mục gốc `<Mã_máy>/`, đồng thời **giữ nguyên an toàn** các bản sao lưu lịch sử `BOM_*_backup_*.xlsm` trong `capnhat/old/`.
+- **Tùy Chọn Xử Lý File Kết Quả `BOM_<Mã_máy>.xlsm` (Phương án A - v1.2.1):**
+  - **Mặc định:** Cất `BOM_<Mã_máy>.xlsm` vào `capnhat/old/` (tự gắn hậu tố `_undo_<ngày_giờ>` nếu trùng tên) để thẻ máy trên bảng Kanban tự động quay về cột **`⏳ Chưa có BOM Tổng`**, sẵn sàng chạy lại BOM Tổng sau khi sửa file nguồn.
+  - **Tùy chọn 2:** Giữ nguyên `BOM_<Mã_máy>.xlsm` ngoài thư mục gốc (chỉ lôi các file phụ trách và `PLM` / `R3` ra ngoài).
+- **Cổng Khóa An Toàn Ngay Từ Bước Xem Trước (`Preview Conflict Gate` - v1.2.1):**
+  - Ngay khi mở hộp thoại **Xem Trước & Xác Nhận Hoàn Tác File Nguồn BOM**, chương trình tự động kiểm tra khóa file Excel đang mở (`~$*`) và hiện tượng trùng tên file tại thư mục gốc.
+  - Nếu có xung đột, dòng mã máy bị tô đỏ kèm thanh cảnh báo **`⛔ DỪNG CẢNH BÁO`** và nút **`↩ Thực hiện Hoàn tác`** tự động khóa lại cho đến khi người dùng đóng Excel / xử lý file trùng và bấm **`🔄 Quét lại`** (hoặc bấm **`☑ Chỉ chọn mã hợp lệ`**).
+- **Đồng Bộ Đầy Đủ Giao Diện & Sổ Tay HDSD Đa Ngôn Ngữ (`Tiếng Việt` / `日本語` / `中文` - v1.2.1):**
+  - Toàn bộ nút lệnh, hộp thoại xem trước, cảnh báo và Sổ tay hướng dẫn sử dụng (`F1`) được cập nhật đồng bộ 3 ngôn ngữ Việt – Nhật – Trung.
+
+## Điểm mới trong phiên bản v1.2.0
+
+- **Bảng Kanban Tổng Hợp Trạng Thái BOM Tổng tại Bước 4 (v1.2.0):**
+  - Ngay khi mở **Bước 4 ("4. So Sánh BOM Tổng & Báo Cáo")**, mục 4.1 hiển thị **Bảng Kanban 2 cột trực quan**: **`⏳ Chưa có BOM Tổng (N)`** (bên trái) và **`✅ Đã có BOM Tổng (M)`** (bên phải), liệt kê cụ thể từng mã máy trong dự án mà không cần chọn combobox để kiểm tra lần lượt từng mã.
+  - Mỗi thẻ mã máy hiển thị ngay trạng thái dữ liệu nguồn (`PLM:✓/✗ | R3:✓/✗ | PT:<số file phụ trách>`) đối với mã chưa tạo, hoặc dung lượng, thời gian cập nhật và số file phụ trách đối với mã đã có `BOM_<Mã_máy>.xlsm`. Hỗ trợ nút **`🔄 Làm mới`** và **`▲ Thu gọn Kanban`** để nhường không gian cho khung soạn email bên dưới khi cần.
+- **Chọn Nhiều Mã Máy & Tạo BOM Tổng Hàng Loạt (`Batch Master BOM` - v1.2.0):**
+  - Bổ sung hộp kiểm **`☑`** trên từng thẻ mã máy cùng cụm nút thao tác nhanh: **`☑ Chọn tất cả`**, **`☐ Bỏ chọn`**, **`⚡ Chọn chưa có BOM`**.
+  - Khi chọn từ 2 mã máy trở lên, nút chính tự động chuyển thành **`⚡ Tạo BOM Tổng Hàng Loạt (N máy)`**, chạy tuần tự trên luồng nền (`QThread`) và tái sử dụng chung 1 phiên Excel COM ẩn độc lập giúp tăng tốc độ tạo hàng chục BOM liên tiếp mà không làm đơ giao diện hay ảnh hưởng cửa sổ Excel người dùng đang mở.
+  - Nếu trong danh sách chọn có mã đã tồn tại `BOM_<Mã_máy>.xlsm`, phần mềm hỏi xác nhận **1 lần duy nhất** đầu ca chạy: **Yes** (Ghi đè tất cả — tự động sao lưu bản cũ vào `capnhat/old/`), **No** (Chỉ tạo các mã chưa có BOM Tổng), hoặc **Cancel** (Hủy). Các mã thiếu dữ liệu nguồn (`PLM`, `R3`, `CTTT`) được tự động bỏ qua an toàn và liệt kê rõ trong bảng tổng kết cuối ca.
+- **Tìm Kiếm Nhanh Mã BOM & Mở Nhanh File / Thư Mục 1 Chạm (v1.2.0):**
+  - Ô **`🔍 Tìm nhanh mã BOM / Model...`** lọc tức thì các thẻ trên bảng Kanban theo mã máy hoặc tên dòng máy — đặc biệt hữu ích với các dự án lớn có 15–30+ mã hàng.
+  - Ô **`Mã máy đang xử lý`** được nâng cấp thành combobox cho phép gõ tìm kiếm gợi ý tự động bất kỳ ký tự nào nằm giữa mã máy (`MatchContains`).
+  - Trên mỗi thẻ Kanban có sẵn nút **`📊 Mở BOM`** (mở ngay `BOM_<Mã_máy>.xlsm`), **`🔍 Xem Nhanh`** và **`📂 Thư mục`** (mở ngay thư mục mã máy trong Windows Explorer), hoặc nhấp chuột vào thẻ để chuyển nhanh mã máy đang xử lý.
+- **Tùy Chọn Chế Độ Form Khi Tạo BOM Tổng (`form_ssbom.xlsm` Chuẩn PE vs Form Hiện Đại - v1.2.0):**
+  - **`Form chuẩn PE (form_ssbom.xlsm)` (Mặc định):** Sử dụng trực tiếp biểu mẫu chuẩn của phòng PE trên mạng LAN (tự động chuyển sang bản đóng gói sẵn khi mất kết nối mạng, đồng thời có nút **`📁 Đổi mẫu...`** / **`↺ Mặc định`**). Bảo toàn 100% hệ thống công thức `VLOOKUP`, định dạng cột, VBA macro (`vbaProject.bin`), nút lệnh và tự động dựng `PivotTable3` (`R3!W1`), `pivot_table_plm` (`PLM!T1`), chuẩn hóa căn cột `RevLev`.
+  - **`Form hiện đại (Python)`:** Lựa chọn thay thế dùng bộ xuất báo cáo Python hiện đại sẵn có trong chương trình.
+  - Chức năng **Cập nhật PLM / R3 mới (Nút 7 & 8)** và **Lọc Bất Đồng Bộ (`NG/#N/A`)** tự động nhận diện cả 2 loại cấu trúc file để bảo toàn nguyên vẹn công thức và Pivot Table khi cập nhật BOM về sau.
+
+## Điểm mới trong phiên bản v1.1.9 (và v1.1.8 / v1.1.7 / v1.1.6)
+
+- **Đối chiếu kép R3 & PLM trên Sheet `CTTT_Total` (Chuẩn 10 cột `A..J` → 11 cột `A..K`) (v1.1.9):**
+  - **Bổ sung so sánh số lượng PLM (`Cột G: So sánh SL PLM`, `Cột H: KQ SS PLM`):** Tự động cộng gộp tổng số lượng theo mã linh kiện trực tiếp từ sheet **`PLM`** mới nhất (`SUMIF`, tự động bỏ qua các sheet lưu trữ `PLM_old*`), đặt song song với đối chiếu R3 (`Cột E`, `Cột F`).
+  - **Trạng thái tổng `Check` (`Cột D`):** Cột `D` chỉ đạt `OK` khi cả R3 và PLM cùng khớp; mọi sai lệch số lượng hoặc thiếu mã (`#N/A`) trên R3 hoặc PLM đều hiển thị ngay khi lọc bất đồng bộ.
+  - **Đồng bộ kế thừa & Lọc tốc độ cao:** Tự động cập nhật lại `CTTT_Total` theo bản `PLM` / `R3` hiện hành sau khi chạy kế thừa giải trình; ưu tiên lọc qua Excel COM bảo toàn nguyên vẹn PivotTable, nút bấm macro trên file `.xlsm`.
+- **Quản lý Dự án Đa phân loại cùng dòng máy (`Multi-Variant Leo PRT & Leo MFP` - v1.1.8 / v1.1.7):**
+  - **Gộp chung vào một dự án thống nhất (`Leo`):** Khi Bảng 1.2 gồm nhiều mã máy thuộc các phân loại máy khác nhau cùng dòng (`LeoPRT` và `LeoMFP`), chương trình tự động gộp chung vào 1 dự án duy nhất (`<Thư mục gốc>\Leo\<Mã máy>`) thay vì tách thành các dự án rời rạc.
+  - **Tự động phân phối file và gửi mail chính xác theo phân loại máy:** Khi bấm *Khởi Tạo Thư Mục & Phân Công* hoặc *Gửi Mail Phụ Trách*, hệ thống đối chiếu phân loại máy phụ trách của từng kỹ sư trong danh sách nhân sự để chỉ tạo gói file `.xlsm` và gửi thông báo đúng cho người phụ trách phân loại máy đó (`LeoPRT`, `LeoMFP`, `Leo` hoặc `(Tất cả)`).
+- **Khôi phục Dự án Đa mã máy từ thư mục Container / Mạng LAN (`Multi-Machine Resume` - v1.1.8 / v1.1.7):**
+  - Khi bấm **Mở Dự Án Đang Làm Dở... → Chọn Thư Mục Mã Máy Từ Ổ Đĩa...**, Trưởng nhóm có thể chọn trực tiếp thư mục mẹ (ví dụ thư mục `DMT_BOM` hoặc thư mục Model trên mạng LAN) để phần mềm quét tự động toàn bộ mã máy con và nạp đầy đủ vào Bảng 1.2.
+- **Quản lý Danh sách Thành viên: Lọc Loại máy & Sửa Hàng loạt Auto-Staged (v1.1.8 / v1.1.7):**
+  - Thêm bộ lọc **`Loại máy:`**, sửa trực tiếp trên bảng kết hợp Form chi tiết tự động lưu tạm (`_dirty_records`), chuyển qua lại giữa nhiều người không mất dữ liệu đang nhập, giữ `Ctrl`/`Shift` sửa hàng loạt (`Batch Edit`) và bấm **`💾 Cập nhật tất cả (N)`** lưu 1 lần vào CSDL `ssbom_master.db`.
+- **Hệ thống Email 2 Tầng & Chuẩn hóa TC24 (v1.1.8 / v1.1.6):**
+  - Bổ sung nút **Mở rộng / Thu gọn** và **Xem toàn màn hình** cho khung soạn Email Outlook 2 tầng ở Bước 4, chuẩn hóa theo mẫu `Mail` của Chế Tạo (`tonghop_new12052026_ma1.xlsm`), đồng thời khắc phục đọc thẻ XML `<dimension ref="A1"/>` trên TC24 cho cụm BOM nhỏ.
 
 ## Điểm mới trong phiên bản v1.1.4 (và v1.1.3 / v1.1.2 / v1.1.0)
 
-- **Lưu Trạng Thái & Tiếp Tục Dự Án BOM Đang Làm Dở (`Project Resume & Disk-Truth Recovery` - v1.1.4 - Mới):**
-  - **Tự động lưu trạng thái dự án trên ổ đĩa (`.ssbom_project.json`):** Tự động ghi nhận tiến độ của từng mã máy (ví dụ `110C103NL0`), trạng thái nguồn BOM (`PLM`, `SAP R3`), số lượng file phụ trách hoàn thành (`CTTT!Q2 = OK`), dữ liệu đã tổng hợp (`phutrach/`) và bước đang làm dở (`Bước 1..4`).
-  - **Thanh thông báo thông minh (`Auto-Resume Banner`) tại Bước 1.1:** Khi mở lại phần mềm vào ngày hôm sau, hệ thống tự động nhận diện dự án đang làm dở trên ổ đĩa và hiển thị thanh thông báo màu xanh kèm nút **`Tiếp tục tại Bước 3: Theo dõi & Tổng hợp CTTT ➔`** để nhảy thẳng tới Bước 3 chỉ với 1 cú nhấp chuột mà không cần làm lại Bước 1 và Bước 2.
-  - **Hộp thoại `📂 Mở Dự Án Đang Làm Dở...`:** Cho phép tìm kiếm, xem bảng tổng hợp tiến độ tất cả các dự án mã máy đã khởi tạo trên ổ đĩa (kể cả trong các thư mục phân cấp `<Model>\<Giai_đoạn>\<YYYY.MM>\<Mã_máy>`) hoặc duyệt chọn thư mục bất kỳ để mở thẳng vào Bước 2, Bước 3 hoặc Bước 4.
-  - **Bảo vệ an toàn dữ liệu thành viên (`Fail-Safe Overwrite Guard`):** Tự động mở khóa thanh điều hướng `3. Theo dõi tổng hợp file của phụ trách`, nút tắt `Kiểm tra tiến độ CTTT`, và ngăn chặn việc tạo lại / ghi đè nhầm file `.xlsm` của thành viên khi bấm `Tiếp tục sang Bước tiếp theo` đối với dự án đã tồn tại trên ổ đĩa.
-
-- **Nâng cấp UX/UI toàn diện, Bảng tương tác thông minh & Tự động đồng bộ Phân công (v1.1.3 - Mới):**
-  - **Kéo giãn tự do & Tự động căn vừa khít độ rộng cột (`Smart Auto-Fit`):** Toàn bộ 14 bảng và cây dữ liệu trong chương trình đều cho phép kéo giãn tự do mọi cột (`Interactive`), đúp chuột vào vạch chia cột trên thanh tiêu đề như Excel để tự căn vừa khít nội dung dài nhất, hoặc bấm chuột phải vào tiêu đề bảng để căn vừa khít 1 cột / tất cả các cột.
-  - **Tự động nhận diện `Loại Máy` & lọc `Phụ trách công đoạn` theo Mã máy:** Khi gõ hoặc dán Mã Máy tại Bảng 1.2, phần mềm tự động tra cứu Loại Máy, đồng bộ ô `1.1 Model máy` và lọc lại Bảng 1.3 theo đúng kỹ sư phụ trách dòng máy đó (hỗ trợ cả dự án 1 dòng máy và nhiều dòng máy cùng lúc); bổ sung nút `Tải lại phụ trách` trên thanh công cụ Bảng 1.3.
-  - **Tái cấu trúc bố cục chống khuất nút / đè nút trên màn hình nhỏ (1366×768) và DPI cao (125%–150%):** Khắc phục triệt để lỗi đè nút `"Chọn tệp"` trong hộp thoại Cập nhật Master BOM, lỗi đè nút trong hộp thoại Quản lý Model & Mã máy, và tách các thanh công cụ nhiều nút ở Bước 1, Bước 2, Bước 4, màn hình Thành viên, Tải BOM PLM/SAP thành bố cục 2–3 hàng rõ ràng.
-  - **Đồng bộ Giao diện Tối (`Dark Mode - Ctrl+T`) & biểu tượng Vector SVG:** Đồng bộ màu nền và độ tương phản chữ của chế độ Tối trên tất cả các hộp thoại và khung xem trước email; loại bỏ emoji trùng lặp trên các nút đã có icon SVG và tối ưu hóa quản lý bộ nhớ đa ngôn ngữ (`WeakMethod`).
-- **Kết nối SAP R3 Liên Xưởng (VN / CN / JP) & Gửi Nhật ký Chẩn đoán Lỗi Tập trung (v1.1.2):**
-  - Tự động tải SAP R3 (CS12) cho cả xưởng Việt Nam (`KDTVN - Plant 2200`) và Trung Quốc (`KDTCN - Plant 2100`), tự động kết nối trực tiếp vào Message Server P1J và chuyển đổi dự phòng mã nhà máy (`2200 ↔ 2100 ↔ 2101`).
-  - Chuẩn hóa đường dẫn mạng LAN xuyên quốc gia (`\\fstvn01.kdtvn.local\...`) và tích hợp nút **Gửi nhật ký lỗi** (`error_logs`) lên máy chủ LAN chỉ với 1 cú nhấp chuột.
-
-- **Phủ Đa ngôn ngữ toàn diện (Tiếng Việt / 日本語 / 中文) & Chuyển đổi tức thì tại Runtime (v1.1.0 - Mới):**
-  - Toàn bộ giao diện phần mềm (1.363 khóa dịch đồng bộ 1-1 giữa `locales/vi.json`, `locales/ja.json`, `locales/zh.json`) hỗ trợ chuyển đổi tức thì giữa **Tiếng Việt (`vi`)**, **Tiếng Nhật (`日本語 - ja`)** và **Tiếng Trung Giản thể (`中文 - zh`)** ngay khi đang mở mà không cần khởi động lại ứng dụng.
-  - Có thể đổi ngôn ngữ nhanh từ **menu chọn ngôn ngữ trên thanh công cụ**, menu **Ngôn ngữ (Language)** trên thanh menu chính, hoặc trong **Cấu hình hệ thống → Giao diện (UI Theme)**. Lựa chọn ngôn ngữ được tự động lưu vào `config/settings.json` cho các lần mở tiếp theo.
-  - Dịch đầy đủ tất cả màn hình Trưởng nhóm (Wizard 4 bước), Thành viên công đoạn, các hộp thoại Tải BOM PLM/SAP, Quản lý Bộ lọc BOM, Cập nhật BOM mới, Quản lý Nhân sự, Kế hoạch PCD, tiêu đề bảng và toàn bộ hộp thoại thông báo/xác nhận (`QMessageBox`) cùng các nút chuẩn (`OK`/`Cancel`/`Yes`/`No`/`Retry`).
-  - Tự động hiển thị định dạng ngày tháng và số thập phân theo chuẩn ngôn ngữ đang chọn (`dd/MM/yyyy` cho Tiếng Việt; `yyyy年MM月dd日` cho Tiếng Nhật và Tiếng Trung) ở lớp hiển thị mà không làm thay đổi định dạng dữ liệu trao đổi với SAP/Teamcenter/Excel.
-  - Chuẩn hóa thông báo lỗi an toàn cho người dùng cuối (ẩn stacktrace kỹ thuật vào file log, chỉ hiển thị thông điệp đã dịch kèm mã lỗi `[Mã lỗi: ...]`).
-
-- **Tối ưu hóa & sửa lỗi tải PLM Teamcenter (TC24):**
-  - **v1.0.9 (Mới):** Khắc phục triệt để lỗi thất bại khi tải hàng loạt các mã BOM siêu nặng (trên 6,000 dòng như dòng máy Iris2024 `110C2MTTW0`, `110C2M4US0`): mỗi mã máy được chạy trong một phiên trình duyệt Edge cô lập để tránh tràn bộ nhớ Chromium và nghẽn DOM; chặn lỗi định tuyến nhầm vào tab `KDC` thay vì tab `Content` trên TC24; chống lỗi `StaleElementReferenceException` khi Angular render động; đóng sạch bảng lệnh Export và giải phóng triệt để kết nối COM của SAP R3 sau khi tải.
-  - **v1.0.8:** Bỏ thao tác `Select All` (Bước 7 trên bảng ảo TC24) gây lỗi crash JavaScript (`Cannot read properties of null (reading type)`) và đơ giao diện. Phần mềm xuất trực tiếp từ nút gốc cây BOM (Root Assembly), xuất toàn bộ cấu trúc linh kiện (ví dụ 1,715 dòng chỉ trong khoảng 88 giây).
-- **Hỗ trợ mã máy Prototype / DMT / PMT & đồng bộ Model Leo:**
-  - Nâng cấp bộ nhận diện mã máy và mã linh kiện (regex) để hỗ trợ các mã thử nghiệm như `T10C172US0`, `P10...`.
-  - Tự động đồng bộ danh mục dòng máy **Leo** (dải mã `0C17..0C2F`) từ file từ điển trên mạng LAN, giúp tự động nhận diện dòng máy và áp dụng đúng bộ lọc `BolocBom`.
-- **Bảo toàn Macro & Công thức khi cập nhật BOM:** Giữ nguyên toàn bộ VBA macro (`vbaProject.bin`), công thức và cấu trúc file `.xlsm` khi chạy chức năng Cập nhật BOM mới (PLM & R3).
-- **Hoàn thiện giao diện & độ ổn định:** Cải thiện độ tương phản chữ của Giao diện Tối (Dark Theme) trên các bước và hộp thoại; sửa phím tắt mở Cấu hình hệ thống (`Ctrl+,`); bổ sung cơ chế bắt lỗi tự động (Crash Handler) và tự động căn chỉnh kích thước cửa sổ theo độ phân giải màn hình.
+- **Lưu Trạng Thái & Tiếp Tục Dự Án BOM Đang Làm Dở (`Project Resume & Disk-Truth Recovery` - v1.1.4):**
+  - **Tự động lưu trạng thái dự án trên ổ đĩa (`.ssbom_project.json`):** Ghi nhận tiến độ từng mã máy, trạng thái `PLM` / `SAP R3`, số file phụ trách đạt `Q2 = OK` và bước đang dừng (`Bước 1..4`).
+  - **Thanh thông báo thông minh (`Auto-Resume Banner`) & `📂 Mở Dự Án Đang Làm Dở...`:** Mở lại phần mềm vào ngày hôm sau có thể nhảy thẳng tới Bước 3 hoặc Bước 4 mà không tạo lại hay ghi đè nhầm file `.xlsm` đã nhập của thành viên.
+- **Nâng cấp UX/UI, Bảng Tương Tác Thông Minh & Tự Động Đồng Bộ Phân Công (v1.1.3):**
+  - Tất cả bảng dữ liệu hỗ trợ kéo giãn cột (`Interactive`), đúp chuột vạch chia cột hoặc chuột phải để căn vừa khít (`Auto-Fit`); nhập Mã máy tại Bảng 1.2 tự nhận diện Model và lọc lại Bảng 1.3; bố cục tối ưu cho màn hình 1366×768 và DPI 125%–150%.
+- **Kết nối SAP R3 Liên Xưởng (VN / CN / JP) & Gửi Nhật ký Lỗi Tập trung (v1.1.2):**
+  - Hỗ trợ Preset chọn nhanh **KDTVN (Plant 2200)** và **KDTCN (Plant 2100)**, kết nối Message Server `P1J` và nút gửi nhật ký chẩn đoán lỗi (`error_logs`) lên mạng LAN chỉ với 1 chạm.
+- **Phủ Đa Ngôn Ngữ Toàn Diện & Chuyển Đổi Tức Thì (`1.863` khóa dịch - v1.1.0):**
+  - Giao diện hiện tại đồng bộ **`1.863`** khóa dịch 1-1 giữa `locales/vi.json`, `locales/ja.json` và `locales/zh.json`, chuyển đổi tức thì tại Runtime giữa Tiếng Việt, Tiếng Nhật và Tiếng Trung, hiển thị ngày/số theo chuẩn từng ngôn ngữ mà không làm sai lệch dữ liệu SAP/TC24/Excel.
 
 ## 1. Cài đặt và cập nhật phần mềm
 
@@ -44,365 +126,409 @@ Tài liệu có 3 ngôn ngữ (Tiếng Việt / 日本語 / 中文). Trong file 
 Chạy file cài đặt tại:
 
 ```
-\\fstvn01.kdtvn.local\Data\00_KDTVN Common(KDTVN共通)\⑤Production Engineering(製造技術)\Hang muc can luu\Vinh\Pm_sosanhBOM\SSBOM_Manager_Setup_1.1.5.exe
+\\fstvn01.kdtvn.local\Data\00_KDTVN Common(KDTVN共通)\⑤Production Engineering(製造技術)\Hang muc can luu\Vinh\Pm_sosanhBOM\SSBOM_Manager_Setup_1.2.6.exe
 ```
 
-Cài xong, mở phần mềm. Số phiên bản hiển thị ở góc dưới bên phải (v1.1.4).
+Cài xong, mở phần mềm. Số phiên bản hiển thị ở góc dưới bên phải (**`v1.2.6`**).
 
 ### 1.2 Cập nhật phiên bản mới qua mạng LAN
 
-Khi trên thư mục LAN `release_update` có phiên bản mới hơn, phần mềm hiện hộp thoại "Có Phiên Bản Mới Sẵn Sàng!" với phiên bản hiện tại, phiên bản mới, dung lượng gói và nội dung thay đổi. Chọn "Tải & Cập Nhật Ngay" để cập nhật, hoặc "Để sau".
+Khi trên thư mục LAN `release_update` có phiên bản mới hơn, phần mềm tự động kiểm tra và hiển thị hộp thoại **"Có Phiên Bản Mới Sẵn Sàng!"** kèm phiên bản hiện tại, phiên bản mới, dung lượng gói (hiển thị chi tiết gói vi phân `.mpdelta`, chính sách `HASH_ONLY_LAN` và số tệp thay đổi — ví dụ bản phát hành thực tế `v1.2.4 → v1.2.5` có dung lượng **`4,58 MB`** (`4.798.777 byte`) với **`5 tệp`** thay đổi) cùng ghi chú phát hành.
 
-![Hộp thoại cập nhật phần mềm](images/g27_software_update.png)
+- Bấm **"⬇ Tải & Cập Nhật Ngay"** để phần mềm áp dụng bản vi phân `.mpdelta` + liên kết cứng NTFS (`os.link`) siêu nhanh (tự động dự phòng sang gói đầy đủ `.mpupdate` nếu thiếu bản nền) và tự khởi động lại an toàn qua `--wait-for-pid`.
+- Hoặc bấm **"Để sau"** để phần mềm âm thầm tải trước vào bộ nhớ đệm ở chế độ nền và áp dụng khi khởi động lại. Bạn cũng có thể kiểm tra thủ công bất cứ lúc nào từ menu **Trợ giúp → Kiểm tra cập nhật...**.
 
-Ảnh trên được dựng bằng cách mở hộp thoại với thông tin gói 1.0.7 thật (phiên bản hiện tại ghi v1.0.6 để minh họa). Việc tải và cài tự động chưa được chạy lại khi làm tài liệu.
+![Hộp thoại cập nhật phần mềm từ v1.2.4 lên v1.2.5](images/g27_software_update.png)
+
+*(Ảnh chụp minh họa hộp thoại cập nhật từ v1.2.4 lên gói phát hành thực tế v1.2.5 qua đường dẫn mạng nội bộ; tiến trình tự tải và cài đè chưa chạy lại trên bản đang mở.)*
 
 ## 2. Dữ liệu dùng trong ví dụ
 
-Ví dụ lấy từ file mẫu `C3MAKO - Copy.zip`, gồm:
+Toàn bộ ví dụ và ảnh chụp tính năng trong tài liệu này được thực hiện trong **hộp cát cô lập (`sandbox`)** từ bộ dữ liệu sản xuất thực tế dòng máy **Leo** giai đoạn **DMT** (`LEO\DMT_BOM`, sao chép chỉ đọc về máy cục bộ — dữ liệu gốc trên máy chủ LAN được giữ nguyên 100%):
 
-| File | Nội dung |
+| Thành phần / Tệp mẫu | Nội dung thực tế sử dụng |
 |---|---|
-| `PLM_110C3M3AK0.xlsx` | BOM xuất từ PLM (Teamcenter), 1890 dòng |
-| `BOM_110C3M3AK0.xlsm` | BOM mẫu đã làm xong từ trước. Sheet CTTT (2198 dòng) và sheet R3 được dùng làm dữ liệu đầu vào của ví dụ |
+| Model & Giai đoạn | **`Leo`** — Giai đoạn **`DMT`** (thư mục làm việc **`maT`**) gồm 2 biến thể: **`T10C213NL1`** (*LeoPRT*) và **`T10C2D3NL1`** (*LeoMFP*) |
+| Mốc nền (`13/11/2026`) | File xuất PLM (`2.217` dòng thô cho `T10C213NL1`; `3.121` dòng thô cho `T10C2D3NL1`) & `R3_T10C213NL1_13_11_2026.xls` (`725` linh kiện) / `R3_T10C2D3NL1_13_11_2026.xls` |
+| Dữ liệu CTTT phụ trách | **`9` kỹ sư PE** cho `T10C213NL1` (`Chinh_mecha1.1`, `Hung_mecha1.1`, `Khai_mecha1.1`, `KhiemA_mecha1.1`, `Nghia_mecha1.1`, `Nguyet_mecha1.1`, `Phan_mecha1.1`, `Thuan_mecha1.1`, `VietA_mecha1.1`) và **`10` kỹ sư PE** cho `T10C2D3NL1` (bổ sung **`Minh_mecha2.1`**) |
+| Mốc cập nhật (`19/11/2026`) | File `PLM` mới & `R3_T10C213NL1_19_11_2026.xls` (`725` linh kiện R3) dùng cho quy trình Cập nhật BOM mới & Lọc bất đồng bộ |
+| Design Rev List | File thực tế **`Leo_DMT_Rev_List_Rev02.xlsx`** (`Ver 02`, ngày phát hành `2026-11-18`, người lập `大西`), gồm sheet `本体` & `梱包` |
 
-Lưu ý khi đọc ví dụ:
+Lưu ý bảo mật và phạm vi ví dụ:
 
-- Không có kết nối Teamcenter và SAP khi làm tài liệu, nên file R3 trong ví dụ được xuất từ sheet R3 của BOM mẫu, không phải file xuất trực tiếp từ SAP.
-- Dữ liệu CTTT của 9 phụ trách được lấy từ sheet CTTT của BOM mẫu. Tên tài khoản cũ trong BOM mẫu được gán sang tài khoản trong danh sách nhân sự hiện tại (ví dụ `AnQuyDuong` → `Duong_mecha1.2`). Việc gán này là giả định của người làm tài liệu, chỉ để chạy thử.
-- Thư mục làm việc trong ví dụ là `sample_data\run` và `sample_data\run_feat` (bản sao dùng thử, không phải dữ liệu thật).
-- Ảnh chụp các hộp thoại cấu hình đã được thay tài khoản và mật khẩu thật bằng ký hiệu giữ chỗ.
+- Toàn bộ tài khoản đăng nhập TC24, SAP R3 và địa chỉ email cá nhân trong hộp thoại cấu hình/email đều đã được che bằng ký hiệu giữ chỗ (`<tài khoản TC24>`, `<tài khoản SAP>`, `pe_leader@company.local`).
+- **"Chế độ Thử nghiệm" (Test Mode)** luôn bật trong khi chạy thử và chụp ảnh — không gửi email thật ra ngoài và không đăng nhập trực tiếp vào Teamcenter/SAP.
 
 ## 3. Giao diện chung
 
-Cửa sổ chính có thanh công cụ phía trên và 2 màn hình: "Trưởng Nhóm" và "Thành Viên Công Đoạn".
+Cửa sổ chính gồm thanh menu phía trên, thanh công cụ nhanh và 2 không gian làm việc chính: **"Trưởng Nhóm"** và **"Thành Viên Công Đoạn"**, cùng thanh trạng thái ở đáy hiển thị nút **`📋 Nhật ký (Ctrl+L)`** bật/tắt cửa sổ Nhật ký hoạt động trực tiếp (`Log Dock`), trạng thái kết nối **TC24**, **SAP R3** và phiên bản **`v1.2.6`**.
 
-Các nút trên thanh công cụ: "Tải BOM (PLM/SAP)", "Quản lý Bộ lọc BOM PLM", "Áp dụng bộ lọc cho file có sẵn", "Cập nhật BOM mới (PLM & R3)", "Quản lý Trưởng nhóm", "Nhập liệu Thành viên", "Giao diện: Sáng [Ctrl+T]".
+- **Menu Trợ giúp (`Trợ giúp`):** Gồm **`Hướng dẫn sử dụng (F1)`** (mở file HTML tương tác đúng ngôn ngữ hiện hành), **`Kiểm tra cập nhật...`**, **`Mở thư mục nhật ký lỗi (Crash Logs)...`** (mở nhanh thư mục chứa log sự cố), **`Gửi nhật ký chẩn đoán lỗi về Server (00_KDTVN Common)`** (gửi log lên mạng LAN chỉ với 1 lần bấm), và **`Về chương trình...`**.
+- **Các nút trên thanh công cụ:** `Tải BOM (PLM/SAP)`, `Quản lý Bộ lọc BOM PLM`, `Áp dụng bộ lọc cho file có sẵn`, `Cập nhật BOM mới (PLM & R3)`, `🔍 Xem Nhanh Sai Khác CTTT_Total`, `✅ Nhập & So Sánh Rev List (DMT/PMT vs R3)`, `Quản lý Trưởng nhóm`, `Nhập liệu Thành viên`, `Giao diện [Ctrl+T]` và ô chuyển ngôn ngữ nhanh (`Tiếng Việt` / `日本語` / `中文`).
+
+| Phím tắt | Chức năng mở nhanh |
+|---|---|
+| `Ctrl+D` | Tải BOM tự động (PLM Teamcenter / SAP R3) |
+| `Ctrl+B` | Mở **Quản lý Bộ lọc BOM PLM (`BolocBom`)** |
+| `Ctrl+Shift+B` | Mở **Áp dụng bộ lọc cho file PLM có sẵn trên ổ đĩa** |
+| `Ctrl+U` | Mở **Cập nhật BOM mới (`PLM` & `SAP R3`)** |
+| `Ctrl+Shift+V` | Mở **Xem Nhanh Sai Khác SL `CTTT / R3 / PLM` & Sửa Cột K** |
+| `Ctrl+Shift+R` | Mở **Nhập & So Sánh Design Rev List (DMT/PMT) vs R3 `RevLev`** |
+| `Ctrl+T` | Chuyển đổi nhanh **Giao diện Sáng / Tối** |
+| `Ctrl+L` | Ẩn / Hiện khung **Nhật ký hoạt động (`Log Dock`)** ở đáy cửa sổ |
+| `Ctrl+,` | Mở **Cấu hình hệ thống** (5 tab) |
+| `F1` | Mở **Sổ tay Hướng dẫn sử dụng** (HTML tương tác 3 ngôn ngữ) |
+| `Alt+F4` | Đóng ứng dụng |
 
 ### 3.1 Giao diện Sáng/Tối và Chuyển đổi Ngôn ngữ (Tiếng Việt / 日本語 / 中文)
 
-- **Đổi Giao diện Sáng / Tối:** Bấm nút "Giao diện" trên thanh công cụ hoặc `Ctrl+T` để đổi giữa Sáng và Tối. Cũng có thể chọn trong "Cấu hình hệ thống", tab "Giao diện (UI Theme)".
-- **Đổi Ngôn ngữ hiển thị (`Tiếng Việt` / `日本語` / `中文`):** Chọn ngôn ngữ trực tiếp tại ô chọn ngôn ngữ trên thanh công cụ góc phải, hoặc vào menu **Ngôn ngữ (Language)**, hoặc trong **Cấu hình hệ thống → Giao diện (UI Theme)**. Toàn bộ cửa sổ chính, các tab, bảng dữ liệu và các hộp thoại đang mở sẽ cập nhật ngôn ngữ ngay lập tức mà không cần khởi động lại phần mềm.
+- **Đổi Giao diện Sáng / Tối / Theo hệ thống:** Bấm nút "Giao diện" trên thanh công cụ hoặc phím **`Ctrl+T`** để chuyển nhanh giữa Giao diện Sáng (*Slate Industrial*) và Giao diện Tối (*Dark Mode*). Trong **Cấu hình hệ thống → Giao diện (UI Theme)** còn hỗ trợ tùy chọn thứ 3 là **`Theo cài đặt hệ thống Windows`** (*System*).
+- **Đổi Ngôn ngữ hiển thị (`Tiếng Việt` / `日本語` / `中文`):** Chọn ngôn ngữ tại ô chọn góc trên bên phải thanh công cụ, menu **Ngôn ngữ**, hoặc trong **Cấu hình hệ thống → Giao diện (UI Theme)**. Toàn bộ **`1.863`** khóa dịch trên mọi tab, bảng biểu và hộp thoại đang mở sẽ cập nhật tức thì mà không cần khởi động lại.
 
-![Giao diện Tiếng Nhật (日本語)](images/g28_i18n_ja.png)
+![Giao diện Tiếng Nhật với dự án Leo DMT](images/g28_i18n_ja.png)
 
-![Giao diện Tiếng Trung Giản thể (中文)](images/g29_i18n_zh.png)
+![Cấu hình Giao diện & Ngôn ngữ bằng Tiếng Nhật](images/g30_settings_ja.png)
 
-![Giao diện Tối, màn hình Lập Dự Án](images/g25_dark_step1.png)
+![Giao diện Tiếng Trung Giản thể với dự án Leo DMT](images/g29_i18n_zh.png)
 
-![Giao diện Tối, màn hình So Sánh BOM Tổng](images/g26_dark_step4.png)
+![Cấu hình Giao diện & Ngôn ngữ bằng Tiếng Trung](images/g31_settings_zh.png)
+
+![Giao diện Tối tại Bước 1 Lập Dự Án Leo DMT](images/g25_dark_step1.png)
+
+![Giao diện Tối tại Bước 4 So Sánh BOM Tổng Leo DMT](images/g26_dark_step4.png)
 
 ### 3.2 Cấu hình hệ thống
 
-Mở bằng menu "Hệ thống" → "Cấu hình hệ thống" (phím tắt `Ctrl+,`). Hộp thoại có 5 tab:
+Mở bằng menu **Hệ thống → Cấu hình hệ thống** (phím tắt **`Ctrl+,`**). Hộp thoại gồm **5 tab**:
 
-**Teamcenter TC24:** URL cổng, tài khoản, mật khẩu, trình duyệt, chế độ chạy ẩn danh (Headless), thời gian chờ. Nút "Kiểm tra kết nối TC24".
+**1. Teamcenter TC24:** URL cổng Portal, tài khoản, mật khẩu, trình duyệt, chế độ chạy ẩn danh (*Headless*), thời gian chờ và nút **"Kiểm tra kết nối TC24"**.
 
-![Cấu hình TC24](images/g20_settings_tc24.png)
+![Cấu hình Teamcenter TC24](images/g20_settings_tc24.png)
 
-**SAP R3:** System Description, SAP Client, tài khoản và mật khẩu SAP, ngôn ngữ, Plant, BOM Usage, Alternative, đường dẫn `saplogon.exe`. Nút "Kiểm tra kết nối SAP GUI".
+**2. SAP R3:** Bổ sung **Cấu hình nhà máy (Preset)** ở dòng đầu giúp chuyển nhanh chỉ với 1 lần chọn giữa **VN `KDTVN - Xưởng Việt Nam (Plant 2200)`** và **CN `Plant 2100`**, kèm các ô System ID (`P1J(ERP60-AWS)-VN`), SAP Client (`100`), tài khoản, mật khẩu, ngôn ngữ (`EN`), Plant (`2200`), BOM Usage (`pp01`), Alternative (`01`), đường dẫn `saplogon.exe` và nút **"Kiểm tra kết nối SAP GUI"**.
 
-![Cấu hình SAP R3](images/g21_settings_sap.png)
+![Cấu hình SAP R3 với Preset nhà máy VN/CN](images/g21_settings_sap.png)
 
-**Đường dẫn Dữ liệu:** thư mục gốc dự án, file Master Fix Serial Tool, thư mục xuất báo cáo, CSDL nhân sự chung (SQLite) và thư mục cập nhật LAN.
+**3. Đường dẫn & Email (Đường dẫn Dữ liệu):** Thư mục gốc dự án, file *Master Fix Serial Tool*, thư mục xuất báo cáo, CSDL nhân sự chung (`ssbom_master.db` SQLite) và thư mục cập nhật mạng LAN.
 
-![Cấu hình đường dẫn](images/g22_settings_paths.png)
+![Cấu hình đường dẫn dữ liệu](images/g22_settings_paths.png)
 
-**Giao diện (UI Theme):** chọn giao diện Sáng hoặc Tối.
+**4. Giao diện (UI Theme):** Cho phép cấu hình đồng thời cả **Chế độ giao diện (Theme)** (Sáng / Tối / Theo cài đặt hệ thống Windows) lẫn **Ngôn ngữ hiển thị (Language)** (`Tiếng Việt` / `日本語` / `中文`) và áp dụng nóng (*hot-reload*) ngay lập tức.
 
-![Cấu hình giao diện](images/g23_settings_theme.png)
+![Cấu hình Giao diện và Ngôn ngữ](images/g23_settings_theme.png)
 
-**Email Mẫu Form:** "Chế độ Thử nghiệm" (Test Mode), email người nhận test, email người gửi mặc định, và đường dẫn các file mẫu trên LAN (từ điển loại máy, `formnguoidung.xlsm`, `form_ssbom.xlsm`).
+**5. Email & Mẫu Form:** Bật/tắt **"Chế độ Thử nghiệm (Test Mode - Chuyển hướng toàn bộ thư tới người kiểm thử)"**, email người nhận chính (To), email bản sao (CC) và đường dẫn các biểu mẫu chuẩn trên LAN (`file_loaimay_nhommail.xlsx`, `formnguoidung.xlsm`, `form_ssbom.xlsm`).
 
-![Cấu hình email](images/g24_settings_email.png)
+![Cấu hình Email và Mẫu Form chuẩn](images/g24_settings_email.png)
 
-Khi "Chế độ Thử nghiệm" đang bật, mọi thư được chuyển tới người kiểm thử chứ không gửi cho người nhận thật (xem mục 4.5, 4.17 và mục 6). Cần tắt chế độ này khi dùng chính thức.
+Lưu ý: Khi **"Chế độ Thử nghiệm"** đang bật, mọi email gửi ra đều chuyển tới người kiểm thử thay vì người nhận thật (xem mục 4.5, 4.17 và mục 6).
 
 ## 4. Quy trình của Trưởng nhóm
 
-Màn hình "Trưởng Nhóm" có 4 tab: "1. Lập Dự Án & Phân Công", "2. Tải & Xử Lý Nguồn BOM", "3. Theo dõi tổng hợp file của phụ trách", "4. So Sánh BOM Tổng & Báo Cáo".
+Màn hình **"Trưởng Nhóm"** gồm **4 bước** dạng tab tuần tự: **`1. Lập Dự Án & Phân Công`**, **`2. Tải & Xử Lý Nguồn BOM`**, **`3. Theo dõi tổng hợp file của phụ trách`** và **`4. So Sánh BOM Tổng & Báo Cáo`**. Phía trên luôn hiển thị 4 thẻ KPI tổng quan (**Tổng số Model**, **Model đủ BOM**, **Tiến độ file CTTT**, **Trạng thái so sánh BOM**) và 3 nút tác vụ nhanh (**Tải BOM TC2412**, **Kiểm tra tiến độ CTTT**, **Xuất Excel**).
 
 ### 4.1 Bước 1. Lập dự án và phân công
 
-1. Chọn "Model máy": `Virgo`. Mã máy `110C3M3AK0` nằm ở bảng "1.2 Danh sách Mã Máy". Thư mục gốc đặt là `sample_data\run`.
-2. Ở bảng "1.3 Phân Công Nhân Sự Phụ Trách", chọn 9 phụ trách và gán công đoạn (DRUM, LSU, DLP, IMAGE, FUSER, DP, ISU, HONTAI, FRAME UNIT).
-3. Bấm "Khởi Tạo Thư Mục && Phân Công".
+Trong ví dụ dự án **Leo DMT** (hỗ trợ gộp đa biến thể *Multi-Variant* vào 1 dự án thống nhất):
 
-![Bước 1: cấu hình dự án](images/e01_step1_setup.png)
+1. Ở mục **1.1**, chọn **Model máy**: `Leo`, Giai đoạn sản xuất: **`DMT`** (mã thư mục giai đoạn `maT`) và chọn Thư mục gốc.
+2. Ở bảng **1.2 Danh sách Mã Máy**, thêm cả 2 mã máy cần so sánh: **`T10C213NL1`** (*LeoPRT*) và **`T10C2D3NL1`** (*LeoMFP*). Hệ thống tự nhận diện dòng máy `Leo` và lọc danh sách nhân sự theo dòng máy.
+3. Ở bảng **1.3 Phân Công Nhân Sự Phụ Trách**, chọn **10 kỹ sư PE** phụ trách dòng Leo (`Chinh_mecha1.1`, `Hung_mecha1.1`, `Khai_mecha1.1`, `KhiemA_mecha1.1`, `Minh_mecha2.1`, `Nghia_mecha1.1`, `Nguyet_mecha1.1`, `Phan_mecha1.1`, `Thuan_mecha1.1`, `VietA_mecha1.1`). Trong đó `Minh_mecha2.1` chỉ phụ trách biến thể `LeoMFP`.
+4. Bấm **"Khởi Tạo Thư Mục && Phân Công"**.
 
-Phần mềm báo:
+![Bước 1: Thiết lập dự án Leo DMT đa biến thể](images/e01_step1_setup.png)
 
-> Đã tạo xong danh sách BOM và các gói file CTTT của phụ trách được phân lập theo từng dòng máy: Model 'Virgo': 1 mã máy
-> Cấu trúc: <Thư mục gốc>\<Tên Model>\<Mã máy>\<Tên phụ trách>.xlsm
+Phần mềm tự động tạo cấu trúc thư mục tách riêng theo từng mã máy và tự động phân bổ đúng người phụ trách theo phân loại máy (*LeoPRT* 9 file `.xlsm`, *LeoMFP* 10 file `.xlsm`):
 
-![Bước 1: sau khi khởi tạo](images/e02_step1_created.png)
+> Đã tạo xong danh sách BOM và các gói file CTTT của phụ trách được phân lập theo từng dòng máy: Model 'Leo': 2 mã máy
+> Cấu trúc: `<Thư mục gốc>\Leo\<Mã máy>\<Tên phụ trách>.xlsm`
 
-Kết quả trong thư mục `Virgo\110C3M3AK0\`: 9 file `<tài khoản>.xlsm` (Chien_mecha1.2, Duong_mecha1.2, Hung_mecha1.1, Ly_mecha1.2, Nhung_mecha1.2, Thai_mecha1.2, Thuong_mecha1.2, Tu_mecha1.2, VietE_mecha1.2). Các file này được sao từ `formnguoidung.xlsm`.
+![Bước 1: Kết quả sau khi khởi tạo gói file phân công](images/e02_step1_created.png)
 
-**Tiếp tục dự án đang làm dở vào ngày hôm sau (v1.1.4):** Khi dừng công việc giữa chừng (ví dụ ở Bước 3 chờ phụ trách nộp file cho mã `110C103NL0`) và mở lại phần mềm vào hôm sau, Trưởng nhóm có thể tiếp tục ngay mà không phải làm lại Bước 1 & Bước 2 bằng 1 trong 3 cách:
-- Bấm nút **`Tiếp tục tại Bước 3: Theo dõi & Tổng hợp CTTT ➔`** trên thanh thông báo màu xanh tại mục 1.1.
-- Bấm nút **`📂 Mở Dự Án Đang Làm Dở...`** tại mục 1.1 để chọn dự án bất kỳ trên ổ đĩa và nhảy thẳng tới bước mong muốn.
-- Hoặc bấm trực tiếp vào tab **`3. Theo dõi tổng hợp file của phụ trách`** / nút **`Kiểm tra tiến độ CTTT`** ở góc trên bên phải.
+**Tiếp tục dự án đang làm dở vào ngày hôm sau (`ResumeProjectDialog`):**
+
+Khi quay lại phần mềm vào ngày tiếp theo, bạn không cần làm lại Bước 1 và Bước 2:
+
+- Nếu phát hiện file trạng thái `.ssbom_project.json`, thanh thông báo màu xanh ở mục 1.1 hiển thị nút **Tiếp tục nhanh** nhảy thẳng tới bước đang dừng (Bước 3 hoặc Bước 4).
+- Hoặc bấm **`📂 Mở Dự Án Đang Làm Dở...`** để mở hộp thoại quản lý dự án trên đĩa: hỗ trợ ô **tìm kiếm nhanh**, checkbox **Ẩn thư mục nháp / backup**, nút **Mở Thư Mục**, **Xóa Dự Án**, **Dọn Rác / Backup**, **Quét lại**, nút **Chọn Thư Mục Mã Máy Từ Ổ Đĩa...** (tự quét cả thư mục cha chứa nhiều mã máy trên LAN) và hộp chọn **Chuyển tới bước** trước khi bấm **`▶ Tiếp Tục Dự Án Đã Chọn`**.
+
+![Hộp thoại Mở Dự Án Đang Làm Dở hiển thị cả 2 mã Leo DMT](images/g36_resume_project.png)
 
 ### 4.2 Quản lý Model và Mã máy
 
-Bấm "Quản lý Model & Mã máy..." ở mục 1.1. Hộp thoại gồm 3 phần: chọn Model và giai đoạn sản xuất; danh sách mã máy 4 ký tự đã đăng ký của Model (ví dụ Virgo có 10 mã); nhóm email phụ trách các phòng ban (To, CC1, CC2...). Các nút: "Tạo Model Mới", "Tải lại Excel", "+ Bổ sung mã vào Model", "Lưu Nhóm Mail Vào Từ Điển", "Đưa Danh Sách Mã Này Vào Bảng 1.2", "Chọn Model Này".
+Bấm **"Quản lý Model & Mã máy..."** ở mục 1.1. Hộp thoại gồm 3 phần: chọn Model & Giai đoạn sản xuất; danh sách mã máy 4 ký tự đã đăng ký trong từ điển; và nhóm email nhận thông báo của từng bộ phận (`To`, `CC1`, `CC2`...). Các nút thao tác: `Tạo Model Mới`, `Tải lại Excel`, `+ Bổ sung mã vào Model`, `Lưu Nhóm Mail Vào Từ Điển`, `Đưa Danh Sách Mã Này Vào Bảng 1.2` và `Chọn Model Này`.
 
-![Quản lý Model và Mã máy](images/g16_model_manager.png)
+![Hộp thoại Quản lý Model và Mã máy](images/g16_model_manager.png)
 
 ### 4.3 Quản lý nhân sự
 
-Bấm "Quản lý nhân sự..." ở mục 1.3. Hộp thoại "Danh mục Nhân sự Kỹ thuật Sản xuất" liệt kê thành viên (47 người trong ví dụ), có ô tìm theo tên hoặc mã tài khoản, lọc phòng ban, lọc "Chỉ đang hoạt động". Bên phải là form thông tin chi tiết với các nút "+ Thêm thành viên mới", "Cập nhật thông tin", "Xóa thành viên", "Làm mới ô nhập". Phía dưới: "Đồng bộ & Nạp lại từ CSDL", "Nạp lại từ Excel (Refresh)", "Ghi sang Danhsachthanhvien.xlsm", "Mở File Excel". Dữ liệu dùng chung nằm trong CSDL mạng `ssbom_master.db`.
+Bấm **"Quản lý nhân sự..."** ở mục 1.3. Cửa sổ **"Danh mục Nhân sự Kỹ thuật Sản xuất"** đọc đồng bộ trực tiếp từ CSDL SQLite dùng chung mạng LAN (`ssbom_master.db`):
 
-![Quản lý nhân sự](images/g15_roster.png)
+- **Tìm kiếm và Lọc đa chiều:** Tìm theo tên hoặc tài khoản, lọc theo **Phòng ban** (`Cơ 1.1`, `Cơ 1.2`, `Cơ 2`, `Cơ 3`, `Điện`, `PTHTCT`), lọc theo **`Loại máy:`** (`Leo`, `Virgo`, `Iris`...), và hộp kiểm **Chỉ đang hoạt động**.
+- **Chỉnh sửa thông minh không mất dữ liệu (`Auto-Staged`):** Nhấp đúp sửa trực tiếp ô trên bảng hoặc sửa ở bảng chi tiết bên phải; mỗi dòng sửa được đánh dấu màu vàng hổ phách vào bộ đệm `_dirty_records` và giữ nguyên khi chuyển sang xem/sửa người khác.
+- **Sửa hàng loạt (`Batch Edit`):** Giữ `Ctrl` hoặc `Shift` chọn nhiều kỹ sư để gán nhanh Phòng ban / Công đoạn / Dòng máy (nối thêm hoặc thay thế), sau đó bấm **`💾 Cập nhật tất cả (N)`** 1 lần duy nhất để ghi vào SQLite, hoặc dùng các nút `+ Thêm thành viên mới`, `Xóa thành viên`, `Ghi sang Danhsachthanhvien.xlsm`.
+
+![Quản lý danh sách nhân sự kỹ thuật](images/g15_roster.png)
 
 ### 4.4 Quét kế hoạch PCD
 
-Bấm "Quét Kế Hoạch PCD" ở mục 1.1. Hộp thoại có 3 phần: thông tin kế hoạch sản xuất tháng (chọn năm, tháng, file kế hoạch Excel; nút "Tải Tự Động Từ SharePoint", "Mở SharePoint PCD...", "Quét Dữ Liệu"); danh sách mã máy mới tìm được; thiết lập khởi tạo và gửi email. Nút cuối "Khởi Tạo Thư Mục & Sinh Gói File Làm Việc Cho Mã Đã Chọn" tạo thư mục cho các mã được chọn.
+Bấm **"Quét Kế Hoạch PCD"** ở mục 1.1 để quét các mã máy mới phát sinh từ file kế hoạch sản xuất hàng tháng (hỗ trợ tải từ SharePoint hoặc chọn file Excel cục bộ), kiểm tra danh sách mã mới tìm thấy và bấm **"Khởi Tạo Thư Mục & Sinh Gói File Làm Việc Cho Mã Đã Chọn"** để lập thư mục hàng loạt.
 
-![Quét kế hoạch PCD](images/g17_pcd_scan.png)
+![Hộp thoại Quét Kế Hoạch PCD](images/g17_pcd_scan.png)
 
-Chưa chạy chức năng này với file kế hoạch thật (không có file kế hoạch tháng khi làm tài liệu). Ảnh cho thấy hộp thoại khi chưa có dữ liệu.
+*(Chưa chạy quét với file kế hoạch sản xuất thật khi lập tài liệu này; ảnh chụp giao diện thực tế hộp thoại ở trạng thái chờ file.)*
 
 ### 4.5 Gửi mail phân công cho phụ trách
 
-Bấm "Gửi Mail Phụ Trách" ở mục 1.1. Phần mềm mở cửa sổ xem trước thư (người nhận, CC, tiêu đề, nội dung HTML) với các nút "Mở trong Microsoft Outlook" và "Gửi trực tiếp qua Outlook".
+Bấm **"Gửi Mail Phụ Trách"** ở mục 1.1. Phần mềm tự ghép danh sách người nhận theo phân loại máy (`LeoPRT` / `LeoMFP`), mở khung xem trước nội dung chuẩn hóa có thanh công cụ chỉnh sửa trực tiếp (**Rich Text Editor**: Font, cỡ chữ, **B/I/U**, màu chữ, **tô vàng**, căn lề, danh sách, chèn bảng, `Khôi phục mẫu`) cùng 2 nút **`Mở trong Microsoft Outlook`** và **`Gửi trực tiếp qua Outlook`**.
 
-![Thư phân công](images/g18_mail_assign.png)
+![Hộp thoại xem trước và gửi thư phân công phụ trách](images/g18_mail_assign.png)
 
-Trong ảnh, "Chế độ Thử nghiệm" đang bật: thư được chuyển tới người kiểm thử, phần đầu thư ghi người nhận thực tế khi chạy chính thức. Chưa gửi thư thật khi làm tài liệu.
+*(Khi "Chế độ Thử nghiệm" bật, đầu thư hiển thị banner chuyển hướng về địa chỉ kiểm thử cùng danh sách người nhận thực tế khi chạy chính thức; không gửi thư thật khi lập tài liệu.)*
 
 ### 4.6 Bước 2. Tải và xử lý nguồn BOM
 
-Bảng "2.2 Bảng Trạng Thái Nguồn Dữ Liệu" ban đầu báo "Thiếu file" ở cả cột PLM TC24 và SAP R3 CS12. Dưới bảng có các nút: "Tải BOM Tự Động (PLM TC24 / SAP R3)", "Nạp Tệp Sẵn Có Từ Ổ Đĩa", "Lọc BOM TC24 Level 1..6 & Sao Lưu", "Cấu Hình Bộ Lọc BOM", "Tạo Lọc Trực Quan", "Lọc Lại File Có Sẵn...", "Làm mới trạng thái".
+Ban đầu bảng **"2.2 Bảng Trạng Thái Nguồn Dữ Liệu"** hiển thị **`Thiếu file`** cho cả cột `PLM TC24` và `SAP R3 CS12`. Phía dưới có đầy đủ bộ nút: `Tải BOM Tự Động (PLM TC24 / SAP R3)`, `Nạp Tệp Sẵn Có Từ Ổ Đĩa`, `Lọc BOM TC24 Level 1..6 & Sao Lưu`, `Cấu Hình Bộ Lọc BOM`, `Tạo Lọc Trực Quan`, `Lọc Lại File Có Sẵn...`, `Làm mới trạng thái`.
 
-![Bước 2: chưa có file](images/e03_step2_before.png)
-
-Có hai cách đưa file nguồn vào: tải tự động từ PLM/SAP (mục 4.7), hoặc nạp file đã có trên ổ đĩa (mục 4.8).
+![Bước 2: Bảng trạng thái nguồn BOM trước khi nạp](images/e03_step2_before.png)
 
 ### 4.7 Tải BOM tự động từ PLM (Teamcenter) và SAP R3
 
-Bấm "Tải BOM Tự Động (PLM TC24 / SAP R3)" ở Bước 2, hoặc nút "Tải BOM (PLM/SAP)" trên thanh công cụ (`Ctrl+D`). Hộp thoại có phần hướng dẫn 3 bước ngay đầu:
+Bấm **"Tải BOM Tự Động (PLM TC24 / SAP R3)"** hoặc **`Ctrl+D`** để mở hộp thoại tải BOM tự động 3 bước:
 
-1. Dán danh sách mã máy/BOM vào ô bên dưới.
-2. Chọn ngày hiệu lực nếu cần tải từ SAP R3 (Teamcenter TC24 tự động lấy BOM mới nhất, không cần ngày).
-3. Bấm nút ở thanh dưới cùng để tải.
+1. Dán danh sách mã máy/BOM (tự chuẩn hóa mã 10 ký tự khi có kèm ghi chú ngày tháng như `110C2G2US1. 13.11`), hoặc bấm:
+   - **`Quét & Nạp mã...`**: quét thư mục hoặc dự án hiện tại để lọc nhanh mã còn thiếu PLM/R3 (`Tất cả`, `Chỉ thiếu R3`, `Chỉ thiếu PLM`, `Đã đủ cả 2`).
+   - **`📁 Đồng bộ vào folder máy...`**: phân phối nhanh các file `PLM_*` / `R3_*` rời từ một thư mục bất kỳ vào đúng các folder mã máy đã khởi tạo (tự lưu bản cũ vào `capnhat/old/`).
+   - Hoặc bấm trực tiếp nút trên **Banner thông minh màu xanh** khi mở từ dự án đang chạy (ví dụ `Phát hiện 2/2 thư mục máy mới trong Leo` → **`🆕 Nạp 2 mã mới`**, **`⚡ Nạp tất cả (2)`**, **`📂 Chi tiết...`**).
+2. Chọn các tùy chọn thông minh:
+   - **`Tự động áp dụng Bộ lọc BOM (BolocBom) theo từng loại máy ngay sau khi tải`**.
+   - **`Tự động tải & gộp BOM Second Source (Substitutes 3V...) cho dòng máy Iris*`** (trong tab **Siemens Teamcenter (TC24)**, cùng **`Tự động chuẩn hóa 14 cột tiêu chuẩn`**).
+   - Trong tab **SAP R3**: cấu hình `Plant`, `BOM Usage`, `Alternative`, ngày hiệu lực mặc định, checkbox **`Nhập ngày hiệu lực riêng cho từng mã`** (khi mỗi mã cần một ngày hiệu lực khác nhau) và checkbox **`Tự động thoát tài khoản & đóng SAP GUI sau khi tải xong`**.
+3. Bấm **`Tải đồng thời cả PLM & SAP R3`**, **`Chỉ tải BOM PLM (TC24)`** hoặc **`Chỉ tải BOM SAP R3`**. Sau khi tải xong, có thể bấm **`📤 Gửi nhật ký lỗi`** nếu gặp sự cố, hoặc nút gợi ý **`🔄 Mở Cập nhật BOM kế thừa ngay`** nếu máy đó đã có BOM Tổng.
 
-![Hộp thoại tải BOM, tab Teamcenter](images/g01_plm_download_tc24.png)
+![Hộp thoại Tải BOM tự động - Tab Teamcenter TC24](images/g01_plm_download_tc24.png)
 
-Các thành phần:
+![Hộp thoại Tải BOM tự động - Tab SAP R3](images/g02_plm_download_sap.png)
 
-- "Dòng máy / Model": mặc định "Tự động nhận diện theo mã BOM" (từ v1.0.8 hỗ trợ cả các mã máy Prototype / DMT / PMT như `T10C172US0`, `P10...` và tự động nhận diện dòng máy Leo cho dải mã `0C17..0C2F`).
-- Ô chọn "Tự động áp dụng Bộ lọc BOM (BolocBom) theo từng loại máy ngay sau khi tải".
-- "Quét Nạp mã...", "Dán từ Clipboard", "Xóa hết": nhập danh sách mã. Khi thư mục máy đã có mã, phần mềm gợi ý "Tìm thấy 1 mã BOM trong thư mục Virgo" kèm nút "Nạp tất cả (1)" và "Chi tiết...".
-- Tab "Siemens Teamcenter (TC24)": tài khoản tải TC24 và "Tự động chuẩn hóa 14 cột tiêu chuẩn" cho PLM. Ở v1.0.9, quy trình tải TC24 xuất trực tiếp từ nút gốc cây BOM (Root Assembly), bỏ thao tác `Select All` gây đơ bảng ảo, và tự động cô lập phiên trình duyệt Edge cho từng mã khi tải hàng loạt các BOM nặng (>6,000 dòng).
-- Tab "SAP R3": "Mã nhà máy (Plant)", "BOM Usage", "Alternative (Alt)", "Ngày hiệu lực".
-- Thanh dưới: "Tải đồng thời cả PLM & SAP R3", "Chỉ tải BOM PLM (TC24)", "Chỉ tải BOM SAP R3", "Đóng".
+![Hộp thoại Quét và Nạp mã máy từ thư mục/dự án](images/g03_bom_scan.png)
 
-![Hộp thoại tải BOM, tab SAP R3](images/g02_plm_download_sap.png)
-
-Tài khoản, mật khẩu và các thông số kết nối lấy từ "Cấu hình hệ thống" (mục 3.2). Cần điền và bấm "Kiểm tra kết nối" trước.
-
-**Chưa chạy:** việc tải thật từ Teamcenter và SAP cần tài khoản và kết nối mạng, nên khi làm tài liệu chỉ mở hộp thoại để chụp ảnh. Phần mô tả ở trên dựa trên giao diện thực tế, không dựa trên một lần tải thành công.
-
-**Quét mã máy từ thư mục hoặc dự án:** nút "Quét Nạp mã..." mở hộp thoại quét. Hộp thoại quét mã máy từ một thư mục hoặc từ dự án hiện tại và cho biết từng mã đã có file PLM, file R3 hay chưa. Có các bộ lọc nhanh "Tất cả", "Chỉ thiếu R3", "Chỉ thiếu PLM", "Đã đủ cả 2", và các nút "Lọc lại file có sẵn..." và "Nạp vào danh sách tải".
-
-![Quét mã máy/BOM](images/g03_bom_scan.png)
+*(Khi lập tài liệu không đăng nhập trực tiếp vào Teamcenter và SAP R3; ảnh chụp ghi nhận giao diện và dữ liệu ngữ cảnh thực tế của dự án Leo DMT ở trạng thái sẵn sàng tải.)*
 
 ### 4.8 Nạp file BOM có sẵn từ ổ đĩa
 
-1. Bấm "Nạp Tệp Sẵn Có Từ Ổ Đĩa", chọn file PLM và file R3.
-2. Phần mềm báo: "Đã nạp và phân tuyến 2 tệp vào các thư mục máy tương ứng." Cả hai cột chuyển sang "Sẵn sàng" (PLM 123 KB, R3 175 KB).
+Trong ví dụ Leo DMT offline sandbox:
 
-![Bước 2: đã nạp file](images/e04_step2_imported.png)
+1. Bấm **"Nạp Tệp Sẵn Có Từ Ổ Đĩa"** và chọn bộ file nguồn mốc **`13/11/2026`** cho `T10C213NL1` (PLM thô `2.217` dòng, `543.172 byte` + `R3_T10C213NL1_13_11_2026.xls`, `212.714 byte`) và `T10C2D3NL1` (PLM thô `3.121` dòng + `R3_T10C2D3NL1_13_11_2026.xls`). Phần mềm chuẩn hóa định tuyến tự động vào từng thư mục máy và chuyển trạng thái cả 2 máy sang **`Sẵn sàng`**.
 
-3. Bấm "Lọc BOM TC24 Level 1..6 & Sao Lưu". Phần mềm báo: "Đã hoàn thành lọc BOM Level 1..6 và sao lưu 1 tệp vào backupTC14full/."
+![Bước 2: Sau khi nạp file PLM và R3 cho cả 2 máy Leo](images/e04_step2_imported.png)
 
-Trong lần chạy này file PLM có 1890 dòng trước khi lọc và 1878 dòng sau khi lọc.
+2. Bấm **"Lọc BOM TC24 Level 1..6 & Sao Lưu"**. Phần mềm sao lưu bản thô vào `backupTC14full/` và áp dụng **`49 quy tắc BolocBom`** của Model **`Leo`**:
+   - **`T10C213NL1`**: `2.217 dòng → 939 dòng` (**cắt `1.278` dòng linh kiện con**, còn `61.528 byte`).
+   - **`T10C2D3NL1`**: `3.121 dòng → 1.207 dòng` (**cắt `1.914` dòng**).
 
-![Bước 2: sau khi lọc](images/e05_step2_filtered.png)
+![Bước 2: Sau khi chạy lọc BOM Level 1..6](images/e05_step2_filtered.png)
 
 ### 4.9 Cấu hình bộ lọc BOM PLM (BolocBom)
 
-Bộ lọc là danh sách các cụm/linh kiện con cần loại bỏ khi phân rã BOM PLM của từng dòng máy. Bấm "Quản lý Bộ lọc BOM PLM" trên thanh công cụ, hoặc "Cấu Hình Bộ Lọc BOM" ở Bước 2.
+Bấm **"Quản lý Bộ lọc BOM PLM"** (`Ctrl+B`) hoặc **"Cấu Hình Bộ Lọc BOM"** ở Bước 2:
 
-Hộp thoại gồm: danh sách dòng máy bên trái (kèm số quy tắc, ví dụ Virgo 77 quy tắc); bảng quy tắc bên phải (Tên Linh Kiện / Cụm, Chế Độ Khớp "Chính xác (Full)" hoặc "Chứa từ (Part)", Mã Part, Ghi chú, nút sửa/xóa); form "Thêm Mới Quy Tắc Lọc". Dữ liệu lưu tập trung trên CSDL dùng chung qua LAN (nhãn "LAN Server (UNC)" ở góc trên).
+- **Danh sách Model bên trái:** Hiển thị toàn bộ các dòng máy kèm số lượng quy tắc (ví dụ `Leo (49 quy tắc)`). Các dòng máy đã lưu cây BOM mẫu trên CSDL LAN `ssbom_master.db` hiển thị kèm **huy hiệu `🌳`** và tooltip nguồn file + ngày cập nhật.
+- **Bảng quy tắc bên phải:** Hiển thị Tên Linh Kiện / Cụm, Chế độ khớp (`Chính xác (Full)` hoặc `Chứa từ (Part)`), Mã Part, Ghi chú, thao tác Sửa/Xóa và form thêm quy tắc mới, đồng bộ qua LAN Server (UNC).
+- **Cụm nút đáy:** `Áp Dụng Cho File Có Sẵn...`, **`🌳 Xem / Sửa Trên Cây BOM...`**, `Nhập từ Excel (Sheet BolocBom)`, `Xuất ra Excel`, `Khôi Phục Mặc Định`, `Đóng`.
 
-Các nút phía dưới: "Áp Dụng Cho File Có Sẵn...", "Tạo Lọc Trực Quan Từ Cây BOM...", "Nhập từ Excel (Sheet BolocBom)", "Xuất ra Excel", "Khôi Phục Mặc Định", "Đóng".
+![Hộp thoại Cấu hình Bộ lọc BOM PLM với dòng Leo (49 quy tắc)](images/g04_filter_config.png)
 
-![Cấu hình bộ lọc BOM](images/g04_filter_config.png)
+### 4.10 Xem và sửa bộ lọc trực quan trực tiếp trên cây BOM
 
-### 4.10 Tạo bộ lọc trực quan từ cây BOM
+Bấm **`🌳 Xem / Sửa Trên Cây BOM...`** trong Cấu hình Bộ lọc BOM (hoặc "Tạo Lọc Trực Quan" ở Bước 2):
 
-Bấm "Tạo Lọc Trực Quan" ở Bước 2. Hộp thoại cho phép nạp file PLM Full (nút "Nạp Tệp BOM PLM Full"), xem cây BOM theo cấp (Level), mở/thu gọn cấp ("Cấp 1-2", "Mở rộng tất cả", "Thu gọn tất cả"), tìm kiếm, rồi chọn trực tiếp các cụm Phantom hoặc cụm lắp ráp cần loại bỏ. Cột "Quy Tắc Lọc Áp Dụng" cho biết dòng nào đang bị quy tắc nào áp dụng. Thanh dưới cùng hiện tổng linh kiện, số linh kiện sau khi lọc và số cụm bị áp quy tắc; nút "Lưu Vào Bộ Lọc Của Model" lưu lựa chọn thành quy tắc.
+1. **Dựng cây tức thì từ Snapshot LAN:** Đối với các model đã từng nạp file mẫu (như **`Leo`**), cây BOM phân cấp đầy đủ được giải nén tức thì từ `ssbom_master.db` mà không cần chọn lại file Excel (`📁 Nạp Tệp BOM PLM Full` chỉ cần dùng 1 lần đầu hoặc khi muốn cập nhật cây BOM mới).
+2. **Xem & Sửa quy tắc theo `rule.id` gốc:** Hỗ trợ thu/mở nhanh (`Cấp 1-2`, `Mở rộng tất cả`, `Thu gọn tất cả`), lọc **`Chỉ xem cụm bị áp quy tắc`**, đổi chế độ (`— Bình thường (Giữ)` ↔ `Cắt con` ↔ `Bỏ cả cụm`) giữ nguyên `Part_name`/`Full_name` và không tạo quy tắc trùng.
+3. **Tab 2 (`📋 Quy Tắc Chưa Khớp`):** Hiển thị toàn bộ quy tắc trong DB của Model đó nhưng không có trên biến thể cây đang mở (ví dụ quy tắc dành cho máy khác trong họ Leo) để rà soát hoặc xóa bớt.
+4. **Lưu vi phân (`diff-save`):** Bấm **`💾 Lưu Vào Bộ Lọc Của Model`** chỉ lưu phần thay đổi và tự động làm mới bảng quy tắc cha.
 
-![Tạo lọc trực quan](images/g05_visual_builder.png)
-
-Trong ví dụ, cây PLM của `110C3M3AK0` có 1,889 linh kiện; với 77 quy tắc của Virgo, 21 cụm bị áp quy tắc và còn lại 1,879 linh kiện theo số hiển thị trong hộp thoại.
+![Cây BOM trực quan Model Leo kèm Tab Quy Tắc Chưa Khớp](images/g34_visual_builder_edit_tree.png)
 
 ### 4.11 Áp dụng bộ lọc cho file có sẵn
 
-Dùng khi đã có file PLM trên ổ đĩa và chỉ cần chạy lại bộ lọc mà không phải tải lại từ Teamcenter. Bấm "Áp dụng bộ lọc cho file có sẵn" trên thanh công cụ, hoặc "Lọc Lại File Có Sẵn..." ở Bước 2.
+Bấm **"Áp dụng bộ lọc cho file có sẵn"** (`Ctrl+Shift+B`) hoặc **"Lọc Lại File Có Sẵn..."** để lọc lại các file `PLM_*.xlsx` có sẵn trên đĩa mà không cần tải lại từ Teamcenter.
 
-1. Chọn nguồn: quét cả thư mục, hoặc chọn một hay nhiều file Excel. Có tùy chọn quét cả thư mục con và chỉ nhận file có tiền tố "PLM_".
-2. Chọn dòng máy (hoặc để phần mềm tự nhận theo tên file/thư mục). Hộp thoại cho biết số quy tắc đang áp dụng (ví dụ "Có 77 quy tắc đang áp dụng cho [Virgo]").
-3. Chọn cách ghi: "Tự động tạo bản sao lưu (.bak) trước khi cắt tỉa" và "Ghi đè trực tiếp lên tệp gốc" hoặc "Lưu thành tệp mới (*_filtered.xlsx)".
-4. Bấm "Bắt Đầu Lọc BOM".
+1. Chọn file/thư mục nguồn, chọn Model (ví dụ **`Leo`** — đang có **`49 quy tắc`**), chọn cơ chế ghi đè (tự động tạo bản sao lưu trước khi cắt tỉa vào `backup_before_filter/`) hoặc xuất sang tệp `*_filtered.xlsx`.
+2. Trên bản sao thô **`PLM_T10C213NL1.xlsx`**: trước lọc **`2.217 dòng` → sau lọc `939 dòng`** (**đã cắt `1.278` dòng linh kiện con**), đồng thời tạo bản sao lưu có dấu thời gian trong `backup_before_filter/`.
 
-![Lọc file có sẵn: trước khi chạy](images/g06_standalone_before.png)
+![Áp dụng bộ lọc cho file PLM Leo có sẵn: Trước khi lọc](images/g06_standalone_before.png)
 
-Hộp thoại có cảnh báo: chỉ xóa thêm được các dòng còn sót; dòng đã bị xóa khỏi file sẽ không tự khôi phục, muốn lấy lại cần dùng bản sao lưu hoặc tải lại từ Teamcenter.
-
-Kết quả chạy trên bản sao file PLM của ví dụ:
-
-> Hoàn tất (77 quy tắc): Ban đầu 1,890 dòng -> Còn lại 1,878 dòng (Đã cắt 12 dòng linh kiện con).
-> Kết thúc: Đã xử lý 1/1 tệp (1 thành công, 0 lỗi). Tổng số dòng đã cắt tỉa: 12 dòng.
-
-Phần mềm tạo bản sao lưu trước khi ghi đè (`PLM_110C3M3AK0_<ngày giờ>.xlsx`, nằm trong thư mục `backup_before_filter`).
-
-![Lọc file có sẵn: sau khi chạy](images/g07_standalone_after.png)
+![Áp dụng bộ lọc cho file PLM Leo có sẵn: Sau khi lọc 2217 -> 939 dòng](images/g07_standalone_after.png)
 
 ### 4.12 Bước 3. Phụ trách nhập liệu (màn hình "Thành Viên Công Đoạn")
 
-Phần này do từng kỹ sư làm trên máy của mình. Trong ví dụ, mỗi tài khoản được nhập lần lượt trên cùng một máy.
+Mỗi kỹ sư PE mở không gian **"Thành Viên Công Đoạn"** trên máy cá nhân (hệ thống bước 1–2–3 ở phía trên):
 
-1. Mở file phân công của mình (nút "Mở file phân công..."). Màn hình hiện tên phụ trách, mã máy, phòng ban và trạng thái "CHƯA HOÀN THÀNH (Q2 TRỐNG)".
-2. Nhập danh sách linh kiện ở tab "1. Linh kiện CTTT (A:N)" (nút "Thêm dòng" hoặc "Nhập từ Excel/CSV...").
+1. Bấm **`Mở file phân công...`** (hoặc **`Chọn thư mục máy...`**) để mở tệp `.xlsm` của mình — ví dụ **`Nguyet_mecha1.1.xlsm`** của máy **`T10C213NL1`** (*Leo*). Màn hình hiển thị trạng thái **`⌛ CHƯA HOÀN THÀNH (Q2 TRỐNG)`**; nếu file đang bị khóa chỉ đọc, bấm **`Mở khóa chỉnh sửa file`** (`Unlock`).
+2. Ngoài thao tác trên file CTTT, thanh thông tin phân công cung cấp sẵn **5 nút tác vụ nhanh**: **`Nạp PLM & R3 đối chiếu...`**, **`Cập nhật BOM (PLM/R3)...`**, **`🔍 Xem Nhanh Sai Khác CTTT`**, **`✅ So Sánh Rev List`**, giúp thành viên tự kiểm tra số lượng & Revision ngay trên không gian làm việc của mình.
+3. Không gian nhập liệu gồm **3 tab**:
+   - **Tab `1. Linh kiện CTTT (A:N)`:** Nhập danh sách linh kiện bằng **`Thêm dòng`**, **`Nhập từ Excel/CSV...`**, hoặc **`Dán Clipboard`** trực tiếp từ Excel (`Nguyet_mecha1.1` nhập **`182` dòng** trên `T10C213NL1` và `193` dòng trên `T10C2D3NL1`).
 
-![Bước 3: nhập linh kiện](images/e07_member_entered.png)
+![Màn hình Thành Viên Công Đoạn: Nguyet_mecha1.1 nhập 182 dòng CTTT](images/e07_member_entered.png)
 
-3. Bấm "Kiểm tra Sơ bộ (Self-Check PLM & R3)" để đối chiếu số lượng với PLM và R3.
+   - **Tab `2. Quản lý MSI (35 Unit)`:** Quản lý Barcode & 3 ký tự cố định MSI cho 35 cụm Unit / Hontai với khung **Chỉnh sửa nhanh dòng MSI được chọn** và nút `Cập nhật vào bảng MSI` / `Đặt lại 35 Unit`.
+   - **Tab `3. Nhãn LCP 7980 / 7990`:** Quản lý thông tin tem nhãn LCP 7980 & nhãn cao áp 7990 cùng thông số quy cách dán nhãn (`Thêm dòng nhãn`, `Xóa dòng nhãn`, `Xóa hết nhãn`).
 
-![Bước 3: sau Self-Check](images/e08_member_selfcheck.png)
+![Tab 2 Quản lý MSI 35 Unit và Tab 3 Nhãn LCP 7980/7990 trên màn hình Thành viên](images/g38_member_msi_label.png)
 
-4. Bấm "Xác nhận Hoàn Thành (đóng dấu Q2 = OK)". Nếu còn linh kiện sai khác chưa điền "Giải thích", phần mềm hỏi có tiếp tục không. Sau khi đồng ý, phần mềm báo:
+4. Bấm **`Kiểm tra Sơ bộ (Self-Check PLM & R3)`** để đối chiếu nhanh số lượng và Revision các dòng mình phụ trách với file PLM và SAP R3 tổng của máy. *(Lưu ý về cách đánh giá các cụm dùng chung khi Self-Check: xem Mục 6).*
 
-> Đã đóng dấu Q2 = OK và lưu file thành công!
+![Màn hình Thành viên sau khi bấm Self-Check PLM & R3](images/e08_member_selfcheck.png)
 
-![Bước 3: đã xác nhận](images/e09_member_submitted.png)
+5. Bấm **`Xác nhận Hoàn Thành (Đóng dấu Q2 = OK)`**. Phần mềm đóng dấu **`Q2 = OK`** vào sheet `CTTT` và lưu tệp an toàn.
 
-Trong ví dụ, số linh kiện của 9 phụ trách lần lượt là: Duong 312, Ly 481, Nhung 356, Hung 87, VietE 109, Tu 210, Thai 281, Chien 307, Thuong 55 (tổng 2198).
+![Màn hình Thành viên sau khi xác nhận hoàn thành Q2 = OK](images/e09_member_submitted.png)
+
+*(Trong ví dụ sandbox Leo DMT, cả `9` file của `T10C213NL1` = `724` dòng CTTT và `10` file của `T10C2D3NL1` = `938` dòng CTTT được nạp đủ dữ liệu thực tế từ `LEO\DMT_BOM`.)*
 
 ### 4.13 Theo dõi và tổng hợp (tab 3)
 
-Tab 3 liệt kê từng phụ trách và trạng thái file. Bấm "Quét trạng thái ngay" để cập nhật.
+Quay lại màn hình Trưởng Nhóm, tab **`3. Theo dõi tổng hợp file của phụ trách`**:
 
-Khi cả 9 file có Q2 = OK, thanh trạng thái hiện "Hoàn tất 100% (9/9 file đạt OK). Sẵn sàng tổng hợp dữ liệu." và nút "TỔNG HỢP DỮ LIỆU THÀNH VIÊN" sáng lên.
+- Hỗ trợ lọc theo mã máy (`Lọc mã máy`), **`Quét trạng thái ngay`**, **`Đồng bộ DS Phụ trách`** (bổ sung gói mới hoặc dọn file kỹ sư bỏ phân công sang `phutrach/old_removed/`) và checkbox **`Tự động quét mỗi 15 giây`**.
+- Khi cả 19/19 file phân công (`9` file `T10C213NL1` + `10` file `T10C2D3NL1`) đạt `Q2 = OK`, thanh trạng thái báo **`✓ Hoàn tất 100% (19/19 file đạt OK). Sẵn sàng tổng hợp dữ liệu.`** và nút **`TỔNG HỢP DỮ LIỆU THÀNH VIÊN`** sáng lên.
+- Bấm tổng hợp: phần mềm gom tổng cộng **`1.662` dòng linh kiện thực tế** (`724` dòng cho `T10C213NL1` gồm *Chinh 88, Hung 62, Khai 0, KhiemA 11, Nghia 45, Nguyet 182, Phan 15, Thuan 129, VietA 192*; và `938` dòng cho `T10C2D3NL1` bổ sung thêm *Minh_mecha2.1 118 dòng*).
 
-![Bước 3 (Trưởng nhóm): 9/9 OK](images/e11_step3_all_ok.png)
+![Bước 3: Hoàn tất 19/19 file OK sẵn sàng tổng hợp](images/e11_step3_all_ok.png)
 
-Bấm "TỔNG HỢP DỮ LIỆU THÀNH VIÊN". Kết quả trong ví dụ: 2198 dòng được tổng hợp. Từ v1.0.7, phần mềm chỉ coi một file là đã nộp khi ô Q2 = OK; file mới tạo từ mẫu, chưa nhập linh kiện, vẫn hiện "Chưa hoàn thành". Cột "Số LK" là số linh kiện thực tế (đếm theo Mã linh kiện).
+### 4.14 Bước 4. Bảng Kanban trạng thái, tìm kiếm nhanh & Tạo file BOM tổng đơn lẻ / hàng loạt (tab 4)
 
-### 4.14 Bước 4. Tạo file BOM tổng (tab 4)
+Tại mục **`4.1 Khởi Tạo File So Sánh BOM Tổng (form_ssbom.xlsm) & Pivot Tables`**:
 
-Tab 4, mục "4.1 Khởi Tạo File So Sánh BOM Tổng", mã máy `110C3M3AK0`. Trước khi tạo, dòng trạng thái ghi "Chưa tạo file BOM tổng hợp."
+- **Bảng Kanban 2 cột:** Tự động liệt kê toàn bộ mã máy của dự án thành 2 cột: **`⏳ Chưa có BOM Tổng`** (bên trái) và **`✅ Đã có BOM Tổng`** (bên phải). Mỗi thẻ hiển thị sẵn dung lượng, thời gian cập nhật, số phụ trách và 3 nút 1 chạm: **`📊 Mở BOM`**, **`🔍 Xem Nhanh`**, **`📂 Thư mục`**.
+- **Tìm kiếm & Chế độ Form:** Ô **`🔍 Tìm nhanh mã BOM / Model...`**, combobox `Mã máy đang xử lý` hỗ trợ gõ tìm kiếm thông minh, lựa chọn **`Form chuẩn PE (form_ssbom.xlsm)`** (mặc định — 11 cột `A..K`, bảo toàn 100% VBA macro và PivotTable; có nút **`📁 Đổi mẫu...`**) hoặc **`Form hiện đại (Python)`**.
+- **Tạo đơn lẻ hoặc hàng loạt:** Sau khi tạo xong cho `T10C2D3NL1` (khi đó Kanban hiển thị 1 máy chờ + 1 máy xong như ảnh dưới), chọn `T10C213NL1` và bấm **`Tạo File BOM Tổng & Refresh Pivot Tables`** (hoặc dùng **`⚡ Chọn chưa có BOM` → `⚡ Tạo BOM Tổng Hàng Loạt`**):
+  - Kết quả sinh **`BOM_T10C213NL1.xlsm`** (**`1.442.242 byte`** / `1.408 KB`, **`7` sheet**, **`3` PivotTable**, giữ nguyên `vbaProject.bin`) và **`BOM_T10C2D3NL1.xlsm`** (**`1.490.375 byte`**). Các file thô tự động được sắp xếp gọn vào `capnhat\old\` và `phutrach\`.
 
-![Bước 4: trước khi tạo](images/e13_step4_before.png)
+![Bước 4: Bảng Kanban khi 1 máy đã tạo và 1 máy chờ tạo BOM Tổng](images/e13_step4_before.png)
 
-Bấm "Tạo File BOM Tổng && Refresh Pivot Tables". Dòng trạng thái đổi thành "Đã tạo xong file: BOM_110C3M3AK0.xlsm (168 KB)".
+![Bước 4: Cả 2 máy Leo DMT đã tạo xong BOM Tổng trên cột Đã có BOM Tổng](images/e14_step4_generated.png)
 
-![Bước 4: đã tạo file](images/e14_step4_generated.png)
+### 4.14b Hoàn tác file nguồn BOM (Undo — lôi file phụ trách & PLM/R3 ra ngoài thư mục BOM)
 
-File được lưu tại `Virgo\110C3M3AK0\BOM_110C3M3AK0.xlsm`. Các nút "Mở File BOM Tổng" và "Mở Thư Mục Máy" mở file và thư mục này.
+Khi cần chỉnh sửa lại file thành viên hoặc nguồn `PLM` / `R3` sau khi đã gộp BOM Tổng:
 
-File 168 KB này được tạo khi tắt kết nối Excel (COM), chưa mở bằng Excel nên chưa kiểm tra nội dung. Phần cập nhật BOM ở mục 4.15 dùng file BOM mẫu đầy đủ (có macro, 3,2 MB) và chạy với Excel thật.
+1. Tích chọn các mã máy trên Kanban và bấm **`↩ Hoàn tác file nguồn`** (hoặc bấm **`📂 Chọn thư mục ngoài Undo...`** để quét một thư mục độc lập hoặc nhiều nhánh như `LEO\DMT_BOM`).
+2. Hộp thoại **Xem Trước & Xác Nhận** hiển thị số file phụ trách (`T10C213NL1`: 9 file, `T10C2D3NL1`: 10 file), nguồn `PLM/R3`, file `BOM_*.xlsm` và trạng thái kiểm tra xung đột (`✓ Sẵn sàng hoàn tác`; tự khóa nút **`↩ Thực hiện Hoàn tác`** nếu phát hiện file Excel đang mở `~$*` hoặc trùng tên ngoài gốc).
+3. Chọn **cất `BOM_<Mã_máy>.xlsm` vào `capnhat/old/`** (mặc định — thẻ Kanban tự trở về cột chờ tạo) hoặc giữ nguyên `BOM_<Mã_máy>.xlsm` ở ngoài (chỉ đưa file phụ trách và `PLM`/`R3` ra ngoài). Mọi bản sao lưu `BOM_*_backup_*.xlsm` trong `capnhat/old/` luôn được giữ nguyên an toàn.
+
+![Hộp thoại Xem trước Hoàn tác file nguồn BOM cho 2 mã Leo DMT](images/g37_bom_undo_preview.png)
+
+### 4.14c Xem nhanh sai khác SL CTTT / R3 / PLM, truy vết thành viên & sửa/lưu Cột K (Ctrl+Shift+V)
+
+Bấm **`🔍 Xem Nhanh Sai Khác CTTT_Total`** trên thanh công cụ (**`Ctrl+Shift+V`**), tại Bước 4, nút **`🔍 Xem Nhanh`** trên thẻ Kanban hoặc từ màn hình Thành viên:
+
+- Đọc trực tiếp **`BOM_T10C213NL1.xlsm`** ở chế độ chỉ đọc (không khóa file mạng LAN) và tự tính lại số lượng thực tế từ `CTTT`, `R3`, `PLM` (loại trừ `PLM_old*`).
+- **6 thẻ KPI lọc nhanh:** Trên dữ liệu `T10C213NL1`, phần mềm tổng hợp **`725` mã trên BOM** gồm **`631` mã có trong `CTTT`** (`598 OK`, `33 NG` → `6` mã nhập thừa, `4` mã nhập thiếu, `22` mã NG chưa giải trình) và **`94` mã quên nhập (`SL CTTT = 0`)**. Hỗ trợ đổi chuẩn **`Theo R3 & PLM`** / **`So với PLM`** / **`So với R3`**.
+
+![Xem nhanh sai khác CTTT_Total Tab 1 theo linh kiện trên Leo T10C213NL1](images/g32_cttt_quick_view_parts.png)
+
+1. **Tab 1 — Sai Khác Theo Linh Kiện:** Chọn dòng sai khác bất kỳ (ví dụ `7BB700308H` — `SL CTTT 78` vs `R3/PLM 94`, lệch `-16`) để soi ngay bảng truy vết phía dưới: bên trái là từng dòng nhập trong `CTTT`, bên phải là vị trí cụm Unit Level 2/3 trong `R3 / PLM` kèm tên người phụ trách suy luận.
+2. **Tab 2 — Thống Kê Thành Viên Thừa / Thiếu:** Tổng hợp số mã đã nhập, thừa/thiếu, quên nhập `=0`, nghi ngờ/lệch theo 3 mức độ tin cậy (**Chính xác (1 người)**, **Suy luận theo Unit**, **Nghi ngờ (Cụm dùng chung / R3≠PLM)**). Bấm chọn thành viên (ví dụ `Nguyet_mecha1.1`) để lọc danh sách sang Tab 1 hoặc bấm **`📋 Chép Tin Nhắn Nhắc`** gửi qua Teams/Zalo/Email.
+
+![Xem nhanh sai khác CTTT_Total Tab 2 thống kê theo thành viên](images/g33_cttt_quick_view_members.png)
+
+3. **Sửa & Lưu Cột K trực tiếp:** Nhấp đúp hoặc nhấn `F2` vào ô **`Giải thích (K ✎)`** ở cả Tab 1 hoặc Tab 2 → bấm **`💾 Lưu Cột K (N)`** để ghi an toàn ngược vào `CTTT_Total` của `BOM_*.xlsm` (bảo toàn VBA/PivotTable qua Excel COM, bảo vệ văn bản `@` cho ký tự `+`/`-`/`=`), hoặc bấm **`📥 Xuất Excel Tóm Tắt`** xuất báo cáo 2 sheet riêng.
+
+### 4.14d Nhập & So sánh Design Rev List (DMT/PMT) với R3 RevLev + Nạp sheet Rev_List (Ctrl+Shift+R)
+
+Dùng ở giai đoạn **DMT / PMT** để đối chiếu **Design Rev List** của Thiết kế với **`RevLev`** trên **SAP R3**, đồng thời nhúng sheet **`Rev_List`** kèm công thức động ngay vào file BOM:
+
+- Bấm **`✅ Nhập & So Sánh Rev List`** (`Ctrl+Shift+R`), tại Bước 4 hoặc trên màn hình Thành viên.
+- Mở file **`Leo_DMT_Rev_List_Rev02.xlsx`** (`Ver 02`, `2026-11-18`): phần mềm tự nạp cả 2 sheet `本体` và `梱包`, bỏ qua `改訂履歴` / `統合済` / `Sheet1` (hỗ trợ cả form Rev List cũ kiểu *Virgo / Spica / Sirius* dùng cột `品目テキスト` / `部品名` và 1 cột `REV`).
+- Bật **`Lọc theo cột mã máy (SL > 0)`**: phần mềm tự khớp cột **`T10C213NL1`** (theo quy tắc `110... ↔ T10...` / `120... ↔ T20...`) và trích ra **`677` linh kiện sử dụng** trên biến thể này (trên tổng `725` dòng).
+- Chuyển đổi **`Chuẩn Rev:`** giữa **`本生産 Rev (Chính thức)`** (mặc định) và **`先行組立 Rev (Tiên hành)`** — bảng 12 cột tự đánh dấu **`★`** và tô nổi cột chuẩn đang so sánh với `Rev R3` (`Xác nhận TK` & `Phụ trách CTTT` hiển thị rõ). Kết quả thực tế trên `T10C213NL1`: **`622 OK | 28 Lệch / Thiếu Rev (NG) | 24 Chưa có trên R3 | 7 Khác Tiên Hành ↔ Chính | 48 Chỉ có trong R3`**.
+
+![Hộp thoại Nhập & So sánh Design Rev List Leo DMT với R3 RevLev](images/g35_rev_list_compare.png)
+
+- Bấm **`💾 Nạp Sheet 'Rev_List' vào BOM Này`** (hoặc **`📚 Nạp Hàng Loạt (2 BOM)`**): chèn/thay thế sheet **`Rev_List`** gồm **15 cột (`A..O`)** ngay sau sheet `R3`, có bảng KPI tổng hợp ở Hàng 2 (tách riêng công thức Excel: **`Tổng mã: 677 | OK: 622 | NG Rev: 28 | Thiếu R3: 17 | Trống Rev TK: 10`**), công thức động `INDEX/MATCH` kéo `Rev R3` (cột J), đánh giá `OK/NG` (cột K) và **`L: Người Phụ Trách (CTTT)`** kéo trực tiếp tên kỹ sư từ sheet `CTTT` (`J4:L4` tô xanh nổi bật), khóa dòng/bật `AutoFilter` + `Conditional Formatting`, giữ nguyên VBA macro và PivotTable. Có thể bấm **`📥 Xuất Excel Tóm Tắt`** để lưu file tóm tắt 2 sheet.
+
+![Sheet Rev_List 15 cột với Cột L động Người Phụ Trách (CTTT) trong Excel](images/g39_excel_rev_list.png)
 
 ### 4.15 Cập nhật BOM mới (PLM & R3) vào file BOM
 
-Dùng khi có file PLM hoặc R3 mới và cần đưa vào file BOM đã có mà vẫn giữ các cột giải trình. Có hai chỗ bấm:
+Dùng khi có file `PLM` hoặc `SAP R3` mới hơn và cần cập nhật vào `BOM_*.xlsm` mà vẫn kế thừa nguyên vẹn 3 cột giải trình (`Cột O: Giải thích`, `Cột P: Người phụ trách`, `Cột Q: Quản lý check`) và tự động đồng bộ lại cả `PivotTable PLM` lẫn `PivotTable3` (R3):
 
-- Nút "Cập nhật BOM mới (PLM & R3)" trên thanh công cụ: mở hộp thoại riêng (mô tả bên dưới).
-- Ba nút trong tab 4 mục "Cập nhật BOM mới": "Cập nhật PLM vào BOM", "Cập nhật R3 vào BOM", "Cập nhật cả PLM & R3". Ba nút này dùng cùng bộ xử lý với hộp thoại; chưa bấm riêng từng nút khi làm tài liệu.
+- Có thể bấm **`🔄 Cập nhật BOM mới (PLM & R3)...`** trên thanh công cụ (`Ctrl+U`) để mở hộp thoại chuyên dụng, hoặc bấm trực tiếp 3 nút (`Cập nhật PLM vào BOM`, `Cập nhật R3 vào BOM`, `Cập nhật cả PLM & R3`) ở Bước 4 / màn hình Thành viên.
+- Trong ví dụ nâng cấp dữ liệu **`T10C213NL1`** từ mốc **`13/11 → 19/11/2026`** (cập nhật cả `PLM` mới và `R3_T10C213NL1_19_11_2026.xls`):
 
-**Các bước trong hộp thoại "Cập Nhật Dữ Liệu BOM Mới (PLM & SAP R3)":**
+1. Chọn thư mục máy chứa file BOM tổng và bộ `PLM` / `R3` mới, giữ tích chọn **`Tự động chuyển file PLM/R3 cũ vào thư mục 'capnhat\old\'`**.
 
-1. Chọn "Thư mục máy" (nút "Duyệt thư mục..."). Phần mềm tìm trong thư mục: file BOM so sánh, file `PLM*` mới và file `R3*` mới. Bấm "Quét lại" nếu vừa thêm file. Có thể chọn file riêng bằng nút "Chọn file...".
-2. Giữ ô "Tự động chuyển file PLM/R3 cũ vào thư mục 'capnhat\old\'" nếu muốn lưu trữ file thô.
-3. Bấm "7. Cập nhật PLM mới", "8. Cập nhật R3 mới" hoặc "Cập nhật cả PLM & R3".
+![Hộp thoại Cập nhật BOM mới sau khi quét thư mục T10C213NL1](images/g08_update_dialog_scanned.png)
 
-![Hộp thoại cập nhật BOM, đã quét thư mục](images/g08_update_dialog_scanned.png)
+2. Bấm **`Cập nhật cả PLM & R3`**. Phần mềm chạy qua Excel COM mất khoảng **`47,6 giây`**, cập nhật thành công **`725 linh kiện R3`**, đồng bộ PivotTable và di chuyển file nguồn thô vào `capnhat\old\`.
 
-Hộp thoại ghi rõ phần này tương ứng nút 7 và nút 8 của bản VBA trước đây, và tự kế thừa 3 cột: Cột O (Giải thích), Cột P (Người phụ trách), Cột Q (Quản lý check), đồng bộ lại Pivot Table.
+![Hộp thoại Cập nhật BOM mới sau khi hoàn tất (47,6s)](images/g09_update_dialog_done.png)
 
-Trong lần chạy thật với file mẫu (Excel thật, chạy cả PLM và R3), quá trình mất khoảng 52 đến 65 giây:
+![Thông báo kết quả Cập nhật BOM thành công cho T10C213NL1](images/g10_msg_update_done.png)
 
-![Hộp thoại cập nhật BOM, sau khi chạy xong](images/g09_update_dialog_done.png)
+Bảng đối chiếu file **`BOM_T10C213NL1.xlsm`** trước và sau khi cập nhật `13/11 → 19/11/2026`:
 
-Phần mềm báo kết quả:
-
-![Thông báo cập nhật hoàn tất](images/g10_msg_update_done.png)
-
-Những gì đã kiểm tra sau khi chạy:
-
-| Mục | Trước | Sau |
+| Hạng mục kiểm tra | Trước cập nhật (`13/11`) | Sau cập nhật (`19/11`) |
 |---|---|---|
-| Kích thước file BOM | 3,245,301 byte | 3,974,239 byte |
-| Số sheet | 9 | 11 (thêm `PLM_old_2` và `R3_old`, là bản lưu của dữ liệu trước khi cập nhật) |
-| VBA macro (`vbaProject.bin`) | Có | Có |
-
-- Trong thư mục `capnhat\old\` có 2 bản sao lưu BOM (`BOM_110C3M3AK0_backup_<ngày giờ>.xlsm`) và file PLM, R3 thô đã được chuyển vào.
-- File BOM sau cập nhật (và sau bước lọc ở mục 4.16) được mở lại bằng Excel thật để kiểm tra: mở được, 11 sheet, có VBA project.
-- Số "48 linh kiện kế thừa giải trình" là số do phần mềm báo trong lần chạy này.
-
-Lưu ý về ví dụ: trên sheet CTTT, các cột so sánh R3 hiện `#N/A` cả ở file BOM mẫu ban đầu lẫn sau khi cập nhật. File R3 dùng ở đây không phải file xuất trực tiếp từ SAP, nên chưa kết luận được về cột này. Chưa chạy thử với file R3 xuất thật từ SAP.
+| Kích thước file BOM | `1.442.242 byte` | `2.024.012 byte` |
+| Số sheet | `7` sheet (`Tongket`, `List JIG`, `MSI_7980_7990`, `CTTT`, `PLM`, `R3`, `CTTT_Total`) | `9` sheet (tự sao lưu thêm **`PLM_old`** và **`R3_old`**) |
+| Số PivotTable | `3` | `5` (làm mới & tái tạo cache đồng bộ) |
+| VBA macro (`vbaProject.bin`) | Còn nguyên vẹn | Còn nguyên vẹn |
 
 ### 4.16 Lọc dữ liệu bất đồng bộ (NG / #N/A)
 
-Sau khi cập nhật, bấm "Lọc Bất Đồng Bộ (NG/#N/A)" trong tab 4 để chỉ giữ lại các dòng có NG hoặc #N/A, ẩn các dòng OK. Nút này làm việc trên file BOM của mã máy đang chọn.
+Sau khi cập nhật BOM và/hoặc nạp `Rev_List`, bấm **`🔍 Lọc Bất Đồng Bộ (NG/#N/A)`** tại Bước 4 để ẩn toàn bộ dòng `OK` và chỉ giữ lại các dòng sai khác `NG` hoặc `#N/A` trên 3 sheet trọng tâm:
 
-Kết quả trong ví dụ (sau khi cập nhật ở mục 4.15):
+- Kết quả trên **`BOM_T10C213NL1.xlsm`** (dung lượng sau lọc & đã nhúng `Rev_List`: **`2.104.822 byte`**, `10` sheet):
+  - **Sheet `CTTT`:** **`70` linh kiện `NG/#N/A`**
+  - **Sheet `PLM`:** **`54` linh kiện thiếu CTTT (`#N/A`)**
+  - **Sheet `CTTT_Total`:** **`33` linh kiện lệch tổng SL (`R3 / PLM`)**
 
-![Thông báo lọc bất đồng bộ](images/g11_msg_filter_done.png)
+![Thông báo kết quả Lọc Bất Đồng Bộ trên BOM_T10C213NL1.xlsm](images/g11_msg_filter_done.png)
 
-Kích thước file BOM sau khi lọc: 3,398,897 byte.
+Các ảnh chụp trực tiếp từ file `BOM_T10C213NL1.xlsm` mở bằng Microsoft Excel thật (chế độ chỉ đọc) sau khi lọc:
 
-Các sheet của file BOM sau khi cập nhật và lọc, chụp từ Excel thật (mở chế độ chỉ đọc):
+![Sheet CTTT đã lọc chỉ giữ các dòng NG/#N/A](images/g12_excel_cttt.png)
 
-Sheet CTTT (cột "Compare" cho biết OK hoặc NG so với PLM; các cột R3 và REV hiện `#N/A`/`#REF!` như đã nêu ở mục 4.15):
+![Sheet PLM đã lọc giữ lại 22 dòng thiếu CTTT (#N/A) tiêu biểu](images/g13_excel_plm.png)
 
-![Sheet CTTT](images/g12_excel_cttt.png)
+![Sheet CTTT_Total đã lọc hiển thị 33 linh kiện lệch số lượng CTTT/R3/PLM](images/g14_excel_cttt_total.png)
 
-Sheet PLM (BOM PLM đã cập nhật, cột "Giải thích" và "Phụ trách" được giữ lại):
+### 4.17 Gửi mail nhờ quản lý kiểm tra BOM & Hệ thống Email 2 Tầng
 
-![Sheet PLM](images/g13_excel_plm.png)
+Bấm **`Gửi Mail Nhờ Quản Lý Check BOM...`** hoặc mở mục **`4.3 Hệ Thống Gửi Email Outlook 2 Tầng`** ngay trong Bước 4:
 
-Sheet CTTT_Total (tổng số lượng theo mã linh kiện):
+- **Hai luồng thư chuyên biệt:** **`Luồng 1 - Gửi Thành Viên (18 Điểm Check)`** nhắc cập nhật CTTT + 18 hạng mục xác nhận trước sản xuất, và **`Luồng 2 - Gửi Quản Lý Báo Cáo Xác Nhận`** tổng hợp kết quả đối soát BOM tổng kèm tự động đính kèm file `BOM_*.xlsm`.
+- **Trình soạn thảo Rich Text trực quan ngay trên phần mềm:** Thanh công cụ đầy đủ tính năng như Word/Outlook (**Font**, **Cỡ chữ**, **Đậm / Nghiêng / Gạch chân (`B/I/U`)**, **Màu chữ**, **Tô vàng**, **Xóa nền**, **Căn Trái / Giữa / Phải**, **Danh sách chấm / Đánh số**, **Chèn Bảng**, **`Khôi phục mẫu`**, **`Thu gọn / Mở rộng`**, **`Cửa sổ lớn`** toàn màn hình), sau đó chọn **`Mở trong Microsoft Outlook`** hoặc **`Gửi trực tiếp qua Outlook`**.
 
-![Sheet CTTT_Total](images/g14_excel_cttt_total.png)
+![Khung Hệ Thống Email 2 Tầng với Rich Text Toolbar ngay trong Bước 4](images/g40_step4_email_2tier.png)
 
-### 4.17 Gửi mail nhờ quản lý kiểm tra BOM
+![Hộp thoại gửi thư báo cáo kiểm tra BOM gửi Quản lý (Test Mode ON)](images/g19_mail_manager.png)
 
-Bấm "Gửi Mail Nhờ Quản Lý Check BOM..." trong tab 4. Phần mềm mở cửa sổ xem trước thư gửi quản lý, kèm file BOM tổng làm tệp đính kèm, với các nút "Mở trong Microsoft Outlook" và "Gửi trực tiếp qua Outlook". Nút "Xem trước Email" xem nội dung 2 luồng thư (luồng 1 gửi thành viên nhắc 18 điểm kiểm tra; luồng 2 gửi quản lý báo cáo xác nhận) ở mục "4.3 Hệ Thống Gửi Email Outlook 2 Tầng".
-
-![Thư gửi quản lý](images/g19_mail_manager.png)
-
-Trong ảnh "Chế độ Thử nghiệm" đang bật. Chưa gửi thư thật khi làm tài liệu.
+*(Chế độ Thử nghiệm đang bật trên cả 2 ảnh trên — chưa gửi email thật ra hệ thống Outlook sản xuất.)*
 
 ### 4.18 Mục 4.2 JIG và đánh giá 4M
 
-Tab 4 mục "4.2 Quản lý Danh Mục Master List JIG & Đánh Giá 4M (KTSX)" có: chọn dòng máy JIG, nút "Nạp JIG từ Master", ô "Có phát sinh thay đổi 4M (Man, Machine, Material, Method)", đánh giá 4M (Đạt OK / Không đạt NG / Chờ xác nhận), ô kỹ sư KTSX xác nhận và ngày đánh giá (xem ảnh ở mục 4.14). Chưa chạy chức năng này khi làm tài liệu.
+Mục **"4.2 Quản lý Danh Mục Master List JIG & Đánh Giá 4M (KTSX)"** ở Bước 4 cho phép chọn dòng máy JIG, bấm **"Nạp JIG từ Master"**, đánh dấu **"Có phát sinh thay đổi 4M (Man, Machine, Material, Method)"**, chọn kết quả đánh giá 4M (`Đạt OK` / `Không đạt NG` / `Chờ xác nhận`), nhập kỹ sư KTSX xác nhận và ngày đánh giá. Chức năng này chưa chạy kiểm thử với dữ liệu JIG thật khi lập tài liệu.
 
 ## 5. Tóm tắt những gì đã và chưa chạy khi làm tài liệu
 
-| Tính năng | Tình trạng |
+| Tính năng | Tình trạng kiểm thử khi lập tài liệu (Leo DMT Sandbox) |
 |---|---|
-| Lập dự án, tạo thư mục, phân công (Bước 1) | Đã chạy thật |
-| Nạp file từ ổ đĩa, lọc BOM Level 1..6 (Bước 2) | Đã chạy thật |
-| Nhập liệu thành viên, Self-Check, xác nhận Q2 = OK (Bước 3) | Đã chạy thật cho 9 tài khoản |
-| Tổng hợp dữ liệu thành viên (Bước 3) | Đã chạy thật (2198 dòng) |
-| Tạo file BOM tổng (Bước 4) | Đã chạy, tắt Excel COM; chưa mở file kiểm tra |
-| Cập nhật PLM và R3 vào BOM (Excel thật) | Đã chạy thật, mở lại file bằng Excel để kiểm tra |
-| Lọc bất đồng bộ (NG/#N/A) | Đã chạy thật |
-| Áp dụng bộ lọc cho file có sẵn | Đã chạy thật trên bản sao |
-| Cấu hình bộ lọc, lọc trực quan, quét mã máy, quản lý model/nhân sự, cấu hình hệ thống, đổi giao diện | Đã mở và chụp; không thay đổi dữ liệu |
-| Tải BOM tự động từ Teamcenter và SAP | Chưa chạy (cần tài khoản, mạng) |
-| Quét kế hoạch PCD với file kế hoạch thật | Chưa chạy |
-| Gửi email thật qua Outlook | Chưa chạy |
-| Mục 4.2 JIG / 4M | Chưa chạy |
-| Cập nhật phần mềm tự động (tải và cài) | Chưa chạy lại; hộp thoại được dựng để chụp |
+| Lập dự án đa biến thể `T10C213NL1` + `T10C2D3NL1`, phân công 9/10 kỹ sư (Bước 1) | Đã chạy thật trong sandbox từ dữ liệu `LEO\DMT_BOM` |
+| Nạp file từ ổ đĩa, lọc BOM Level 1..6 theo 49 quy tắc `Leo` (Bước 2) | Đã chạy thật (`T10C213NL1`: `2.217 → 939`, `T10C2D3NL1`: `3.121 → 1.207`) |
+| Nhập liệu Thành viên (`Nguyet_mecha1.1` `182` dòng), Tab MSI/Label, Self-Check & Q2 = OK (Bước 3) | Đã chạy thật; tổng hợp `19/19` file (`1.662` dòng = `724` PRT + `938` MFP) |
+| Tạo file BOM Tổng (`form_ssbom.xlsm` + PivotTables) cho 2 mã máy (Bước 4) | Đã chạy thật (`BOM_T10C213NL1.xlsm` `1,44 MB`, `BOM_T10C2D3NL1.xlsm` `1,49 MB`) |
+| Nạp & So sánh `Leo_DMT_Rev_List_Rev02.xlsx` + Nạp sheet `Rev_List` 15 cột qua Excel COM | Đã chạy thật qua Excel COM (`677` mã: `622 OK / 28 NG / 17 Thiếu R3 / 10 Trống Rev TK`, có Cột L động) |
+| Cập nhật BOM `13/11 → 19/11/2026` & Lọc bất đồng bộ qua Excel COM | Đã chạy thật & mở bằng Excel thật (`CTTT: 70`, `PLM: 54`, `CTTT_Total: 33`) |
+| Xem nhanh `CTTT_Total` (`Ctrl+Shift+V`), Hoàn tác (`Ctrl+U` / Undo), Cây BOM trực quan LAN, Cấu hình, Sáng/Tối & Đa ngôn ngữ VI/JA/ZH | Đã chạy thật, chụp giao diện `v1.2.5` & kiểm thử tự động `pytest` |
+| Tải BOM trực tiếp từ Teamcenter TC24 / SAP R3 thật | Chưa chạy (không kết nối phiên đăng nhập TC24/SAP trực tiếp khi lập tài liệu) |
+| Quét kế hoạch PCD với file kế hoạch tháng thật & Mục 4.2 JIG/4M | Chưa chạy |
+| Gửi email thật qua Outlook | Chưa chạy (đã khóa bằng **"Chế độ Thử nghiệm"** và che thông tin nhạy cảm) |
+| Tự động tải & cài đè bản cập nhật LAN (`.mpdelta`) | Chưa chạy cài đè thật; hộp thoại dựng từ thông số `v1.2.4 → v1.2.5` (`4,58 MB`) |
 
 ## 6. Ghi chú
 
-- Màn hình Thành Viên: sau Self-Check, cột "Kết Quả So Sánh" có thể hiện NG ở những dòng số lượng PLM và R3 bằng nhau. Chưa xác định nguyên nhân; nếu gặp, báo lại cho người phụ trách phần mềm.
-- Giao diện Tối: ở v1.0.8 đã cải thiện độ tương phản và độ rõ của chữ trên các bước và hộp thoại; riêng các tab bước chưa chọn trong màn hình Trưởng Nhóm trong ảnh chụp trước đó hiện nền sáng, chữ xám.
-- Với "Chế độ Thử nghiệm" bật, thư gửi đi bị chuyển tới người kiểm thử. Kiểm tra trong "Cấu hình hệ thống" → tab "Email Mẫu Form" trước khi dùng chính thức.
+- **Về cảnh báo `NG` khi bấm `Self-Check` trên màn hình Thành Viên:** Hàm kiểm tra sơ bộ (`run_preliminary_self_check`) đối chiếu phần linh kiện trong file CTTT **của riêng một thành viên** so với **tổng số lượng toàn máy** trên sheet `PLM` và `R3`. Vì vậy, đối với các linh kiện **dùng chung giữa nhiều cụm Sub-Unit thuộc nhiều kỹ sư khác nhau** (như ốc vít `7BB...`, linh kiện tiêu chuẩn) hoặc khi **`Rev PLM ≠ Rev R3`**, bảng Self-Check cá nhân vẫn có thể báo **`NG` thiếu số lượng / lệch Rev** dù tổng `CTTT_Total` của cả nhóm khi gộp lại đạt **`OK`**. Hãy dùng **Xem Nhanh Sai Khác `CTTT_Total` (`Ctrl+Shift+V`)** sau khi gộp BOM Tổng để đối chiếu tổng hợp toàn máy chính xác nhất.
+- **Bảo toàn dữ liệu gốc & An toàn gửi thư:** Trước khi sử dụng chính thức, hãy kiểm tra kỹ trạng thái **"Chế độ Thử nghiệm"** trong `Cấu hình hệ thống → Email & Mẫu Form` (`Ctrl+,`). Toàn bộ ví dụ trong tài liệu đều chạy trên bản sao độc lập và không chạm tới dữ liệu sản xuất gốc `LEO\DMT_BOM` trên NAS.

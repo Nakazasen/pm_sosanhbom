@@ -16,6 +16,11 @@ import openpyxl
 import pandas as pd
 
 from src.core.models import BOMNode, BOMTree
+from src.core.tc24_roundtrip import (
+    count_level_header_columns,
+    extract_tc24_removed_row_indices,
+    resolve_tc24_level_col,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -330,6 +335,9 @@ class PLMTreeParser:
             else:
                 ws = wb.active
 
+            is_first_sheet = bool(wb.worksheets and ws is wb.worksheets[0])
+            if hasattr(ws, "reset_dimensions"):
+                ws.reset_dimensions()
             all_rows = list(ws.iter_rows(values_only=True))
         finally:
             wb.close()
@@ -369,7 +377,38 @@ class PLMTreeParser:
                     detected_mapping[k] = v
 
         data_rows = all_rows[header_row_idx + 1:]
-        return self._build_tree_from_matrix(data_rows, detected_mapping, source_file=str(path), row_offset=header_row_idx + 2)
+        if header_row_idx >= 0 and count_level_header_columns(all_rows[header_row_idx]) >= 2:
+            detected_mapping["level"] = resolve_tc24_level_col(
+                all_rows[header_row_idx],
+                data_rows,
+                default_idx=detected_mapping.get("level", 1),
+            )
+
+        skip_row_indices: set[int] | None = None
+        if is_first_sheet and header_row_idx >= 0:
+            cm0_res = extract_tc24_removed_row_indices(
+                path,
+                sheet_rows=all_rows,
+                header_row_idx=header_row_idx,
+                lvl_col=detected_mapping.get("level"),
+            )
+            if cm0_res.removed_excel_rows:
+                logger.info(
+                    "Filtered %d Cm0RemovedLine rows while parsing %s (mode=%s, cascaded=%d)",
+                    len(cm0_res.removed_excel_rows),
+                    path.name,
+                    cm0_res.match_mode,
+                    cm0_res.subtree_cascaded_count,
+                )
+                skip_row_indices = cm0_res.removed_excel_rows
+
+        return self._build_tree_from_matrix(
+            data_rows,
+            detected_mapping,
+            source_file=str(path),
+            row_offset=header_row_idx + 2,
+            skip_row_indices=skip_row_indices,
+        )
 
     def parse_file(
         self,
@@ -391,6 +430,12 @@ class PLMTreeParser:
         headers = list(df.columns)
         mapping = self.detect_column_mapping(headers)
         data_matrix = df.values.tolist()
+        if count_level_header_columns(headers) >= 2:
+            mapping["level"] = resolve_tc24_level_col(
+                headers,
+                data_matrix,
+                default_idx=mapping.get("level", 0),
+            )
         return self._build_tree_from_matrix(data_matrix, mapping, source_file=source_file, row_offset=2)
 
     def parse_records(self, records: list[dict[str, Any]], source_file: str | None = None) -> BOMTree:
@@ -405,7 +450,8 @@ class PLMTreeParser:
         rows: Sequence[Sequence[Any]],
         mapping: dict[str, int],
         source_file: str | None = None,
-        row_offset: int = 1
+        row_offset: int = 1,
+        skip_row_indices: set[int] | None = None,
     ) -> BOMTree:
         """Construct multi-level BOM tree using a parent stack traversal."""
         roots: list[BOMNode] = []
@@ -425,6 +471,8 @@ class PLMTreeParser:
         status_col = mapping.get("item_rev_status")
 
         for row_num, row in enumerate(rows, start=row_offset):
+            if skip_row_indices and row_num in skip_row_indices:
+                continue
             # Check row bounds (short-circuit on first non-empty cell)
             if not row or not any(v is not None and (not isinstance(v, str) or v.strip() != "") for v in row):
                 continue

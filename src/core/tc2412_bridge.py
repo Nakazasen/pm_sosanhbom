@@ -193,6 +193,17 @@ class TC2412SheetPLMBridge:
                 ws.cell(row=row_idx, column=18, value=f'=IF(C{row_idx}="","",C{row_idx})')
                 ws.cell(row=row_idx, column=19, value=f'=IF(E{row_idx}="","",E{row_idx})')
 
+        # Clear stale trailing rows in A..N and R..S (leave T:U untouched for Pivot Table)
+        clear_start = len(records) + 2
+        old_max_row = ws.max_row or 0
+        if old_max_row >= clear_start:
+            clear_cols = tuple(range(1, 15)) + (18, 19)
+            for stale_row in range(clear_start, old_max_row + 1):
+                for col_idx in clear_cols:
+                    cell = ws.cell(row=stale_row, column=col_idx)
+                    if cell.value is not None:
+                        cell.value = None
+
         return len(records)
 
     @classmethod
@@ -222,41 +233,96 @@ class TC2412SheetPLMBridge:
         if not source_path.exists():
             raise FileNotFoundError(f"Source PLM file does not exist: {source_path}")
 
+        # Read and validate source data BEFORE creating backup or touching target workbook
+        src_wb = openpyxl.load_workbook(filename=str(source_path), data_only=True)
+        try:
+            src_ws = src_wb.active
+            if src_ws is None and src_wb.worksheets:
+                src_ws = src_wb.worksheets[0]
+            if src_ws is None:
+                raise ValueError(f"Source file has no active worksheet: {source_path}")
+            if hasattr(src_ws, "reset_dimensions"):
+                src_ws.reset_dimensions()
+            raw_matrix = [list(row) for row in src_ws.iter_rows(values_only=True)]
+        finally:
+            src_wb.close()
+
+        from src.core.tc24_roundtrip import (
+            filter_tc24_removed_rows,
+            is_level_header_column,
+            resolve_tc24_level_col,
+        )
+
+        raw_rows: list[dict[str, Any]] = []
+        if raw_matrix:
+            raw_matrix, cm0_res = filter_tc24_removed_rows(source_path, raw_matrix)
+            if cm0_res.removed_excel_rows:
+                logger.info(
+                    "Filtered %d Cm0RemovedLine rows while bridging %s (mode=%s)",
+                    len(cm0_res.removed_excel_rows),
+                    source_path.name,
+                    cm0_res.match_mode,
+                )
+            if cm0_res.warning:
+                logger.warning("TC24 RoundTripExport warning for %s: %s", source_path.name, cm0_res.warning)
+
+            raw_headers = [str(v or "").strip() for v in raw_matrix[0]]
+            data_matrix = raw_matrix[1:]
+            lvl_col = resolve_tc24_level_col(raw_headers, data_matrix, default_idx=0)
+
+            for row_vals in data_matrix:
+                if not any(v is not None and str(v).strip() != "" for v in row_vals):
+                    continue
+                row_dict: dict[str, Any] = {}
+                seen_lower: dict[str, str] = {}
+                for c_idx, h in enumerate(raw_headers):
+                    if not h:
+                        continue
+                    h_low = h.lower()
+                    val = row_vals[c_idx] if c_idx < len(row_vals) else None
+                    if is_level_header_column(h):
+                        if c_idx == lvl_col:
+                            row_dict["Level"] = val
+                            seen_lower["level"] = "Level"
+                        continue
+                    existing_key = seen_lower.get(h_low)
+                    if existing_key is None:
+                        row_dict[h] = val
+                        seen_lower[h_low] = h
+                    else:
+                        prev_val = row_dict.get(existing_key)
+                        prev_empty = prev_val is None or str(prev_val).strip() == ""
+                        cur_non_empty = val is not None and str(val).strip() != ""
+                        if prev_empty and cur_non_empty:
+                            row_dict[existing_key] = val
+                raw_rows.append(row_dict)
+
+        # Normalize rows and fail closed before modifying target workbook
+        normalized_records = [TC2412CanonicalNormalizer.normalize_row(row) for row in raw_rows]
+        if not normalized_records:
+            raise ValueError(
+                f"Source PLM file '{source_path.name}' contains 0 valid data rows; "
+                "aborted update to protect existing Sheet 'PLM'."
+            )
+
         # Create safe backup
         if backup:
             bak_path = target_path.with_suffix(target_path.suffix + ".bak")
             shutil.copy2(target_path, bak_path)
             logger.info("Created backup of master workbook at: %s", bak_path)
 
-        # Read source data
-        src_wb = openpyxl.load_workbook(filename=str(source_path), data_only=True)
-        src_ws = src_wb.active
-        if src_ws is None:
-            raise ValueError(f"Source file has no active worksheet: {source_path}")
-
-        raw_headers = [str(src_ws.cell(row=1, column=c).value or "").strip() for c in range(1, src_ws.max_column + 1)]
-        raw_rows = []
-        for r in range(2, src_ws.max_row + 1):
-            row_dict = {}
-            for c_idx, h in enumerate(raw_headers, start=1):
-                row_dict[h] = src_ws.cell(row=r, column=c_idx).value
-            raw_rows.append(row_dict)
-        src_wb.close()
-
-        # Normalize rows
-        normalized_records = [TC2412CanonicalNormalizer.normalize_row(row) for row in raw_rows]
-
         # Update target workbook
         tgt_wb = openpyxl.load_workbook(filename=str(target_path), keep_vba=target_path.suffix.lower() == ".xlsm")
+        try:
+            if "PLM" in tgt_wb.sheetnames:
+                plm_ws = tgt_wb["PLM"]
+            else:
+                plm_ws = tgt_wb.create_sheet("PLM")
 
-        if "PLM" in tgt_wb.sheetnames:
-            plm_ws = tgt_wb["PLM"]
-        else:
-            plm_ws = tgt_wb.create_sheet("PLM")
-
-        cls.populate_sheet_plm(plm_ws, normalized_records, preserve_formulas=True)
-        tgt_wb.save(str(target_path))
-        tgt_wb.close()
+            cls.populate_sheet_plm(plm_ws, normalized_records, preserve_formulas=True)
+            tgt_wb.save(str(target_path))
+        finally:
+            tgt_wb.close()
 
         logger.info(
             "Successfully bridged %d normalized TC2412 records into Sheet 'PLM' of %s.",

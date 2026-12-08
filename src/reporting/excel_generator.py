@@ -106,6 +106,18 @@ def _attach_vba_archive_if_available(wb: openpyxl.Workbook, dest_path: Path) -> 
         dest_path.parent.parent / "formnguoidung.xlsm",
     ])
     try:
+        import sys
+        if getattr(sys, "frozen", False):
+            if hasattr(sys, "_MEIPASS"):
+                mp = Path(getattr(sys, "_MEIPASS"))
+                candidates.extend([mp / "form_ssbom.xlsm", mp / "formnguoidung.xlsm"])
+            exe_dir = Path(sys.executable).resolve().parent
+            candidates.extend([
+                exe_dir / "_internal" / "form_ssbom.xlsm",
+                exe_dir / "_internal" / "formnguoidung.xlsm",
+                exe_dir / "form_ssbom.xlsm",
+                exe_dir / "formnguoidung.xlsm",
+            ])
         from src.core.path_utils import get_app_base_dir
         base = get_app_base_dir()
         candidates.extend([base / "form_ssbom.xlsm", base / "formnguoidung.xlsm"])
@@ -225,8 +237,8 @@ class ExcelReportGenerator:
         output_path: str | Path,
         reconciliation: ReconciliationResult | None = None,
         cttt_data: pd.DataFrame | list[dict[str, Any]] | None = None,
-        plm_data: BOMTree | pd.DataFrame | list[dict[str, Any]] | None = None,
-        r3_data: pd.DataFrame | list[dict[str, Any]] | None = None,
+        plm_data: BOMTree | pd.DataFrame | list[dict[str, Any]] | str | Path | None = None,
+        r3_data: pd.DataFrame | list[dict[str, Any]] | str | Path | None = None,
         msi_data: pd.DataFrame | list[dict[str, Any]] | None = None,
         jig_data: pd.DataFrame | list[dict[str, Any]] | None = None,
         model_name: str = "Virgo",
@@ -236,11 +248,11 @@ class ExcelReportGenerator:
         """Create and save the 7-sheet consolidated comparison workbook.
 
         Args:
-            output_path: Destination path for the generated .xlsx file.
+            output_path: Destination path for the generated .xlsx/.xlsm file.
             reconciliation: Existing ReconciliationResult object (if available).
             cttt_data: Line items from CTTT work instructions.
-            plm_data: PLM BOM items or BOMTree.
-            r3_data: SAP R3 BOM items.
+            plm_data: PLM BOM items, BOMTree, or Excel file path.
+            r3_data: SAP R3 BOM items or CS12 export file path.
             msi_data: MSI serialized components evaluation data.
             jig_data: Optional JIG list records.
             model_name: Machine model name (Virgo, Libra2, Iris2024, etc.).
@@ -270,8 +282,26 @@ class ExcelReportGenerator:
             reconciliation.msi_results if reconciliation else msi_data
         )
         df_plm = self._extract_plm_df(plm_data)
-        df_r3 = self._ensure_dataframe(r3_data)
+        df_r3 = self._extract_r3_df(r3_data)
         df_jig = self._ensure_dataframe(jig_data)
+
+        if reconciliation is None and not df_cttt.empty:
+            from src.core.reconciliation import (
+                aggregate_cross_station,
+                detect_missing_parts,
+                reconcile_three_way,
+            )
+
+            if "Check" not in df_cttt.columns and (not df_plm.empty or not df_r3.empty):
+                df_cttt = reconcile_three_way(df_cttt, df_plm, df_r3)
+            if df_missing.empty and not df_plm.empty:
+                df_missing = detect_missing_parts(df_plm, df_cttt)
+            if df_totals.empty and (not df_plm.empty or not df_r3.empty):
+                df_totals = aggregate_cross_station(
+                    df_cttt,
+                    df_r3,
+                    plm_totals=df_plm if not df_plm.empty else None,
+                )
 
         overall_status = reconciliation.overall_status if reconciliation else self._compute_overall_status(df_cttt, df_msi, df_totals)
 
@@ -315,7 +345,7 @@ class ExcelReportGenerator:
 
         # Sheet 7: CTTT_Total
         ws_total = wb.create_sheet(title="CTTT_Total")
-        self._build_sheet_cttt_total(ws_total, df_totals=df_totals, df_cttt=df_cttt)
+        self._build_sheet_cttt_total(ws_total, df_totals=df_totals, df_cttt=df_cttt, df_plm=df_plm)
 
         wb.save(dest_path)
         ensure_valid_xlsm_file(dest_path)
@@ -861,20 +891,23 @@ class ExcelReportGenerator:
         ws: openpyxl.worksheet.worksheet.Worksheet,
         df_totals: pd.DataFrame,
         df_cttt: pd.DataFrame,
+        df_plm: pd.DataFrame | None = None,
     ) -> None:
-        """Build Sheet 'CTTT_Total' for cross-substation shared parts aggregation."""
+        """Build Sheet 'CTTT_Total' (11 columns A..K) reconciling cross-substation totals vs R3 & active PLM."""
         ws.views.sheetView[0].showGridLines = True
 
         headers = [
-            "MÃ LINH KIỆN",                  # Col A (1)
-            "TỔNG SL CTTT",                  # Col B (2)
-            "TỔNG SL R3",                    # Col C (3)
-            "CHÊNH LỆCH (Diff)",             # Col D (4)
-            "SO SÁNH SL R3 (Compare)",       # Col E (5)
-            "TRẠNG THÁI",                    # Col F (6)
-            "GIẢI THÍCH BÊN SHEET CTTT",     # Col G (7)
-            "TÊN LINH KIỆN",                 # Col H (8)
-            "PHỤ TRÁCH",                     # Col I (9)
+            "Row Labels",       # Col A (1): MÃ LINH KIỆN
+            "合計 / Số lượng",   # Col B (2): TỔNG SL CTTT
+            "SL CTTT",          # Col C (3): =B{row}
+            "Check",            # Col D (4): Overall Check ('OK' iff R3='OK' & PLM='OK', else 'NG')
+            "So Sánh SL R3",    # Col E (5): R3 grand total
+            "KQ SS R3",         # Col F (6): CTTT vs R3 comparison ('OK' / 'NG' / '#N/A')
+            "So sánh SL PLM",   # Col G (7): Active PLM grand total (SUMIF PLM!C:C, A, PLM!E:E)
+            "KQ SS PLM",        # Col H (8): CTTT vs PLM comparison ('OK' / 'NG' / '#N/A')
+            "Tên linh kiện",    # Col I (9): Part Name
+            "Phụ trách",        # Col J (10): Person in Charge
+            "Giải thích sai khác SL CTTT/R3/PLM",  # Col K (11): Discrepancy explanation
         ]
 
         for col_idx, h in enumerate(headers, start=1):
@@ -884,58 +917,131 @@ class ExcelReportGenerator:
             cell.alignment = self.align_center
             cell.border = self.border_thin
 
+        # Build fallback metadata lookup from df_cttt (for part_name and person)
+        cttt_meta: dict[str, tuple[str, str]] = {}
+        if not df_cttt.empty:
+            for cr in df_cttt.to_dict(orient="records"):
+                c_code = _safe_str(_first_val(cr, ["MÃ LINH KIỆN", "part_code", "item_id"])).upper()
+                if c_code and c_code not in cttt_meta:
+                    c_name = _safe_str(_first_val(cr, ["TÊN LINH KIỆN", "part_name", "item_name"]))
+                    c_pic = _safe_str(_first_val(cr, ["PHỤ TRÁCH", "person", "phu_trach"]))
+                    cttt_meta[c_code] = (c_name, c_pic)
+
+        # Build fallback active PLM quantity lookup from df_plm if provided
+        plm_lookup: dict[str, float] = {}
+        has_plm_df = df_plm is not None and not df_plm.empty
+        if has_plm_df:
+            from src.core.reconciliation import _extract_plm_summary
+
+            plm_sum = _extract_plm_summary(df_plm)
+            if not plm_sum.empty:
+                plm_lookup = dict(zip(plm_sum["part_code"], plm_sum["plm_qty"]))
+
         row = 2
         if not df_totals.empty:
             for r in df_totals.to_dict(orient="records"):
-                p_code = _safe_str(_first_val(r, ["part_code", "MÃ LINH KIỆN", "Row Labels"]))
+                p_code = _safe_str(_first_val(r, ["MÃ LINH KIỆN", "part_code", "Row Labels", "part"]))
+                norm_code = p_code.upper()
                 ws.cell(row=row, column=1, value=p_code)
 
-                cttt_tot = _safe_float(_first_val(r, ["cttt_total_qty", "CTTT_SUM_QTY", "CTTT_TOTAL"], 0.0), 0.0)
-                c_cttt = ws.cell(row=row, column=2, value=cttt_tot)
-                c_cttt.alignment = self.align_right
+                cttt_tot = _safe_float(_first_val(r, ["CTTT_SUM_QTY", "cttt_total_qty", "CTTT_TOTAL", "total"], 0.0), 0.0)
+                c_cttt_b = ws.cell(row=row, column=2, value=cttt_tot)
+                c_cttt_b.alignment = self.align_right
+                c_cttt_c = ws.cell(row=row, column=3, value=cttt_tot)
+                c_cttt_c.alignment = self.align_right
 
+                # Cols E & F: R3 Total & Comparison
+                in_r3 = r.get("in_r3", True)
                 r3_tot = _safe_float(_first_val(r, ["r3_total_qty", "R3_TOTAL"], 0.0), 0.0)
-                c_r3 = ws.cell(row=row, column=3, value=r3_tot)
-                c_r3.alignment = self.align_right
+                if in_r3 is False:
+                    c_r3 = ws.cell(row=row, column=5, value="#N/A")
+                    c_r3.alignment = self.align_center
+                    comp_r3 = "#N/A"
+                else:
+                    c_r3 = ws.cell(row=row, column=5, value=r3_tot)
+                    c_r3.alignment = self.align_right
+                    default_r3_comp = "OK" if abs(cttt_tot - r3_tot) < 1e-6 else "NG"
+                    comp_r3 = _safe_str(
+                        _first_val(r, ["comp_r3_total", "STATUS", "status"], default_r3_comp),
+                        default_r3_comp,
+                    ).upper()
+                c_comp_r3 = ws.cell(row=row, column=6, value=comp_r3)
+                c_comp_r3.alignment = self.align_center
 
-                diff_val = _first_val(r, ["diff_qty", "DIFF"], None)
-                diff = _safe_float(diff_val, cttt_tot - r3_tot) if diff_val is not None else (cttt_tot - r3_tot)
-                c_diff = ws.cell(row=row, column=4, value=diff)
-                c_diff.alignment = self.align_right
+                # Cols G & H: Active PLM Total & Comparison
+                raw_comp_plm = _safe_str(r.get("comp_plm_total", ""))
+                has_explicit_plm = bool(raw_comp_plm) or ("plm_total_qty" in r and "in_plm" not in r)
+                if has_explicit_plm or has_plm_df:
+                    if has_explicit_plm:
+                        in_plm = bool(r.get("in_plm", raw_comp_plm != "#N/A"))
+                        plm_tot = _safe_float(r.get("plm_total_qty", 0.0), 0.0)
+                    else:
+                        in_plm = norm_code in plm_lookup
+                        plm_tot = float(plm_lookup.get(norm_code, 0.0))
 
-                comp = _safe_str(_first_val(r, ["comp_r3_total", "STATUS", "status"], "OK"), "OK").upper()
-                c_comp = ws.cell(row=row, column=5, value=comp)
-                c_comp.alignment = self.align_center
+                    if not in_plm:
+                        c_plm = ws.cell(row=row, column=7, value="#N/A")
+                        c_plm.alignment = self.align_center
+                        comp_plm = "#N/A"
+                    else:
+                        c_plm = ws.cell(row=row, column=7, value=plm_tot)
+                        c_plm.alignment = self.align_right
+                        comp_plm = (raw_comp_plm if raw_comp_plm and raw_comp_plm != "#N/A" else ("OK" if abs(cttt_tot - plm_tot) < 1e-6 else "NG")).upper()
+                    c_comp_plm = ws.cell(row=row, column=8, value=comp_plm)
+                    c_comp_plm.alignment = self.align_center
+                    check_status = "OK" if (comp_r3 == "OK" and comp_plm == "OK") else "NG"
+                else:
+                    c_plm = ws.cell(row=row, column=7, value="")
+                    c_comp_plm = ws.cell(row=row, column=8, value="")
+                    c_comp_plm.alignment = self.align_center
+                    comp_plm = ""
+                    raw_check = _safe_str(_first_val(r, ["Check", "STATUS", "status"], comp_r3), comp_r3).upper()
+                    check_status = "OK" if raw_check == "OK" else "NG"
 
-                status = _safe_str(_first_val(r, ["STATUS", "status"], comp), comp).upper()
-                c_status = ws.cell(row=row, column=6, value=status)
-                c_status.alignment = self.align_center
+                # Col D: Overall Check
+                c_check = ws.cell(row=row, column=4, value=check_status)
+                c_check.alignment = self.align_center
 
-                ws.cell(row=row, column=7, value=_safe_str(_first_val(r, ["explanation", "Giải thích"])))
-                ws.cell(row=row, column=8, value=_safe_str(_first_val(r, ["part_name", "TÊN LINH KIỆN"])))
-                ws.cell(row=row, column=9, value=_safe_str(_first_val(r, ["person", "PHỤ TRÁCH"])))
+                # Cols I, J & K: Part Name, Person in Charge & Explanation
+                fallback_name, fallback_person = cttt_meta.get(norm_code, ("", ""))
+                part_name = _safe_str(_first_val(r, ["part_name", "TÊN LINH KIỆN"])) or fallback_name
+                person = _safe_str(_first_val(r, ["person", "PHỤ TRÁCH"])) or fallback_person
+                explanation = _safe_str(
+                    _first_val(r, ["Giải thích sai khác SL CTTT/R3/PLM", "explanation", "giai_thich", "Giải thích"], "")
+                )
+                ws.cell(row=row, column=9, value=part_name)
+                ws.cell(row=row, column=10, value=person)
+                ws.cell(row=row, column=11, value=explanation)
 
-                for c in range(1, 10):
+                for c in range(1, 12):
                     ws.cell(row=row, column=c).border = self.border_thin
 
-                self._apply_ok_ng_style(c_comp, comp)
-                self._apply_ok_ng_style(c_status, status)
+                self._apply_ok_ng_style(c_check, check_status)
+                self._apply_ok_ng_style(c_comp_r3, comp_r3)
+                if in_r3 is False:
+                    self._apply_ok_ng_style(c_r3, "#N/A")
+                if comp_plm:
+                    self._apply_ok_ng_style(c_comp_plm, comp_plm)
+                    if comp_plm == "#N/A":
+                        self._apply_ok_ng_style(c_plm, "#N/A")
                 row += 1
 
-        self._apply_openpyxl_conditional_rule(ws, col_letter="E", start_row=2, end_row=max(row, 2))
-        self._apply_openpyxl_conditional_rule(ws, col_letter="F", start_row=2, end_row=max(row, 2))
-        self._auto_fit_columns(ws, min_col=1, max_col=9)
+        ws.auto_filter.ref = f"C1:K{max(row - 1, 2)}"
+        for col_letter in ("D", "F", "H"):
+            self._apply_openpyxl_conditional_rule(ws, col_letter=col_letter, start_row=2, end_row=max(row, 2))
+        self._auto_fit_columns(ws, min_col=1, max_col=11)
+        ws.column_dimensions["K"].width = max(ws.column_dimensions["K"].width or 0, 42)
 
     # =========================================================================
     # Helpers & Formatting Utilities
     # =========================================================================
 
     def _apply_ok_ng_style(self, cell: openpyxl.cell.cell.Cell, status: str) -> None:
-        """Apply Green for OK, Red for NG, or Yellow for warning."""
+        """Apply Green for OK, Red for NG/#N/A, or Yellow for warning."""
         if status == "OK":
             cell.fill = self.fill_green
             cell.font = self.font_green
-        elif status == "NG":
+        elif status == "NG" or status.startswith("#N/A"):
             cell.fill = self.fill_red
             cell.font = self.font_red
         elif "WARNING" in status or "CẢNH BÁO" in status:
@@ -966,9 +1072,17 @@ class ExcelReportGenerator:
             fill=self.fill_red,
             font=self.font_red,
         )
+        rule_na = CellIsRule(
+            operator="equal",
+            formula=['"#N/A"'],
+            stopIfTrue=True,
+            fill=self.fill_red,
+            font=self.font_red,
+        )
 
         ws.conditional_formatting.add(cell_range, rule_ok)
         ws.conditional_formatting.add(cell_range, rule_ng)
+        ws.conditional_formatting.add(cell_range, rule_na)
 
     def _auto_fit_columns(
         self,
@@ -999,13 +1113,41 @@ class ExcelReportGenerator:
 
     @staticmethod
     def _extract_plm_df(plm_data: Any) -> pd.DataFrame:
-        """Extract flat DataFrame from BOMTree, list of nodes, or DataFrame."""
+        """Extract flat DataFrame from BOMTree, list of nodes, DataFrame, or PLM Excel file path."""
         if plm_data is None:
             return pd.DataFrame()
         if isinstance(plm_data, pd.DataFrame):
             return plm_data.copy()
         if isinstance(plm_data, BOMTree):
             return plm_data.to_dataframe()
+        if isinstance(plm_data, (str, Path)):
+            p = Path(plm_data)
+            if not p.exists() or not p.is_file():
+                return pd.DataFrame()
+            try:
+                with pd.ExcelFile(p) as xl:
+                    if "PLM" in xl.sheet_names:
+                        df_plm_sheet = xl.parse("PLM")
+                        if xl.sheet_names[0] == "PLM":
+                            from src.core.tc24_roundtrip import filter_tc24_removed_dataframe
+
+                            df_plm_sheet, _ = filter_tc24_removed_dataframe(p, df_plm_sheet)
+                        return df_plm_sheet
+            except Exception:
+                pass
+            try:
+                from src.core.tree_parser import parse_plm_excel
+
+                return parse_plm_excel(p).to_dataframe()
+            except Exception:
+                try:
+                    from src.core.tc24_roundtrip import filter_tc24_removed_dataframe
+
+                    df_raw = pd.read_excel(p)
+                    df_filtered, _ = filter_tc24_removed_dataframe(p, df_raw)
+                    return df_filtered
+                except Exception:
+                    return pd.DataFrame()
         if isinstance(plm_data, list):
             records = []
             for item in plm_data:
@@ -1023,6 +1165,39 @@ class ExcelReportGenerator:
                 elif isinstance(item, dict):
                     records.append(item)
             return pd.DataFrame(records)
+        return pd.DataFrame()
+
+    @staticmethod
+    def _extract_r3_df(r3_data: Any) -> pd.DataFrame:
+        """Extract flat DataFrame from DataFrame, list of dicts, or SAP R3 export file path."""
+        if r3_data is None:
+            return pd.DataFrame()
+        if isinstance(r3_data, pd.DataFrame):
+            return r3_data.copy()
+        if isinstance(r3_data, list):
+            return pd.DataFrame(r3_data)
+        if isinstance(r3_data, (str, Path)):
+            p = Path(r3_data)
+            if not p.exists() or not p.is_file():
+                return pd.DataFrame()
+            try:
+                xl = pd.ExcelFile(p)
+                if "R3" in xl.sheet_names:
+                    return xl.parse("R3")
+            except Exception:
+                pass
+            try:
+                from src.automation.sap.parser import ResilientR3Parser
+
+                return ResilientR3Parser().parse(p)
+            except Exception:
+                try:
+                    return pd.read_excel(p)
+                except Exception:
+                    try:
+                        return pd.read_csv(p)
+                    except Exception:
+                        return pd.DataFrame()
         return pd.DataFrame()
 
     @staticmethod

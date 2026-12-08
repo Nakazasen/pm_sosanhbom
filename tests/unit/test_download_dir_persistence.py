@@ -145,14 +145,40 @@ class TestDownloadDirPersistence:
         )
         assert retrieved == global_dir
 
+    def test_deleted_model_dir_falls_back_to_global_last_before_default(self, tmp_path: Path) -> None:
+        cfg_file = tmp_path / "settings.json"
+        deleted_model_dir = tmp_path / "Deleted_Virgo_Folder"
+        global_dir = tmp_path / "Global_Last_Valid"
+        global_dir.mkdir()
+        fallback_dir = tmp_path / "Default_Fallback"
+        fallback_dir.mkdir()
+
+        data = {
+            "paths": {
+                "last_download_dirs_by_model": {"Virgo": str(deleted_model_dir)},
+                "last_download_dir": str(global_dir),
+            }
+        }
+        cfg_file.write_text(json.dumps(data), encoding="utf-8")
+
+        retrieved = get_persisted_download_dir(
+            model_name="Virgo",
+            fallback_dir=fallback_dir,
+            config_path=cfg_file,
+        )
+        assert retrieved == global_dir
+
 
 class TestPLMDownloadDialogPersistenceUI:
     """Test dialog UI integration with destination persistence."""
 
     def test_dialog_initial_load_from_config(self, qapp: QApplication, tmp_path: Path) -> None:
+        """Single Source of Truth: project default_dir is followed by default; standalone mode uses persisted dir."""
         cfg_file = tmp_path / "settings.json"
         virgo_saved_dir = tmp_path / "Virgo_Saved"
         virgo_saved_dir.mkdir()
+        project_dir = tmp_path / "ActiveProject"
+        project_dir.mkdir()
 
         data = {
             "paths": {
@@ -163,21 +189,54 @@ class TestPLMDownloadDialogPersistenceUI:
         with open(cfg_file, "w", encoding="utf-8") as fp:
             json.dump(data, fp)
 
+        # 1. Opened with explicit project default_dir -> follows project folder (read-only)
         dlg = PLMDownloadDialog(
-            default_dir=tmp_path / "DefaultVirgo",
+            default_dir=project_dir,
             initial_model="Virgo",
             config_path=cfg_file,
         )
         try:
+            assert dlg.rb_dest_project.isChecked() is True
+            assert dlg.edit_dest.isReadOnly() is True
+            assert dlg.btn_browse.isEnabled() is False
+            assert dlg.dest_dir == project_dir
+            assert dlg.edit_dest.text() == str(project_dir)
+
+            # Toggling to standalone/custom override loads persisted per-model dir & unlocks picker
+            dlg.rb_dest_custom.setChecked(True)
+            assert dlg.edit_dest.isReadOnly() is False
+            assert dlg.btn_browse.isEnabled() is True
             assert dlg.dest_dir == virgo_saved_dir
             assert dlg.edit_dest.text() == str(virgo_saved_dir)
+
+            # Toggling back to project mode restores active project dir
+            dlg.rb_dest_project.setChecked(True)
+            assert dlg.edit_dest.isReadOnly() is True
+            assert dlg.dest_dir == project_dir
         finally:
             dlg.close()
             dlg.deleteLater()
             qapp.processEvents()
 
+        # 2. Opened standalone (default_dir=None) -> defaults to custom mode and loads persisted dir
+        dlg_standalone = PLMDownloadDialog(
+            default_dir=None,
+            initial_model="Virgo",
+            config_path=cfg_file,
+        )
+        try:
+            assert dlg_standalone.rb_dest_custom.isChecked() is True
+            assert dlg_standalone.dest_dir == virgo_saved_dir
+            assert dlg_standalone.edit_dest.text() == str(virgo_saved_dir)
+        finally:
+            dlg_standalone.close()
+            dlg_standalone.deleteLater()
+            qapp.processEvents()
+
     def test_dialog_model_switch_loads_persisted_dir(self, qapp: QApplication, tmp_path: Path) -> None:
         cfg_file = tmp_path / "settings.json"
+        project_dir = tmp_path / "ActiveProject"
+        project_dir.mkdir()
         virgo_dir = tmp_path / "Virgo_Dir"
         virgo_dir.mkdir()
         polaris_dir = tmp_path / "Polaris_Dir"
@@ -196,20 +255,26 @@ class TestPLMDownloadDialogPersistenceUI:
             json.dump(data, fp)
 
         dlg = PLMDownloadDialog(
-            default_dir=virgo_dir,
+            default_dir=project_dir,
             initial_model="Virgo",
             config_path=cfg_file,
         )
         try:
-            assert dlg.dest_dir == virgo_dir
-
-            # Switch combo to PolarisNext
             idx = dlg.combo_model.findText("PolarisNext")
             if idx < 0:
                 dlg.combo_model.addItem("PolarisNext")
                 idx = dlg.combo_model.findText("PolarisNext")
-            dlg.combo_model.setCurrentIndex(idx)
 
+            # In project mode, switching model MUST NOT override active project destination
+            dlg.combo_model.setCurrentIndex(idx)
+            assert dlg.dest_dir == project_dir
+
+            # In custom/standalone mode (before user manually overrides dest), model switch loads persisted dir
+            dlg.combo_model.setCurrentIndex(0)
+            dlg.rb_dest_custom.setChecked(True)
+            assert dlg.dest_dir == virgo_dir
+
+            dlg.combo_model.setCurrentIndex(idx)
             assert dlg.dest_dir == polaris_dir
             assert dlg.edit_dest.text() == str(polaris_dir)
         finally:

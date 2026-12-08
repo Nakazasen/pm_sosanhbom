@@ -554,17 +554,23 @@ class ModelPruner:
         if not d_p.is_dir():
             raise NotADirectoryError(f"Thư mục không tồn tại: {d_p}")
 
+        out_d = Path(output_dir).resolve() if output_dir else None
+        skip_out_d = out_d if (out_d is not None and out_d != d_p) else None
+
         iterator = d_p.rglob(file_pattern) if recursive else d_p.glob(file_pattern)
         found_files: list[Path] = []
         for f in iterator:
             if not f.is_file():
                 continue
-            if any(b in f.parts for b in ("backup_before_filter", "backupTC14full", ".bak", "old")):
+            if skip_out_d is not None:
+                try:
+                    f.resolve().relative_to(skip_out_d)
+                    continue
+                except ValueError:
+                    pass
+            if should_skip_bom_discovery_path(f, root_dir=d_p):
                 continue
-            if f.name.startswith("~$") or f.stem.endswith("_filtered"):
-                continue
-            if f.suffix.lower() in (".xlsx", ".xlsm", ".xltm"):
-                found_files.append(f)
+            found_files.append(f)
 
         found_files.sort(key=lambda p: str(p).lower())
         results: list[dict[str, Any]] = []
@@ -572,10 +578,19 @@ class ModelPruner:
 
         for idx, file_p in enumerate(found_files, start=1):
             out_target = None
-            if output_dir:
-                out_d = Path(output_dir).resolve()
-                out_d.mkdir(parents=True, exist_ok=True)
-                out_target = out_d / file_p.name
+            if out_d is not None:
+                if recursive:
+                    try:
+                        rel_path = file_p.relative_to(d_p)
+                    except ValueError:
+                        try:
+                            rel_path = file_p.resolve().relative_to(d_p)
+                        except ValueError:
+                            rel_path = Path(file_p.name)
+                    out_target = out_d / rel_path
+                else:
+                    out_target = out_d / file_p.name
+                out_target.parent.mkdir(parents=True, exist_ok=True)
 
             try:
                 res = self.prune_file(
@@ -610,6 +625,57 @@ class ModelPruner:
 
         return results
 
+
+
+_EXCLUDED_BOM_DISCOVERY_DIRS = frozenset(
+    {
+        "backup_before_filter",
+        "backuptc14full",
+        ".bak",
+        "old",
+        "old_removed",
+        "capnhat",
+        "phutrach",
+        "secondsource",
+        "second_source",
+    }
+)
+
+
+def should_skip_bom_discovery_path(file_path: Path, root_dir: Path | None = None) -> bool:
+    """Return True if ``file_path`` should be skipped during recursive/folder BOM discovery.
+
+    Excludes temporary Office/lock files (``~$``, ``.~``), already-filtered outputs
+    (``*_filtered``), non-Excel suffixes, ``backup_before_*`` backup directories, and
+    known internal archive/auxiliary directories (``capnhat``, ``phutrach``,
+    ``secondsource``, ``second_source``, ``backupTC14full``, ``.bak``, ``old``).
+    When ``root_dir`` is supplied, only subdirectory components below ``root_dir``
+    are checked so user ancestor paths containing those tokens are not falsely skipped.
+    """
+    name = file_path.name
+    if name.startswith(("~$", ".~")):
+        return True
+    if file_path.stem.lower().endswith("_filtered"):
+        return True
+    if file_path.suffix.lower() not in (".xlsx", ".xlsm", ".xltm"):
+        return True
+
+    if root_dir is not None:
+        try:
+            dir_parts = file_path.relative_to(root_dir).parent.parts
+        except ValueError:
+            try:
+                dir_parts = file_path.resolve().relative_to(root_dir.resolve()).parent.parts
+            except ValueError:
+                dir_parts = file_path.parent.parts
+    else:
+        dir_parts = file_path.parent.parts
+
+    for part in dir_parts:
+        p_low = part.strip().lower()
+        if p_low.startswith("backup_before_") or p_low in _EXCLUDED_BOM_DISCOVERY_DIRS:
+            return True
+    return False
 
 
 def prune_by_model(

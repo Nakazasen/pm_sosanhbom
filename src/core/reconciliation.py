@@ -3,7 +3,7 @@
 Modern Python modernization of legacy Excel VBA comparison macros:
 - F6: Line-by-line three-way reconciliation (CTTT vs PLM vs R3).
 - F7: Missing parts detection (reverse lookup on PLM identifying omitted parts in CTTT).
-- F8: Cross-station total aggregation (CTTT_Total) across sub-units vs R3 grand totals.
+- F8: Cross-station total aggregation (CTTT_Total) across sub-units vs R3 and active PLM grand totals.
 - F9: Annotation migration engine preserving member explanations across revisions.
 """
 
@@ -487,21 +487,29 @@ def detect_missing_parts(
 def aggregate_cross_station(
     cttt_rows: pd.DataFrame | list[dict[str, Any]],
     r3_totals: pd.DataFrame | list[dict[str, Any]],
+    plm_totals: BOMTree | pd.DataFrame | list[dict[str, Any]] | None = None,
     tolerance: float = 1e-6,
 ) -> pd.DataFrame:
     """Feature F8: Cross-Station Total Aggregation (Sheet CTTT_Total).
 
     Sums shared components across multiple sub-units and reconciles them against
-    the machine grand total from SAP R3.
+    both the SAP R3 grand total (Cols E-F) and the active PLM grand total (Cols G-H),
+    evaluating overall Check (Col D = 'OK' iff both R3 and PLM match).
 
     Args:
         cttt_rows: CTTT DataFrame with part codes and quantities per station.
         r3_totals: SAP R3 total quantity summary per part.
+        plm_totals: Optional active PLM BOM data (BOMTree, DataFrame, or list of dicts).
         tolerance: Float comparison tolerance.
 
     Returns:
-        pd.DataFrame containing grouped CTTT_SUM_QTY, r3_total_qty, and STATUS ('OK'/'NG').
+        pd.DataFrame containing grouped CTTT_SUM_QTY, r3_total_qty, comp_r3_total,
+        plm_total_qty, comp_plm_total, Check, and STATUS ('OK'/'NG').
     """
+    if isinstance(plm_totals, (int, float)) and not isinstance(plm_totals, bool):
+        tolerance = float(plm_totals)
+        plm_totals = None
+
     if isinstance(cttt_rows, pd.DataFrame):
         df_cttt = cttt_rows.copy()
     elif isinstance(cttt_rows, list):
@@ -516,7 +524,17 @@ def aggregate_cross_station(
     else:
         df_r3 = pd.DataFrame()
 
-    standard_cols = ["MÃ LINH KIỆN", "CTTT_SUM_QTY", "part_code", "r3_total_qty", "STATUS"]
+    standard_cols = [
+        "MÃ LINH KIỆN",
+        "CTTT_SUM_QTY",
+        "part_code",
+        "r3_total_qty",
+        "comp_r3_total",
+        "plm_total_qty",
+        "comp_plm_total",
+        "Check",
+        "STATUS",
+    ]
     if df_cttt.empty:
         return pd.DataFrame(columns=standard_cols)
 
@@ -560,6 +578,7 @@ def aggregate_cross_station(
 
     # Process R3 totals
     r3_summary = _extract_r3_summary(df_r3)
+    r3_codes = set(r3_summary["part_code"]) if not r3_summary.empty else set()
     r3_summary.rename(columns={"r3_qty": "r3_total_qty"}, inplace=True)
 
     merged = pd.merge(
@@ -570,6 +589,7 @@ def aggregate_cross_station(
         how="left",
     )
     # If part not in R3, default part_code to MÃ LINH KIỆN and r3_total_qty to 0.0
+    merged["in_r3"] = merged["MÃ LINH KIỆN"].isin(r3_codes)
     merged["part_code"] = merged["part_code"].fillna(merged["MÃ LINH KIỆN"])
     merged["r3_total_qty"] = pd.to_numeric(merged["r3_total_qty"], errors="coerce").fillna(0.0)
     merged["cttt_total_qty"] = merged["CTTT_SUM_QTY"]
@@ -578,12 +598,42 @@ def aggregate_cross_station(
     merged["person"] = merged["MÃ LINH KIỆN"].map(lambda c: meta_map.get(str(c), {}).get("person", ""))
     merged["explanation"] = merged["MÃ LINH KIỆN"].map(lambda c: meta_map.get(str(c), {}).get("explanation", ""))
 
-    merged["STATUS"] = merged.apply(
-        lambda r: "OK" if abs(r["CTTT_SUM_QTY"] - r["r3_total_qty"]) < tolerance else "NG",
+    merged["comp_r3_total"] = merged.apply(
+        lambda r: "OK" if (bool(r["in_r3"]) and abs(r["CTTT_SUM_QTY"] - r["r3_total_qty"]) < tolerance) else "NG",
         axis=1,
     )
-    merged["comp_r3_total"] = merged["STATUS"]
-    # Convenience programmatic alias
+
+    # Process active PLM totals (mirrors SUMIF(PLM!C:C, A3, PLM!E:E) & COUNTIF(PLM!C:C, A3))
+    if plm_totals is not None:
+        plm_summary = _extract_plm_summary(plm_totals)
+        plm_map = (
+            dict(zip(plm_summary["part_code"], plm_summary["plm_qty"]))
+            if not plm_summary.empty
+            else {}
+        )
+        merged["in_plm"] = merged["MÃ LINH KIỆN"].isin(plm_map)
+        merged["plm_total_qty"] = merged["MÃ LINH KIỆN"].map(lambda c: float(plm_map.get(str(c), 0.0)))
+        merged["plm_diff_qty"] = merged["CTTT_SUM_QTY"] - merged["plm_total_qty"]
+        merged["comp_plm_total"] = merged.apply(
+            lambda r: (
+                ("OK" if abs(r["CTTT_SUM_QTY"] - r["plm_total_qty"]) < tolerance else "NG")
+                if bool(r["in_plm"])
+                else "#N/A"
+            ),
+            axis=1,
+        )
+        merged["STATUS"] = merged.apply(
+            lambda r: "OK" if (r["comp_r3_total"] == "OK" and r["comp_plm_total"] == "OK") else "NG",
+            axis=1,
+        )
+    else:
+        merged["in_plm"] = False
+        merged["plm_total_qty"] = 0.0
+        merged["plm_diff_qty"] = 0.0
+        merged["comp_plm_total"] = ""
+        merged["STATUS"] = merged["comp_r3_total"]
+
+    merged["Check"] = merged["STATUS"]
     merged["status"] = merged["STATUS"]
     return merged
 
@@ -731,11 +781,13 @@ class ReconciliationEngine:
         self,
         cttt_rows: pd.DataFrame | list[dict[str, Any]],
         r3_totals: pd.DataFrame | list[dict[str, Any]],
+        plm_totals: BOMTree | pd.DataFrame | list[dict[str, Any]] | None = None,
     ) -> pd.DataFrame:
-        """Aggregate cross-station components and reconcile against R3 grand totals (F8)."""
+        """Aggregate cross-station components and reconcile against R3 and active PLM grand totals (F8)."""
         return aggregate_cross_station(
             cttt_rows=cttt_rows,
             r3_totals=r3_totals,
+            plm_totals=plm_totals,
             tolerance=self.tolerance,
         )
 
@@ -764,12 +816,12 @@ class ReconciliationEngine:
         Evaluates:
         1. Line-by-line three-way reconciliation (cttt_rows).
         2. Reverse-lookup missing parts detection (plm_missing_rows).
-        3. Cross-station total aggregation (cttt_totals).
+        3. Cross-station total aggregation vs R3 & active PLM (cttt_totals).
         4. Overall machine check status ('OK' if zero 'NG' in all tables, else 'NG').
         """
         cttt_rows = self.reconcile_three_way(cttt_data, plm_data, r3_data)
         plm_missing_rows = self.detect_missing_parts(plm_data, cttt_data)
-        cttt_totals = self.aggregate_cross_station(cttt_data, r3_data)
+        cttt_totals = self.aggregate_cross_station(cttt_data, r3_data, plm_totals=plm_data)
 
         if msi_results is None:
             msi_results = pd.DataFrame()

@@ -20,7 +20,7 @@ import re
 from typing import Any
 import unicodedata
 
-from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtCore import QTimer, Qt, pyqtSignal
 from PyQt6.QtGui import QBrush, QColor, QFont, QKeyEvent
 from PyQt6.QtWidgets import (
     QAbstractItemView,
@@ -38,6 +38,9 @@ from PyQt6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QSplitter,
+    QTabWidget,
+    QTableWidget,
+    QTableWidgetItem,
     QTreeWidget,
     QTreeWidgetItem,
     QVBoxLayout,
@@ -47,6 +50,7 @@ from PyQt6.QtWidgets import (
 from src.core.bom_filter_manager import BOMFilterManager, get_bom_filter_manager
 from src.core.models import BOMNode, BOMTree
 from src.core.tree_parser import BOMTreeParser
+from src.gui.async_scan import GenerationalScanController, should_run_async
 from src.gui.styles import (
     apply_smart_dialog_geometry,
     auto_fit_table_columns,
@@ -55,6 +59,7 @@ from src.gui.styles import (
     setup_interactive_table,
 )
 from src.services.machine_dict_service import MachineDictService, get_machine_dict_service
+from src.core.path_utils import get_app_base_dir, safe_dialog_start_dir
 from src.ui.i18n import get_i18n, sanitize_error_for_user, t
 
 logger = logging.getLogger(__name__)
@@ -368,6 +373,28 @@ class BOMVisualRuleBuilderDialog(QDialog):
         self._search_matching_items: list[QTreeWidgetItem] = []
         self._search_match_index: int = -1
 
+        # Snapshot & rule-ID binding state (for opening from DB without re-browsing Excel
+        # and diff-saving without duplicating or losing Part_name / Full_name match_mode)
+        self._loaded_from_snapshot: bool = False
+        self._snapshot_meta: dict[str, Any] = {}
+        self._existing_rules_by_id: dict[int, Any] = {}
+        self._rule_action_by_id: dict[int, str] = {}
+        self._node_matched_rule_ids: dict[str, list[int]] = {}
+        self._rule_id_to_node_keys: dict[int, list[str]] = {}
+        self._initial_node_actions: dict[str, str] = {}
+        self._user_modified_node_keys: set[str] = set()
+
+        # Background I/O controllers (parse_file / save_tree_snapshot) and search debounce
+        self._load_scan_ctrl = GenerationalScanController(self)
+        self._snapshot_save_ctrl = GenerationalScanController(self)
+        self._has_wait_cursor: bool = False
+        self._is_busy_io: bool = False
+        self._debounce_search_async: bool | None = None
+        self._search_debounce_timer = QTimer(self)
+        self._search_debounce_timer.setSingleShot(True)
+        self._search_debounce_timer.setInterval(250)
+        self._search_debounce_timer.timeout.connect(self._apply_tree_filters)
+
         self._init_ui()
         self._apply_theme()
         self._is_compact = apply_smart_dialog_geometry(
@@ -384,10 +411,55 @@ class BOMVisualRuleBuilderDialog(QDialog):
 
         if self.file_path and self.file_path.exists():
             self._load_file(self.file_path)
+        elif self.current_model:
+            self._try_load_model_snapshot(self.current_model)
 
     def showEvent(self, event: Any) -> None:
         super().showEvent(event)
         ensure_window_fits_screen(self, margin_bottom=20)
+
+    def _set_io_busy(self, busy: bool) -> None:
+        """Toggle busy state for background file parsing / snapshot saving without unbalanced cursors."""
+        self._is_busy_io = busy
+        for w_name in ("btn_load_file", "combo_model", "btn_save"):
+            w = getattr(self, w_name, None)
+            if w is not None:
+                try:
+                    w.setEnabled(not busy)
+                except RuntimeError:
+                    pass
+        if busy and not self._has_wait_cursor:
+            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+            self._has_wait_cursor = True
+        elif not busy and self._has_wait_cursor:
+            QApplication.restoreOverrideCursor()
+            self._has_wait_cursor = False
+
+    def _cleanup_resources(self) -> None:
+        if hasattr(self, "_search_debounce_timer"):
+            self._search_debounce_timer.stop()
+        for ctrl_name in ("_load_scan_ctrl", "_snapshot_save_ctrl"):
+            ctrl = getattr(self, ctrl_name, None)
+            if ctrl is not None:
+                ctrl.dispose()
+        if getattr(self, "_has_wait_cursor", False):
+            QApplication.restoreOverrideCursor()
+            self._has_wait_cursor = False
+        self._unsubscribe_i18n()
+
+    def _unsubscribe_i18n(self) -> None:
+        try:
+            get_i18n().unsubscribe(self.retranslate_ui)
+        except Exception:
+            pass
+
+    def done(self, result: int) -> None:
+        self._cleanup_resources()
+        super().done(result)
+
+    def closeEvent(self, event: Any) -> None:
+        self._cleanup_resources()
+        super().closeEvent(event)
 
     def _init_ui(self) -> None:
         main_layout = QVBoxLayout(self)
@@ -543,7 +615,9 @@ class BOMVisualRuleBuilderDialog(QDialog):
         tb_main_vbox.addLayout(row2_layout)
         main_layout.addWidget(self.toolbar_group, 0)
 
-        # 3. Main Tree View
+        # 3. Main Tab Container: Tab 0 = Interactive BOM Tree, Tab 1 = Unmatched DB Rules
+        self.main_tabs = QTabWidget()
+
         self.tree_group = QGroupBox(t("bom_visual.group_tree"))
         tree_layout = QVBoxLayout(self.tree_group)
         tree_layout.setContentsMargins(8, 8, 8, 8)
@@ -571,7 +645,51 @@ class BOMVisualRuleBuilderDialog(QDialog):
         self.tree_widget.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
 
         tree_layout.addWidget(self.tree_widget)
-        main_layout.addWidget(self.tree_group, 1)
+        self.main_tabs.addTab(self.tree_group, t("bom_visual.tab_tree"))
+
+        # Tab 1: DB Rules Not Matching Current BOM Tree
+        self.unmatched_group = QGroupBox(t("bom_visual.group_unmatched"))
+        unmatched_layout = QVBoxLayout(self.unmatched_group)
+        unmatched_layout.setContentsMargins(8, 8, 8, 8)
+        unmatched_layout.setSpacing(6)
+
+        unmatched_bar = QHBoxLayout()
+        unmatched_bar.setSpacing(8)
+        self.lbl_unmatched_summary = QLabel(t("bom_visual.unmatched_summary_no_tree", total=0))
+        self.lbl_unmatched_summary.setFont(QFont("Calibri", 9, QFont.Weight.Bold))
+        unmatched_bar.addWidget(self.lbl_unmatched_summary, 1)
+
+        self.txt_unmatched_search = QLineEdit()
+        self.txt_unmatched_search.setPlaceholderText(t("bom_visual.placeholder_unmatched_search"))
+        self.txt_unmatched_search.setClearButtonEnabled(True)
+        self.txt_unmatched_search.setMaximumWidth(280)
+        self.txt_unmatched_search.textChanged.connect(self._filter_unmatched_table)
+        unmatched_bar.addWidget(self.txt_unmatched_search)
+        unmatched_layout.addLayout(unmatched_bar)
+
+        self.unmatched_rules_table = QTableWidget(0, 6)
+        self.unmatched_rules_table.setHorizontalHeaderLabels([
+            t("bom_visual.ucol_id"),
+            t("bom_visual.ucol_item_name"),
+            t("bom_visual.ucol_match_mode"),
+            t("bom_visual.ucol_part_code"),
+            t("bom_visual.ucol_notes"),
+            t("bom_visual.ucol_action"),
+        ])
+        setup_interactive_table(
+            self.unmatched_rules_table,
+            default_widths={0: 60, 1: 250, 2: 120, 3: 130, 4: 260, 5: 90},
+            min_widths={0: 50, 1: 140, 2: 90, 3: 90, 4: 150, 5: 80},
+            stretch_cols=[1, 4],
+        )
+        self.unmatched_rules_table.setAlternatingRowColors(True)
+        self.unmatched_rules_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.unmatched_rules_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.unmatched_rules_table.verticalHeader().setDefaultSectionSize(30)
+        unmatched_layout.addWidget(self.unmatched_rules_table, 1)
+
+        self.main_tabs.addTab(self.unmatched_group, t("bom_visual.tab_unmatched", count=0))
+        main_layout.addWidget(self.main_tabs, 1)
 
         # 4. Simulation Stats & Action Bar Card
         self.bottom_frame = QFrame()
@@ -643,8 +761,21 @@ class BOMVisualRuleBuilderDialog(QDialog):
         self.model_lbl.setText(t("bom_visual.lbl_model"))
         self.toolbar_group.setTitle(t("bom_visual.group_toolbar"))
         self.btn_load_file.setText(t("bom_visual.btn_load_file"))
-        if not self.file_path:
-            self.lbl_loaded_file.setText(t("bom_visual.lbl_no_file"))
+        if self._loaded_from_snapshot and self.raw_tree is not None:
+            src_disp = self._snapshot_meta.get("snapshot_source_filename") or (
+                self.file_path.name if self.file_path else "DB"
+            )
+            upd_disp = self._snapshot_meta.get("snapshot_updated_at") or "-"
+            self.lbl_loaded_file.setText(
+                t("bom_visual.lbl_loaded_snapshot", source=src_disp, updated=upd_disp)
+            )
+        elif not self.file_path:
+            if self.current_model:
+                self.lbl_loaded_file.setText(
+                    t("bom_visual.lbl_no_snapshot_hint", model=self.current_model)
+                )
+            else:
+                self.lbl_loaded_file.setText(t("bom_visual.lbl_no_file"))
         self.btn_expand_l2.setText(t("bom_visual.btn_expand_l2"))
         self.btn_expand_l2.setToolTip(t("bom_visual.tooltip_expand_l2"))
         self.btn_expand_all.setText(t("bom_visual.btn_expand_all"))
@@ -660,7 +791,18 @@ class BOMVisualRuleBuilderDialog(QDialog):
         self.btn_search_prev.setToolTip(t("bom_visual.tooltip_search_prev"))
         self.btn_search_next.setToolTip(t("bom_visual.tooltip_search_next"))
         self.btn_search_clear.setToolTip(t("bom_visual.tooltip_search_clear"))
+        self.main_tabs.setTabText(0, t("bom_visual.tab_tree"))
         self.tree_group.setTitle(t("bom_visual.group_tree"))
+        self.unmatched_group.setTitle(t("bom_visual.group_unmatched"))
+        self.txt_unmatched_search.setPlaceholderText(t("bom_visual.placeholder_unmatched_search"))
+        self.unmatched_rules_table.setHorizontalHeaderLabels([
+            t("bom_visual.ucol_id"),
+            t("bom_visual.ucol_item_name"),
+            t("bom_visual.ucol_match_mode"),
+            t("bom_visual.ucol_part_code"),
+            t("bom_visual.ucol_notes"),
+            t("bom_visual.ucol_action"),
+        ])
         self.tree_widget.setHeaderLabels([
             t("bom_visual.col_name"),
             t("bom_visual.col_level"),
@@ -689,6 +831,7 @@ class BOMVisualRuleBuilderDialog(QDialog):
             self.lbl_stats_total.setText(t("bom_visual.stats_total", count=0))
             self.lbl_stats_filtered.setText(t("bom_visual.stats_filtered_init"))
             self.lbl_stats_rules.setText(t("bom_visual.stats_rules_init"))
+        self._refresh_unmatched_rules_tab()
 
     def eventFilter(self, watched: Any, event: Any) -> bool:
         """Filter events on search bar to handle Enter / Shift+Enter navigation."""
@@ -827,6 +970,37 @@ class BOMVisualRuleBuilderDialog(QDialog):
                 QCheckBox {
                     color: #F1F5F9;
                 }
+                QTabWidget::pane {
+                    border: 1px solid #2A374A;
+                    background-color: #111722;
+                    border-radius: 6px;
+                }
+                QTabBar::tab {
+                    background-color: #151D2A;
+                    color: #94A3B8;
+                    border: 1px solid #2A374A;
+                    padding: 6px 14px;
+                    margin-right: 4px;
+                    border-top-left-radius: 5px;
+                    border-top-right-radius: 5px;
+                    font-weight: bold;
+                }
+                QTabBar::tab:selected {
+                    background-color: #1E3A5F;
+                    color: #FFFFFF;
+                    border-bottom-color: #111722;
+                }
+                QTableWidget {
+                    background-color: #151D2A;
+                    alternate-background-color: #1A2436;
+                    color: #F1F5F9;
+                    border: 1px solid #2A374A;
+                    gridline-color: #2A374A;
+                }
+                QTableWidget::item:selected {
+                    background-color: #1E3A5F;
+                    color: #FFFFFF;
+                }
                 """
             )
         else:
@@ -911,6 +1085,37 @@ class BOMVisualRuleBuilderDialog(QDialog):
                 QCheckBox {
                     color: #0F172A;
                 }
+                QTabWidget::pane {
+                    border: 1px solid #CBD5E1;
+                    background-color: #FFFFFF;
+                    border-radius: 6px;
+                }
+                QTabBar::tab {
+                    background-color: #F1F5F9;
+                    color: #475569;
+                    border: 1px solid #CBD5E1;
+                    padding: 6px 14px;
+                    margin-right: 4px;
+                    border-top-left-radius: 5px;
+                    border-top-right-radius: 5px;
+                    font-weight: bold;
+                }
+                QTabBar::tab:selected {
+                    background-color: #FFFFFF;
+                    color: #0F172A;
+                    border-bottom-color: #FFFFFF;
+                }
+                QTableWidget {
+                    background-color: #FFFFFF;
+                    alternate-background-color: #F8FAFC;
+                    color: #0F172A;
+                    border: 1px solid #CBD5E1;
+                    gridline-color: #CBD5E1;
+                }
+                QTableWidget::item:selected {
+                    background-color: #DBEAFE;
+                    color: #1E40AF;
+                }
                 """
             )
 
@@ -937,7 +1142,20 @@ class BOMVisualRuleBuilderDialog(QDialog):
         self.btn_save.setText(
             t("bom_visual.btn_save_for_model", model=self.current_model or t("bom_filter.model_not_selected"))
         )
-        if self.raw_tree is not None:
+        if self.raw_tree is None or self._loaded_from_snapshot:
+            loaded = self._try_load_model_snapshot(self.current_model) if self.current_model else False
+            if not loaded and self._loaded_from_snapshot:
+                self.raw_tree = None
+                self.file_path = None
+                self._loaded_from_snapshot = False
+                self._snapshot_meta = {}
+                self.tree_widget.clear()
+                self.lbl_stats_total.setText(t("bom_visual.stats_total", count=0))
+                self.lbl_stats_filtered.setText(t("bom_visual.stats_filtered_init"))
+                self.lbl_stats_rules.setText(t("bom_visual.stats_rules_init"))
+                self._load_existing_model_rules()
+                self._refresh_unmatched_rules_tab()
+        else:
             self._load_existing_model_rules()
             self._build_tree_widget()
             self._expand_to_level_2()
@@ -945,12 +1163,62 @@ class BOMVisualRuleBuilderDialog(QDialog):
             self._apply_simulation_preview()
             self._apply_tree_filters()
 
+    def _try_load_model_snapshot(self, model_name: str) -> bool:
+        """Auto-load saved BOM tree snapshot from DB for model_name when no Excel file was loaded."""
+        clean_model = (model_name or "").strip()
+        if not clean_model:
+            return False
+
+        snap_tree = self.filter_manager.get_tree_snapshot(clean_model)
+        if snap_tree is None or not snap_tree.roots:
+            self._loaded_from_snapshot = False
+            self._snapshot_meta = {}
+            if self.raw_tree is None:
+                self.lbl_loaded_file.setStyleSheet("color: #D97706;")
+                self.lbl_loaded_file.setText(
+                    t("bom_visual.lbl_no_snapshot_hint", model=clean_model)
+                )
+                self.lbl_loaded_file.setToolTip("")
+                self._load_existing_model_rules()
+                self._refresh_unmatched_rules_tab()
+            return False
+
+        self.raw_tree = snap_tree
+        self.file_path = Path(snap_tree.source_file) if snap_tree.source_file else None
+        self._loaded_from_snapshot = True
+        self._snapshot_meta = dict(snap_tree.metadata or {})
+
+        src_disp = self._snapshot_meta.get("snapshot_source_filename") or (
+            self.file_path.name if self.file_path else "DB"
+        )
+        upd_disp = self._snapshot_meta.get("snapshot_updated_at") or "-"
+        self.lbl_loaded_file.setStyleSheet("color: #059669;")
+        self.lbl_loaded_file.setText(
+            t("bom_visual.lbl_loaded_snapshot", source=src_disp, updated=upd_disp)
+        )
+        self.lbl_loaded_file.setToolTip(
+            t(
+                "bom_visual.tooltip_loaded_snapshot",
+                source=src_disp,
+                count=snap_tree.size(),
+                updated=upd_disp,
+            )
+        )
+
+        self._load_existing_model_rules()
+        self._build_tree_widget()
+        self._expand_to_level_2()
+        self._update_review_mode_ui()
+        self._apply_simulation_preview()
+        self._apply_tree_filters()
+        return True
+
     def _on_browse_file(self) -> None:
         """Open file dialog to choose PLM BOM file."""
         fpath, _ = QFileDialog.getOpenFileName(
             self,
             t("bom_visual.browse_dialog_title"),
-            "",
+            safe_dialog_start_dir(self.file_path.parent if self.file_path else "", fallback=get_app_base_dir()),
             t("common.file_filter_excel_xls"),
         )
         if not fpath:
@@ -958,15 +1226,57 @@ class BOMVisualRuleBuilderDialog(QDialog):
 
         self._load_file(Path(fpath))
 
-    def _load_file(self, file_path: Path) -> None:
-        """Parse BOM file and populate the tree widget."""
-        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
-        self.lbl_loaded_file.setText(t("bom_visual.lbl_loading_file"))
-        QApplication.processEvents()
+    def _dispatch_save_tree_snapshot(
+        self,
+        model_name: str,
+        tree_obj: BOMTree,
+        source_filename: str,
+        *,
+        async_save: bool | None = None,
+        on_done: Any = None,
+    ) -> None:
+        """Persist BOM tree snapshot off the UI thread when running asynchronously."""
+        def _worker() -> None:
+            self.filter_manager.save_tree_snapshot(
+                model_name,
+                tree_obj,
+                source_filename=source_filename,
+            )
+
+        if should_run_async(async_save):
+            def _ok(_res: Any) -> None:
+                if on_done is not None:
+                    on_done()
+
+            def _err(err_msg: str) -> None:
+                logger.warning("Failed to save BOM tree snapshot for %s: %s", model_name, err_msg)
+                if on_done is not None:
+                    on_done()
+
+            self._snapshot_save_ctrl.submit(_worker, on_result=_ok, on_error=_err)
+            return
+
+        self._snapshot_save_ctrl.next_generation()
         try:
-            parser = BOMTreeParser()
-            self.raw_tree = parser.parse_file(file_path)
+            _worker()
+        except Exception as snap_ex:
+            logger.warning("Failed to save BOM tree snapshot for %s: %s", model_name, snap_ex)
+        if on_done is not None:
+            on_done()
+
+    def _apply_loaded_tree(
+        self,
+        file_path: Path,
+        parsed_tree: BOMTree,
+        *,
+        async_snapshot: bool | None = None,
+    ) -> None:
+        """Apply parsed BOM tree onto the QTreeWidget on the UI thread."""
+        try:
+            self.raw_tree = parsed_tree
             self.file_path = file_path
+            self._loaded_from_snapshot = False
+            self._snapshot_meta = {}
 
             # Check if BOM has part names
             all_nodes = self.raw_tree.get_all_nodes() if hasattr(self.raw_tree, "get_all_nodes") else []
@@ -975,21 +1285,38 @@ class BOMVisualRuleBuilderDialog(QDialog):
                 for n in all_nodes
             )
             if not has_names and all_nodes:
+                self.lbl_loaded_file.setStyleSheet("color: #0284C7;")
                 self.lbl_loaded_file.setText(t("bom_visual.lbl_loaded_missing_text", name=file_path.name))
                 self.lbl_loaded_file.setToolTip(
                     t("bom_visual.tooltip_loaded_missing_text", path=file_path)
                 )
             else:
+                self.lbl_loaded_file.setStyleSheet("color: #64748B;")
                 self.lbl_loaded_file.setText(f"📁 {file_path.name}")
                 self.lbl_loaded_file.setToolTip(str(file_path))
 
-            # Auto-detect model if empty
+            # Auto-detect model if empty (blockSignals so _on_model_changed doesn't overwrite raw_tree)
             if not self.current_model:
                 fname = file_path.name.upper()
                 for m in self.filter_manager.get_all_models():
                     if m.upper() in fname:
+                        self.combo_model.blockSignals(True)
                         self.combo_model.setCurrentText(m)
+                        self.combo_model.blockSignals(False)
+                        self.current_model = m
+                        self.btn_save.setText(
+                            t("bom_visual.btn_save_for_model", model=self.current_model)
+                        )
                         break
+
+            # Save tree snapshot for this model into shared DB (background QThreadPool in GUI)
+            if self.current_model and self.raw_tree and self.raw_tree.roots:
+                self._dispatch_save_tree_snapshot(
+                    self.current_model,
+                    self.raw_tree,
+                    source_filename=file_path.name,
+                    async_save=async_snapshot,
+                )
 
             # Pre-load existing rules for this model into action dictionary
             self._load_existing_model_rules()
@@ -999,15 +1326,48 @@ class BOMVisualRuleBuilderDialog(QDialog):
             self._update_review_mode_ui()
             self._apply_simulation_preview()
             self._apply_tree_filters()
-        except Exception as ex:
-            logger.error("Error loading BOM tree from %s: %s", file_path, ex)
-            QMessageBox.critical(
-                self,
-                t("msg.error.load_bom_title"),
-                t("msg.error.load_bom_body", error=sanitize_error_for_user(ex)),
-            )
         finally:
-            QApplication.restoreOverrideCursor()
+            self._set_io_busy(False)
+
+    def _on_load_file_error(self, file_path: Path, err: Exception | str) -> None:
+        """Handle BOM file parse failure on the UI thread."""
+        self._set_io_busy(False)
+        self.lbl_loaded_file.setText(
+            f"📁 {self.file_path.name}" if self.file_path else ""
+        )
+        logger.error("Error loading BOM tree from %s: %s", file_path, err)
+        err_obj = err if isinstance(err, Exception) else RuntimeError(err)
+        QMessageBox.critical(
+            self,
+            t("msg.error.load_bom_title"),
+            t("msg.error.load_bom_body", error=sanitize_error_for_user(err_obj)),
+        )
+
+    def _load_file(self, file_path: Path, *, async_load: bool | None = None) -> None:
+        """Parse BOM file (background QThreadPool in GUI) and populate the tree widget."""
+        self._set_io_busy(True)
+        self.lbl_loaded_file.setText(t("bom_visual.lbl_loading_file"))
+
+        if should_run_async(async_load):
+            def _parse_worker(fp: Path = file_path) -> BOMTree:
+                return BOMTreeParser().parse_file(fp)
+
+            self._load_scan_ctrl.submit(
+                _parse_worker,
+                on_result=lambda tree_obj, fp=file_path: self._apply_loaded_tree(
+                    fp, tree_obj, async_snapshot=async_load
+                ),
+                on_error=lambda err_msg, fp=file_path: self._on_load_file_error(fp, err_msg),
+            )
+            return
+
+        self._load_scan_ctrl.next_generation()
+        try:
+            parsed = BOMTreeParser().parse_file(file_path)
+        except Exception as ex:
+            self._on_load_file_error(file_path, ex)
+            return
+        self._apply_loaded_tree(file_path, parsed, async_snapshot=async_load)
 
     def _load_existing_model_rules(self) -> None:
         """Load any existing rules for current model to pre-select them on the tree."""
@@ -1015,12 +1375,18 @@ class BOMVisualRuleBuilderDialog(QDialog):
         self.configured_nodes.clear()
         self.rule_actions.clear()
         self.existing_model_rules = []
-        self._rule_lookup_branch_code: dict[tuple[str, str], str] = {}
-        self._rule_lookup_code: dict[str, str] = {}
-        self._rule_lookup_code_any_branch: dict[str, str] = {}
-        self._rule_lookup_branch_name: dict[tuple[str, str], str] = {}
-        self._rule_lookup_name: dict[str, str] = {}
-        self._rule_substring_rules: list[tuple[str | None, str, str]] = []
+        self._existing_rules_by_id = {}
+        self._rule_action_by_id = {}
+        self._node_matched_rule_ids = {}
+        self._rule_id_to_node_keys = {}
+        self._initial_node_actions = {}
+        self._user_modified_node_keys.clear()
+        self._rule_lookup_branch_code: dict[tuple[str, str], list[tuple[str, int | None]]] = {}
+        self._rule_lookup_code: dict[str, list[tuple[str, int | None]]] = {}
+        self._rule_lookup_code_any_branch: dict[str, list[tuple[str, int | None]]] = {}
+        self._rule_lookup_branch_name: dict[tuple[str, str], list[tuple[str, int | None]]] = {}
+        self._rule_lookup_name: dict[str, list[tuple[str, int | None]]] = {}
+        self._rule_substring_rules: list[tuple[str | None, str, str, int | None]] = []
 
         if not self.current_model:
             return
@@ -1037,6 +1403,10 @@ class BOMVisualRuleBuilderDialog(QDialog):
                 )
                 else "prune_children"
             )
+            rid = getattr(r, "id", None)
+            if rid is not None:
+                self._existing_rules_by_id[rid] = r
+                self._rule_action_by_id[rid] = act
 
             expected_parent = None
             m = re.search(r"\[branch:\s*([^\]]+)\]", r.notes or "")
@@ -1053,17 +1423,17 @@ class BOMVisualRuleBuilderDialog(QDialog):
             if has_part_code:
                 clean_code = r.part_code.strip().upper()
                 if expected_parent:
-                    self._rule_lookup_branch_code[(expected_parent, clean_code)] = act
-                    self._rule_lookup_code_any_branch.setdefault(clean_code, act)
+                    self._rule_lookup_branch_code.setdefault((expected_parent, clean_code), []).append((act, rid))
+                    self._rule_lookup_code_any_branch.setdefault(clean_code, []).append((act, rid))
                 else:
-                    self._rule_lookup_code[clean_code] = act
+                    self._rule_lookup_code.setdefault(clean_code, []).append((act, rid))
             elif mode == "part_code" and r.item_name and r.item_name.strip():
                 clean_code = r.item_name.strip().upper()
                 if expected_parent:
-                    self._rule_lookup_branch_code[(expected_parent, clean_code)] = act
-                    self._rule_lookup_code_any_branch.setdefault(clean_code, act)
+                    self._rule_lookup_branch_code.setdefault((expected_parent, clean_code), []).append((act, rid))
+                    self._rule_lookup_code_any_branch.setdefault(clean_code, []).append((act, rid))
                 else:
-                    self._rule_lookup_code[clean_code] = act
+                    self._rule_lookup_code.setdefault(clean_code, []).append((act, rid))
 
             if r.item_name and r.item_name.strip():
                 clean_name = r.item_name.strip().upper()
@@ -1077,12 +1447,12 @@ class BOMVisualRuleBuilderDialog(QDialog):
                     # are never conflated.
                     if not has_part_code and mode != "part_code":
                         if mode == "part_name":
-                            self._rule_substring_rules.append((expected_parent, clean_name, act))
+                            self._rule_substring_rules.append((expected_parent, clean_name, act, rid))
                         else:
                             if expected_parent:
-                                self._rule_lookup_branch_name[(expected_parent, clean_name)] = act
+                                self._rule_lookup_branch_name.setdefault((expected_parent, clean_name), []).append((act, rid))
                             else:
-                                self._rule_lookup_name[clean_name] = act
+                                self._rule_lookup_name.setdefault(clean_name, []).append((act, rid))
 
         self._update_review_mode_ui()
 
@@ -1105,15 +1475,15 @@ class BOMVisualRuleBuilderDialog(QDialog):
             return 2
         return 1
 
-    def _find_matching_model_rule_action(
+    def _find_matching_model_rules(
         self,
         node: BOMNode,
         parent_item: QTreeWidgetItem | None = None,
         parent_part_code: str | None = None,
-    ) -> str | None:
-        """Check if an existing model rule from DB matches this specific node (O(1) indexed lookup)."""
+    ) -> tuple[str | None, list[int]]:
+        """Check if existing DB rules match this node, returning (primary_action, matched_rule_ids)."""
         if not getattr(self, "existing_model_rules", None):
-            return None
+            return None, []
 
         if parent_part_code is None and parent_item is not None:
             p_data = parent_item.data(0, Qt.ItemDataRole.UserRole) or {}
@@ -1126,43 +1496,76 @@ class BOMVisualRuleBuilderDialog(QDialog):
         node_name = (node.item_name or "").strip().upper()
         p_code = parent_part_code.strip().upper() if parent_part_code else None
 
+        primary_action: str | None = None
+        matched_ids: list[int] = []
+        seen_ids: set[int] = set()
+
+        def _collect(entries: list[tuple[str, int | None]]) -> None:
+            nonlocal primary_action
+            for act, rid in entries:
+                if primary_action is None:
+                    primary_action = act
+                if rid is not None and rid not in seen_ids:
+                    seen_ids.add(rid)
+                    matched_ids.append(rid)
+
         # 1. Match by part_code with branch
         if p_code and node_code and (p_code, node_code) in getattr(self, "_rule_lookup_branch_code", {}):
-            return self._rule_lookup_branch_code[(p_code, node_code)]
+            _collect(self._rule_lookup_branch_code[(p_code, node_code)])
 
         # 2. Match by part_code without branch
         if node_code and node_code in getattr(self, "_rule_lookup_code", {}):
-            return self._rule_lookup_code[node_code]
+            _collect(self._rule_lookup_code[node_code])
 
-        # 2b. Cross-variant part_code match (when parent unit variant code differs, e.g. 3VC1TPXM20 vs 3VC0LPXM20)
+        # 2b. Cross-variant part_code match (when parent unit variant code differs)
         if (
             node_code
             and node_code in getattr(self, "_rule_lookup_code_any_branch", {})
             and p_code != node_code
         ):
-            return self._rule_lookup_code_any_branch[node_code]
+            _collect(self._rule_lookup_code_any_branch[node_code])
 
         # 3. Match by item_name (only for rules without part_code)
         if node_name and node_name not in ("RELEASED", "(CHƯA ĐẶT TÊN)"):
             if p_code and (p_code, node_name) in getattr(self, "_rule_lookup_branch_name", {}):
-                return self._rule_lookup_branch_name[(p_code, node_name)]
+                _collect(self._rule_lookup_branch_name[(p_code, node_name)])
             if node_name in getattr(self, "_rule_lookup_name", {}):
-                return self._rule_lookup_name[node_name]
+                _collect(self._rule_lookup_name[node_name])
 
             # 4. Substring match (part_name mode)
             if getattr(self, "_rule_substring_rules", None):
-                for exp_p, substr, act in self._rule_substring_rules:
-                    if exp_p and p_code != exp_p:
-                        continue
-                    if substr in node_name:
-                        return act
+                sub_hits = [
+                    (act, rid)
+                    for exp_p, substr, act, rid in self._rule_substring_rules
+                    if not (exp_p and p_code != exp_p) and substr in node_name
+                ]
+                if sub_hits:
+                    _collect(sub_hits)
 
-        return None
+        return primary_action, matched_ids
+
+    def _find_matching_model_rule_action(
+        self,
+        node: BOMNode,
+        parent_item: QTreeWidgetItem | None = None,
+        parent_part_code: str | None = None,
+    ) -> str | None:
+        """Backward-compatible wrapper returning only the primary matching action."""
+        action, _ = self._find_matching_model_rules(
+            node,
+            parent_item=parent_item,
+            parent_part_code=parent_part_code,
+        )
+        return action
 
     def _build_tree_widget(self) -> None:
         """Construct QTreeWidgetItem nodes recursively from self.raw_tree in high-performance batch mode."""
         self.tree_widget.clear()
+        self._node_matched_rule_ids.clear()
+        self._rule_id_to_node_keys.clear()
+        self._initial_node_actions.clear()
         if not self.raw_tree:
+            self._refresh_unmatched_rules_tab()
             return
 
         self.tree_widget.setUpdatesEnabled(False)
@@ -1174,6 +1577,7 @@ class BOMVisualRuleBuilderDialog(QDialog):
         finally:
             self.tree_widget.setUpdatesEnabled(True)
         auto_fit_table_columns(self.tree_widget)
+        self._refresh_unmatched_rules_tab()
 
     def _create_tree_item(
         self,
@@ -1234,6 +1638,15 @@ class BOMVisualRuleBuilderDialog(QDialog):
         node_key = f"{parent_path}/{node.item_id}_r{node.row_index or id(node)}"
         current_path = f"{parent_path}/{node.item_id}" if parent_path else (node.item_id or "")
 
+        # Always evaluate DB rules matching this node to bind rule.id(s) for diff save & Tab 2
+        db_action, matched_ids = self._find_matching_model_rules(node, parent_part_code=parent_part_code)
+        if matched_ids:
+            self._node_matched_rule_ids[node_key] = list(matched_ids)
+            for rid in matched_ids:
+                self._rule_id_to_node_keys.setdefault(rid, []).append(node_key)
+        if db_action:
+            self._initial_node_actions[node_key] = db_action
+
         # Store domain data
         item.setData(0, Qt.ItemDataRole.UserRole, {
             "node_key": node_key,
@@ -1245,6 +1658,7 @@ class BOMVisualRuleBuilderDialog(QDialog):
             "row_index": node.row_index,
             "parent_part_code": parent_part_code,
             "parent_path": parent_path,
+            "matched_rule_ids": list(matched_ids),
         })
 
         # Record part code
@@ -1257,24 +1671,42 @@ class BOMVisualRuleBuilderDialog(QDialog):
             if clean_id not in self.item_part_codes or not self.item_part_codes[clean_id]:
                 self.item_part_codes[clean_id] = node.item_id
 
-        # Check existing action
-        current_action = self.node_rule_actions.get(node_key)
-        if not current_action:
-            current_action = self._find_matching_model_rule_action(node, parent_part_code=parent_part_code)
-            if current_action:
-                self.node_rule_actions[node_key] = current_action
-                self.configured_nodes[node_key] = {
-                    "action": current_action,
-                    "item_name": node.item_name or "",
-                    "part_code": node.item_id,
-                    "level": node.level,
-                    "parent_part_code": parent_part_code,
-                    "tree_item": item,
-                }
-                if node.item_name:
-                    clean_name = node.item_name.strip().upper()
-                    self.rule_actions[clean_name] = current_action
-                    self.item_part_codes[clean_name] = node.item_id
+        # Check existing / modified action
+        if node_key in self._user_modified_node_keys:
+            current_action = self.node_rule_actions.get(node_key)
+            if current_action and node_key in self.configured_nodes:
+                self.configured_nodes[node_key]["tree_item"] = item
+                self.configured_nodes[node_key]["matched_rule_ids"] = list(matched_ids)
+        else:
+            current_action = self.node_rule_actions.get(node_key)
+            if not current_action:
+                current_action = db_action
+                if current_action:
+                    self.node_rule_actions[node_key] = current_action
+                    self.configured_nodes[node_key] = {
+                        "action": current_action,
+                        "item_name": node.item_name or "",
+                        "part_code": node.item_id,
+                        "level": node.level,
+                        "parent_part_code": parent_part_code,
+                        "matched_rule_ids": list(matched_ids),
+                        "tree_item": item,
+                    }
+                    if node.item_name:
+                        clean_name = node.item_name.strip().upper()
+                        self.rule_actions[clean_name] = current_action
+                        self.item_part_codes[clean_name] = node.item_id
+            elif node_key in self.configured_nodes:
+                self.configured_nodes[node_key]["tree_item"] = item
+                self.configured_nodes[node_key]["matched_rule_ids"] = list(matched_ids)
+
+        if matched_ids:
+            parts_info = []
+            for rid in matched_ids:
+                r_obj = self._existing_rules_by_id.get(rid)
+                mm = r_obj.match_mode if r_obj else "Full_name"
+                parts_info.append(f"#{rid} ({mm})")
+            item.setToolTip(6, t("bom_visual.tooltip_matched_rule", info=", ".join(parts_info)))
 
         # Display filter action text in column 6
         act_text = ACTION_DISPLAY_TEXT.get(current_action or "none", ACTION_DISPLAY_TEXT["none"])
@@ -1324,6 +1756,7 @@ class BOMVisualRuleBuilderDialog(QDialog):
 
         item_name = data.get("item_name") or ""
         clean_name = item_name.strip().upper()
+        self._user_modified_node_keys.add(node_key)
 
         if new_action == "none":
             self.node_rule_actions.pop(node_key, None)
@@ -1342,6 +1775,7 @@ class BOMVisualRuleBuilderDialog(QDialog):
                 "part_code": data.get("item_id"),
                 "level": data.get("level"),
                 "parent_part_code": data.get("parent_part_code"),
+                "matched_rule_ids": list(self._node_matched_rule_ids.get(node_key, [])),
                 "tree_item": item,
             }
             if clean_name:
@@ -1398,6 +1832,8 @@ class BOMVisualRuleBuilderDialog(QDialog):
                 is_match = n_name == clean_name or n_code == clean_name
             if is_match:
                 node_key = data.get("node_key")
+                if node_key:
+                    self._user_modified_node_keys.add(node_key)
                 if new_action == "none":
                     self.node_rule_actions.pop(node_key, None)
                     self.configured_nodes.pop(node_key, None)
@@ -1409,6 +1845,7 @@ class BOMVisualRuleBuilderDialog(QDialog):
                         "part_code": data.get("item_id"),
                         "level": data.get("level"),
                         "parent_part_code": data.get("parent_part_code"),
+                        "matched_rule_ids": list(self._node_matched_rule_ids.get(node_key, []) if node_key else []),
                         "tree_item": item,
                     }
                     if clean_name:
@@ -1628,11 +2065,19 @@ class BOMVisualRuleBuilderDialog(QDialog):
         self._apply_tree_filters()
 
     def _on_search_text_changed(self, text: str) -> None:
-        """Triggered when search input text changes."""
+        """Debounce search tree filtering (~250ms) in interactive GUI sessions."""
+        if should_run_async(self._debounce_search_async):
+            self._search_debounce_timer.start()
+            return
+        self._search_debounce_timer.stop()
         self._apply_tree_filters()
 
     def _on_search_next(self) -> None:
         """Cycle to next search match in tree."""
+        if self._search_debounce_timer.isActive():
+            self._search_debounce_timer.stop()
+            self._apply_tree_filters()
+            return
         if not self._search_matching_items:
             return
         total = len(self._search_matching_items)
@@ -1647,6 +2092,10 @@ class BOMVisualRuleBuilderDialog(QDialog):
 
     def _on_search_prev(self) -> None:
         """Cycle to previous search match in tree."""
+        if self._search_debounce_timer.isActive():
+            self._search_debounce_timer.stop()
+            self._apply_tree_filters()
+            return
         if not self._search_matching_items:
             return
         total = len(self._search_matching_items)
@@ -1669,6 +2118,8 @@ class BOMVisualRuleBuilderDialog(QDialog):
 
     def _apply_tree_filters(self) -> None:
         """Filter and highlight tree nodes based on search query and review mode toggle."""
+        if hasattr(self, "_search_debounce_timer") and self._search_debounce_timer.isActive():
+            self._search_debounce_timer.stop()
         query = self.txt_search.text().strip()
         review_mode = self.chk_review_rules.isChecked()
         rule_filter_type = self.combo_rule_filter.currentData() if review_mode else "all"
@@ -1813,8 +2264,169 @@ class BOMVisualRuleBuilderDialog(QDialog):
             for m_item in self._search_matching_items:
                 m_item.setBackground(0, QColor("#38BDF855"))
 
+    def _refresh_unmatched_rules_tab(self) -> None:
+        """Populate Tab 2 with DB rules that did not match any node on the loaded BOM tree."""
+        if not hasattr(self, "unmatched_rules_table"):
+            return
+
+        total_rules = len(self.existing_model_rules)
+        matched_ids = set(self._rule_id_to_node_keys.keys())
+        unmatched_rules = [r for r in self.existing_model_rules if r.id not in matched_ids]
+        unmatched_count = len(unmatched_rules)
+        matched_count = total_rules - unmatched_count
+
+        if hasattr(self, "main_tabs"):
+            self.main_tabs.setTabText(1, t("bom_visual.tab_unmatched", count=unmatched_count))
+
+        if self.raw_tree is None:
+            self.lbl_unmatched_summary.setText(
+                t("bom_visual.unmatched_summary_no_tree", total=total_rules)
+            )
+        else:
+            self.lbl_unmatched_summary.setText(
+                t(
+                    "bom_visual.unmatched_summary",
+                    model=self.current_model or "-",
+                    matched=matched_count,
+                    unmatched=unmatched_count,
+                    total=total_rules,
+                )
+            )
+
+        self.unmatched_rules_table.setUpdatesEnabled(False)
+        try:
+            self.unmatched_rules_table.setRowCount(0)
+            self.unmatched_rules_table.setRowCount(unmatched_count)
+            for row_idx, r in enumerate(unmatched_rules):
+                id_item = QTableWidgetItem(str(r.id or "-"))
+                id_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                id_item.setData(Qt.ItemDataRole.UserRole, r.id)
+                self.unmatched_rules_table.setItem(row_idx, 0, id_item)
+
+                name_item = QTableWidgetItem(r.item_name or "-")
+                self.unmatched_rules_table.setItem(row_idx, 1, name_item)
+
+                mm = r.match_mode.value if hasattr(r.match_mode, "value") else str(r.match_mode or "Full_name")
+                mode_item = QTableWidgetItem(mm)
+                mode_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                self.unmatched_rules_table.setItem(row_idx, 2, mode_item)
+
+                code_item = QTableWidgetItem(r.part_code or "-")
+                code_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                self.unmatched_rules_table.setItem(row_idx, 3, code_item)
+
+                notes_item = QTableWidgetItem(r.notes or "")
+                self.unmatched_rules_table.setItem(row_idx, 4, notes_item)
+
+                btn_del = QPushButton(t("bom_visual.btn_delete_rule_inline"))
+                btn_del.setAutoDefault(False)
+                btn_del.setDefault(False)
+                btn_del.setStyleSheet(
+                    "background-color: #DC2626; color: white; border: none; "
+                    "border-radius: 4px; padding: 3px 8px; font-weight: bold;"
+                )
+                if r.id is not None:
+                    btn_del.clicked.connect(lambda _chk=False, rid=int(r.id): self._on_delete_unmatched_rule(rid))
+                else:
+                    btn_del.setEnabled(False)
+                cell_box = QWidget()
+                cell_lay = QHBoxLayout(cell_box)
+                cell_lay.setContentsMargins(4, 2, 4, 2)
+                cell_lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                cell_lay.addWidget(btn_del)
+                self.unmatched_rules_table.setCellWidget(row_idx, 5, cell_box)
+        finally:
+            self.unmatched_rules_table.setUpdatesEnabled(True)
+
+        self._filter_unmatched_table(self.txt_unmatched_search.text())
+
+    def _filter_unmatched_table(self, query: str) -> None:
+        """Filter rows in Tab 2 unmatched DB rules table by item_name, part_code, mode, or notes."""
+        if not hasattr(self, "unmatched_rules_table"):
+            return
+        q = (query or "").strip().lower()
+        for row in range(self.unmatched_rules_table.rowCount()):
+            if not q:
+                self.unmatched_rules_table.setRowHidden(row, False)
+                continue
+            row_text = " ".join(
+                (self.unmatched_rules_table.item(row, col).text() if self.unmatched_rules_table.item(row, col) else "")
+                for col in range(5)
+            ).lower()
+            self.unmatched_rules_table.setRowHidden(row, q not in row_text)
+
+    def _on_delete_unmatched_rule(self, rule_id: int) -> None:
+        """Delete an unmatched DB rule directly from Tab 2."""
+        r_obj = self._existing_rules_by_id.get(rule_id)
+        label = (r_obj.item_name or r_obj.part_code or f"#{rule_id}") if r_obj else f"#{rule_id}"
+        reply = QMessageBox.question(
+            self,
+            t("bom_visual.msg_confirm_delete_unmatched_title"),
+            t("bom_visual.msg_confirm_delete_unmatched_body", id=rule_id, name=label),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+
+        try:
+            ok = self.filter_manager.delete_rule(rule_id)
+        except Exception as ex:
+            QMessageBox.critical(
+                self,
+                t("bom_visual.msg_save_error_title"),
+                t("bom_visual.msg_save_error_body", error=sanitize_error_for_user(ex)),
+            )
+            return
+
+        if ok:
+            self.existing_model_rules = [r for r in self.existing_model_rules if r.id != rule_id]
+            self._existing_rules_by_id.pop(rule_id, None)
+            self._rule_action_by_id.pop(rule_id, None)
+            self._refresh_unmatched_rules_tab()
+            if self.current_model:
+                self.rules_saved.emit(self.current_model, len(self.existing_model_rules))
+
+    @staticmethod
+    def _build_updated_rule_notes(orig_notes: str | None, new_action: str) -> str:
+        """Build updated rule notes preserving custom notes and [branch: ...] while updating action tag."""
+        raw = orig_notes or ""
+        branch_tags = re.findall(r"\[branch:\s*[^\]]+\]", raw)
+
+        # Strip prior branch tags and old action markers cleanly
+        cleaned = re.sub(r"\[branch:\s*[^\]]+\]", "", raw)
+        cleaned = re.sub(r"\[(?:prune_node|prune_children)\]", "", cleaned, flags=re.IGNORECASE)
+        vi_cat = get_i18n()._catalogs.get("vi", {})
+        for token in (
+            t("bom_visual.note_prune_node"),
+            t("bom_visual.note_prune_children"),
+            vi_cat.get("bom_visual.note_prune_node", ""),
+            vi_cat.get("bom_visual.note_prune_children", ""),
+            "prune_node",
+            "prune_children",
+        ):
+            if token:
+                cleaned = re.sub(re.escape(token), "", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(r"\(\s*[/|,-]?\s*\)", "", cleaned)
+        cleaned = re.sub(r"\s{2,}", " ", cleaned).strip(" -|/")
+
+        if new_action == "prune_node":
+            act_label = t("bom_visual.note_prune_node")
+            if "loại bỏ cả cụm" not in act_label.lower() and "prune_node" not in act_label.lower():
+                act_label = f"{act_label} [prune_node]"
+        else:
+            act_label = t("bom_visual.note_prune_children")
+            if "cắt con" not in act_label.lower() and "prune_children" not in act_label.lower():
+                act_label = f"{act_label} [prune_children]"
+
+        base_part = cleaned or t("bom_visual.note_auto_base")
+        result = f"{base_part} ({act_label})"
+        for b_tag in branch_tags:
+            result += f" {b_tag}"
+        return result
+
     def _on_save_rules(self) -> None:
-        """Extract all chosen pruning rules and persist them into SQLite bolocbom_rules."""
+        """Persist diff-based rule changes (delete / update / add) into SQLite without duplicating or overwriting untouched rules."""
         model_name = self.combo_model.currentText().strip()
         if not model_name:
             QMessageBox.warning(
@@ -1825,50 +2437,136 @@ class BOMVisualRuleBuilderDialog(QDialog):
             self.combo_model.setFocus()
             return
 
-        # Collect rules to save from configured nodes or rule_actions (deduplicating identical rules)
-        rules_to_save: list[dict[str, Any]] = []
-        seen_keys: set[tuple[str, str, str, str]] = set()
+        # 1. Compute candidate deletions from nodes explicitly cleared to 'none'
+        candidate_delete_rids: set[int] = set()
+        for nk in self._user_modified_node_keys:
+            if self.node_rule_actions.get(nk, "none") == "none":
+                for rid in self._node_matched_rule_ids.get(nk, []):
+                    if rid in self._existing_rules_by_id:
+                        candidate_delete_rids.add(rid)
+
+        delete_rule_ids: set[int] = set()
+        for rid in sorted(candidate_delete_rids):
+            all_nodes_for_rule = self._rule_id_to_node_keys.get(rid, [])
+            other_active_nodes = [
+                ok_nk
+                for ok_nk in all_nodes_for_rule
+                if not (ok_nk in self._user_modified_node_keys and self.node_rule_actions.get(ok_nk, "none") == "none")
+            ]
+            if other_active_nodes:
+                orig_r = self._existing_rules_by_id.get(rid)
+                mm = (
+                    orig_r.match_mode.value
+                    if (orig_r and hasattr(orig_r.match_mode, "value"))
+                    else str(getattr(orig_r, "match_mode", "Full_name") or "Full_name")
+                )
+                r_label = (orig_r.item_name or orig_r.part_code or f"#{rid}") if orig_r else f"#{rid}"
+                reply_shared = QMessageBox.question(
+                    self,
+                    t("bom_visual.msg_confirm_shared_rule_delete_title"),
+                    t(
+                        "bom_visual.msg_confirm_shared_rule_delete_body",
+                        id=rid,
+                        name=r_label,
+                        mode=mm,
+                        count=len(all_nodes_for_rule),
+                    ),
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No,
+                )
+                if reply_shared == QMessageBox.StandardButton.Yes:
+                    delete_rule_ids.add(rid)
+            else:
+                delete_rule_ids.add(rid)
+
+        # 2. Compute updates and additions from active configured nodes (or legacy rule_actions)
+        update_ops: dict[int, tuple[Any, str]] = {}
+        add_ops: list[dict[str, Any]] = []
+        seen_add_keys: set[tuple[str, str, str, str]] = set()
 
         if self.configured_nodes:
             for node_key, n_info in self.configured_nodes.items():
                 act = n_info.get("action")
-                if act and act != "none":
+                if not act or act == "none":
+                    continue
+                raw_matched = n_info.get("matched_rule_ids") or self._node_matched_rule_ids.get(node_key, [])
+                surviving_ids = [
+                    rid for rid in raw_matched
+                    if rid in self._existing_rules_by_id and rid not in delete_rule_ids
+                ]
+                if surviving_ids:
+                    if node_key in self._user_modified_node_keys:
+                        primary_rid = surviving_ids[0]
+                        orig_rule = self._existing_rules_by_id[primary_rid]
+                        orig_act = self._rule_action_by_id.get(primary_rid, "prune_children")
+                        if act != orig_act:
+                            update_ops[primary_rid] = (orig_rule, act)
+                else:
                     item_name = (n_info.get("item_name") or "").strip().upper()
                     part_code = (n_info.get("part_code") or "").strip().upper()
                     parent_part_code = (n_info.get("parent_part_code") or "").strip().upper()
                     dedup_key = (item_name, part_code, act, parent_part_code)
-                    if dedup_key not in seen_keys:
-                        seen_keys.add(dedup_key)
-                        rules_to_save.append(n_info)
-        elif self.rule_actions:
+                    if dedup_key not in seen_add_keys:
+                        seen_add_keys.add(dedup_key)
+                        add_ops.append(n_info)
+        elif self.rule_actions and not self._user_modified_node_keys and not delete_rule_ids:
             for item_name, act in self.rule_actions.items():
                 if act and act != "none":
                     clean_name = item_name.strip().upper()
                     part_code = (self.item_part_codes.get(item_name) or "").strip().upper()
                     dedup_key = (clean_name, part_code, act, "")
-                    if dedup_key not in seen_keys:
-                        seen_keys.add(dedup_key)
-                        rules_to_save.append({
+                    if dedup_key not in seen_add_keys:
+                        seen_add_keys.add(dedup_key)
+                        add_ops.append({
                             "item_name": item_name,
                             "part_code": self.item_part_codes.get(item_name),
                             "action": act,
                             "parent_part_code": None,
                         })
 
-        if not rules_to_save:
-            QMessageBox.warning(
-                self,
-                t("bom_visual.msg_no_rules_title"),
-                t("bom_visual.msg_no_rules_body"),
-            )
+        # 3. Handle no-op cases cleanly
+        if not add_ops and not update_ops and not delete_rule_ids:
+            if not self.existing_model_rules and not self.configured_nodes and not self._user_modified_node_keys:
+                QMessageBox.warning(
+                    self,
+                    t("bom_visual.msg_no_rules_title"),
+                    t("bom_visual.msg_no_rules_body"),
+                )
+                return
+
+            def _show_no_changes() -> None:
+                self._set_io_busy(False)
+                QMessageBox.information(
+                    self,
+                    t("bom_visual.msg_no_changes_title"),
+                    t(
+                        "bom_visual.msg_no_changes_body",
+                        model=model_name,
+                        count=len(self.existing_model_rules),
+                    ),
+                )
+
+            if self.raw_tree and self.raw_tree.roots and not self._loaded_from_snapshot:
+                self._set_io_busy(True)
+                self._dispatch_save_tree_snapshot(
+                    model_name,
+                    self.raw_tree,
+                    source_filename=self.file_path.name if self.file_path else "",
+                    on_done=_show_no_changes,
+                )
+            else:
+                _show_no_changes()
             return
 
+        # 4. Ask confirmation before persisting diff
         reply = QMessageBox.question(
             self,
             t("bom_visual.msg_confirm_save_title"),
             t(
-                "bom_visual.msg_confirm_save_body",
-                count=len(rules_to_save),
+                "bom_visual.msg_confirm_diff_save_body",
+                added=len(add_ops),
+                updated=len(update_ops),
+                deleted=len(delete_rule_ids),
                 model=model_name,
             ),
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
@@ -1877,89 +2575,95 @@ class BOMVisualRuleBuilderDialog(QDialog):
         if reply != QMessageBox.StandardButton.Yes:
             return
 
-        # Collect all part codes and names present in the current tree
-        all_tree_codes: set[str] = set()
-        all_tree_names: set[str] = set()
-
-        def collect_tree_parts(item: QTreeWidgetItem) -> None:
-            c = item.text(2).strip().upper()
-            if c:
-                all_tree_codes.add(c)
-            d = item.data(0, Qt.ItemDataRole.UserRole) or {}
-            nm = (d.get("item_name") or item.text(0) or "").strip().upper()
-            if nm:
-                all_tree_names.add(nm)
-            for i in range(item.childCount()):
-                collect_tree_parts(item.child(i))
-
-        for i in range(self.tree_widget.topLevelItemCount()):
-            collect_tree_parts(self.tree_widget.topLevelItem(i))
-
-        # Preserve existing rules from DB that belong to other units not present in this loaded BOM
-        preserved_external_rules: list[Any] = []
-        if getattr(self, "existing_model_rules", None):
-            for r in self.existing_model_rules:
-                r_code = (r.part_code or "").strip().upper()
-                r_name = (r.item_name or "").strip().upper()
-                if r_code:
-                    in_this_tree = r_code in all_tree_codes
-                else:
-                    in_this_tree = bool(r_name and r_name in all_tree_names)
-                if not in_this_tree:
-                    preserved_external_rules.append(r)
-
-        saved_count = 0
+        added_count = 0
+        updated_count = 0
+        deleted_count = 0
         try:
-            # Delete previous rules for this model and save the consolidated set
-            self.filter_manager.delete_model(model_name)
+            # Apply deletions
+            for rid in sorted(delete_rule_ids):
+                if self.filter_manager.delete_rule(rid):
+                    deleted_count += 1
 
-            for r_info in rules_to_save:
+            # Apply in-place updates (preserving original match_mode, item_name, part_code)
+            for rid, (orig_rule, new_act) in update_ops.items():
+                orig_mm = (
+                    orig_rule.match_mode.value
+                    if hasattr(orig_rule.match_mode, "value")
+                    else str(orig_rule.match_mode or "Full_name")
+                )
+                updated_notes = self._build_updated_rule_notes(orig_rule.notes, new_act)
+                if self.filter_manager.update_rule(
+                    rule_id=rid,
+                    item_name=orig_rule.item_name,
+                    match_mode=orig_mm,
+                    part_code=orig_rule.part_code,
+                    notes=updated_notes,
+                ):
+                    updated_count += 1
+
+            # Apply new additions
+            for r_info in add_ops:
                 item_name = r_info.get("item_name") or ""
                 part_code = r_info.get("part_code")
                 action = r_info.get("action", "prune_children")
                 parent_part_code = r_info.get("parent_part_code")
-                match_mode = "Full_name"
                 note_str = t("bom_visual.note_auto_base")
                 if action == "prune_node":
-                    note_str += f" ({t('bom_visual.note_prune_node')})"
+                    act_tag = t("bom_visual.note_prune_node")
+                    if "loại bỏ cả cụm" not in act_tag.lower() and "prune_node" not in act_tag.lower():
+                        act_tag = f"{act_tag} [prune_node]"
+                    note_str += f" ({act_tag})"
                 else:
-                    note_str += f" ({t('bom_visual.note_prune_children')})"
+                    act_tag = t("bom_visual.note_prune_children")
+                    if "cắt con" not in act_tag.lower() and "prune_children" not in act_tag.lower():
+                        act_tag = f"{act_tag} [prune_children]"
+                    note_str += f" ({act_tag})"
                 if parent_part_code:
                     note_str += f" [branch: {parent_part_code}]"
 
                 rule_id = self.filter_manager.add_rule(
                     model_name=model_name,
                     item_name=item_name if item_name else None,
-                    match_mode=match_mode,
+                    match_mode="Full_name",
                     part_code=part_code,
                     notes=note_str,
                 )
                 if rule_id > 0:
-                    saved_count += 1
+                    added_count += 1
 
-            # Re-save preserved rules from other units/modules of this model
-            for prev_r in preserved_external_rules:
-                mm = prev_r.match_mode.value if hasattr(prev_r.match_mode, "value") else str(prev_r.match_mode or "Full_name")
-                self.filter_manager.add_rule(
-                    model_name=model_name,
-                    item_name=prev_r.item_name,
-                    match_mode=mm,
-                    part_code=prev_r.part_code,
-                    notes=prev_r.notes or t("bom_visual.note_saved_previously"),
+            total_rules = len(self.filter_manager.get_rules_for_model(model_name))
+            # Notify parent immediately after DB mutations succeed so closing the dialog
+            # while the optional background snapshot save is in flight cannot leave UI stale.
+            self.rules_saved.emit(model_name, total_rules)
+
+            def _finish_save_dialog() -> None:
+                self._set_io_busy(False)
+                QMessageBox.information(
+                    self,
+                    t("bom_visual.msg_save_success_title"),
+                    t(
+                        "bom_visual.msg_save_diff_success_body",
+                        added=added_count,
+                        updated=updated_count,
+                        deleted=deleted_count,
+                        total=total_rules,
+                        model=model_name,
+                    ),
                 )
+                self.accept()
 
-            self.rules_saved.emit(model_name, saved_count)
-            QMessageBox.information(
-                self,
-                t("bom_visual.msg_save_success_title"),
-                t(
-                    "bom_visual.msg_save_success_body",
-                    count=saved_count,
-                    model=model_name,
-                ),
-            )
-            self.accept()
+            if self.raw_tree and self.raw_tree.roots and not self._loaded_from_snapshot:
+                self._set_io_busy(True)
+                self._dispatch_save_tree_snapshot(
+                    model_name,
+                    self.raw_tree,
+                    source_filename=self.file_path.name if self.file_path else "",
+                    on_done=_finish_save_dialog,
+                )
+            else:
+                _finish_save_dialog()
         except Exception as ex:
+            self._set_io_busy(False)
             logger.error("Lỗi khi lưu quy tắc vào CSDL: %s", ex)
             QMessageBox.critical(
                 self,

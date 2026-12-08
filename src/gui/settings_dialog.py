@@ -13,6 +13,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import threading
 from typing import Any
 
 from PyQt6.QtCore import pyqtSignal
@@ -34,7 +35,17 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from src.core.path_utils import get_app_base_dir
+from src.core.path_utils import (
+    get_app_base_dir,
+    get_canonical_default_workspace_dir,
+    get_default_settings_path,
+    is_incomplete_unc_path,
+    is_protected_repo_settings_path,
+    is_unc_path,
+    normalize_cross_factory_unc_path,
+    safe_dialog_start_dir,
+    safe_exists,
+)
 from src.gui.styles import (
     apply_smart_dialog_geometry,
     ensure_window_fits_screen,
@@ -67,6 +78,7 @@ DEFAULT_MASTER_TEMPLATE = (
 )
 
 _default_base = get_app_base_dir()
+_default_workspace_base = get_canonical_default_workspace_dir()
 DEFAULT_SETTINGS: dict[str, Any] = {
     "tc14": {
         "base_url": "http://tcmp3gwb:3000/",
@@ -88,7 +100,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
         "saplogon_path": r"C:\Program Files (x86)\SAP\FrontEnd\SAPgui\saplogon.exe",
     },
     "paths": {
-        "base_dir": str(_default_base),
+        "base_dir": str(_default_workspace_base),
         "fix_serial_path": str(_default_base / "FIX_SERIAL_DLTOOL_VER010.xls"),
         "reports_dir": str(_default_base / "Reports"),
         "default_model": "Virgo",
@@ -125,14 +137,7 @@ class SettingsDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle(t("settings.title"))
 
-        if config_path is not None:
-            self.config_path = Path(config_path)
-        elif DEFAULT_CONFIG_PATH.exists():
-            self.config_path = DEFAULT_CONFIG_PATH
-        elif FALLBACK_CONFIG_PATH.exists():
-            self.config_path = FALLBACK_CONFIG_PATH
-        else:
-            self.config_path = DEFAULT_CONFIG_PATH
+        self.config_path = get_default_settings_path(config_path=config_path)
 
         self._current_settings: dict[str, Any] = json.loads(json.dumps(DEFAULT_SETTINGS))
         self._init_ui()
@@ -152,6 +157,20 @@ class SettingsDialog(QDialog):
     def showEvent(self, event: Any) -> None:
         super().showEvent(event)
         ensure_window_fits_screen(self, margin_bottom=20)
+
+    def _unsubscribe_i18n(self) -> None:
+        try:
+            get_i18n().unsubscribe(self.retranslate_ui)
+        except Exception:
+            pass
+
+    def done(self, result: int) -> None:
+        self._unsubscribe_i18n()
+        super().done(result)
+
+    def closeEvent(self, event: Any) -> None:
+        self._unsubscribe_i18n()
+        super().closeEvent(event)
 
     def _init_ui(self) -> None:
         """Create tabbed configuration interface."""
@@ -569,7 +588,12 @@ class SettingsDialog(QDialog):
         self._sync_sap_preset_combo_from_fields()
 
         paths = settings_dict.get("paths", {})
-        self.base_dir_edit.setText(paths.get("base_dir", DEFAULT_SETTINGS["paths"]["base_dir"]))
+        raw_base = str(paths.get("base_dir") or "").strip().strip('"').strip("'")
+        if raw_base and not is_incomplete_unc_path(raw_base):
+            disp_base = normalize_cross_factory_unc_path(raw_base) if is_unc_path(raw_base) else raw_base
+        else:
+            disp_base = DEFAULT_SETTINGS["paths"]["base_dir"]
+        self.base_dir_edit.setText(disp_base)
         self.fs_path_edit.setText(paths.get("fix_serial_path", DEFAULT_SETTINGS["paths"]["fix_serial_path"]))
         self.reports_dir_edit.setText(paths.get("reports_dir", DEFAULT_SETTINGS["paths"]["reports_dir"]))
         self.shared_db_edit.setText(paths.get("shared_db_path", DEFAULT_SETTINGS["paths"]["shared_db_path"]))
@@ -608,7 +632,7 @@ class SettingsDialog(QDialog):
             self.language_combo.setCurrentIndex(idx_l)
             self.language_combo.blockSignals(False)
 
-        self._current_settings = settings_dict
+        self._current_settings = json.loads(json.dumps(settings_dict)) if isinstance(settings_dict, dict) else {}
 
     def _on_sap_preset_changed(self, index: int) -> None:
         """Apply built-in factory SAP R3 preset (VN: 2200/v130474 or CN: 2100/C03000789C)."""
@@ -677,16 +701,28 @@ class SettingsDialog(QDialog):
         """Collect current form values into settings dictionary."""
         theme_val = self.theme_combo.currentData() or "light"
         lang_val = self.language_combo.currentData() or get_i18n().current_language
+        raw_base_dir = self.base_dir_edit.text().strip().strip('"').strip("'")
         existing_paths = dict(self._current_settings.get("paths", {}))
+        if is_incomplete_unc_path(raw_base_dir):
+            prev_base = str(existing_paths.get("base_dir") or "").strip().strip('"').strip("'")
+            if prev_base and not is_incomplete_unc_path(prev_base):
+                norm_base_dir = normalize_cross_factory_unc_path(prev_base) if is_unc_path(prev_base) else prev_base
+            else:
+                norm_base_dir = DEFAULT_SETTINGS["paths"]["base_dir"]
+        elif not raw_base_dir:
+            norm_base_dir = DEFAULT_SETTINGS["paths"]["base_dir"]
+        else:
+            norm_base_dir = normalize_cross_factory_unc_path(raw_base_dir) if is_unc_path(raw_base_dir) else raw_base_dir
         existing_paths.update({
-            "base_dir": self.base_dir_edit.text().strip(),
+            "base_dir": norm_base_dir,
             "fix_serial_path": self.fs_path_edit.text().strip(),
             "reports_dir": self.reports_dir_edit.text().strip(),
             "shared_db_path": self.shared_db_edit.text().strip(),
             "update_dir": self.update_dir_edit.text().strip(),
             "default_model": self.default_model_combo.currentText().strip(),
         })
-        return {
+        merged = dict(self._current_settings) if isinstance(self._current_settings, dict) else {}
+        merged.update({
             "tc14": {
                 "base_url": self.tc_url_edit.text().strip(),
                 "username": self.tc_user_edit.text().strip(),
@@ -723,7 +759,8 @@ class SettingsDialog(QDialog):
             },
             "theme": theme_val,
             "language": lang_val,
-        }
+        })
+        return merged
 
     def load_from_file(self) -> None:
         """Load settings from JSON config file if present, else use defaults."""
@@ -754,10 +791,27 @@ class SettingsDialog(QDialog):
                 get_i18n().set_language(lang_val)
             except Exception as lang_err:
                 logger.debug("Language setting skipped: %s", lang_err)
-            self.config_path.parent.mkdir(parents=True, exist_ok=True)
-            with open(self.config_path, "w", encoding="utf-8") as fp:
-                json.dump(cfg, fp, indent=2, ensure_ascii=False)
-            logger.info("Đã lưu cấu hình hệ thống vào: %s", self.config_path)
+            eff_base_dir = str((cfg.get("paths") or {}).get("base_dir") or "")
+            if eff_base_dir and eff_base_dir != self.base_dir_edit.text().strip():
+                self.base_dir_edit.blockSignals(True)
+                self.base_dir_edit.setText(eff_base_dir)
+                self.base_dir_edit.blockSignals(False)
+            if not is_protected_repo_settings_path(self.config_path):
+                self.config_path.parent.mkdir(parents=True, exist_ok=True)
+                tmp_file = self.config_path.with_name(
+                    f".{self.config_path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+                )
+                try:
+                    with open(tmp_file, "w", encoding="utf-8") as fp:
+                        json.dump(cfg, fp, indent=2, ensure_ascii=False)
+                    tmp_file.replace(self.config_path)
+                finally:
+                    if safe_exists(tmp_file):
+                        try:
+                            tmp_file.unlink()
+                        except OSError:
+                            pass
+                logger.info("Đã lưu cấu hình hệ thống vào: %s", self.config_path)
             self._current_settings = cfg
             self.settings_saved.emit(cfg)
             if self.isVisible():
@@ -790,7 +844,7 @@ class SettingsDialog(QDialog):
         path, _ = QFileDialog.getOpenFileName(
             self,
             t("settings.sap.browse_saplogon_title"),
-            "",
+            safe_dialog_start_dir(self.sap_path_edit.text()),
             t("settings.sap.filter_exe"),
         )
         if path:
@@ -800,7 +854,7 @@ class SettingsDialog(QDialog):
         path, _ = QFileDialog.getOpenFileName(
             self,
             t("settings.paths.browse_fs_title"),
-            "",
+            safe_dialog_start_dir(self.fs_path_edit.text()),
             t("common.filter_excel_all"),
         )
         if path:
@@ -810,14 +864,14 @@ class SettingsDialog(QDialog):
         path, _ = QFileDialog.getOpenFileName(
             self,
             t("settings.paths.browse_db_title"),
-            self.shared_db_edit.text(),
+            safe_dialog_start_dir(self.shared_db_edit.text()),
             t("settings.paths.filter_sqlite"),
         )
         if path:
             self.shared_db_edit.setText(path)
 
     def _browse_dir(self, line_edit: QLineEdit, title: str) -> None:
-        folder = QFileDialog.getExistingDirectory(self, title, line_edit.text() or "")
+        folder = QFileDialog.getExistingDirectory(self, title, safe_dialog_start_dir(line_edit.text()))
         if folder:
             line_edit.setText(folder)
 

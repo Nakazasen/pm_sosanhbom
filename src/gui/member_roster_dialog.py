@@ -13,8 +13,8 @@ import re
 from pathlib import Path
 from typing import Any
 
-from PyQt6.QtCore import Qt, pyqtSignal
-from PyQt6.QtGui import QColor, QFont
+from PyQt6.QtCore import QUrl, Qt, pyqtSignal
+from PyQt6.QtGui import QColor, QDesktopServices, QFont
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -145,6 +145,20 @@ class SelectMachinesDialog(QDialog):
         super().showEvent(event)
         ensure_window_fits_screen(self, margin_bottom=20)
 
+    def _unsubscribe_i18n(self) -> None:
+        try:
+            get_i18n().unsubscribe(self.retranslate_ui)
+        except Exception:
+            pass
+
+    def done(self, result: int) -> None:
+        self._unsubscribe_i18n()
+        super().done(result)
+
+    def closeEvent(self, event: Any) -> None:
+        self._unsubscribe_i18n()
+        super().closeEvent(event)
+
     def _init_ui(self) -> None:
         layout = QVBoxLayout(self)
 
@@ -247,6 +261,7 @@ class MemberRosterDialog(QDialog):
         self._selected_member: MemberRecord | None = None
         self._dirty_records: dict[str, MemberRecord] = {}
         self._is_rendering_table: bool = False
+        self._is_populating_form: bool = False
 
         self._init_ui()
         self._apply_theme_styles()
@@ -430,6 +445,14 @@ class MemberRosterDialog(QDialog):
         self.lbl_form_notes = QLabel(t("member_roster.lbl_notes"))
         form_layout.addRow(self.lbl_form_notes, self.txt_notes)
 
+        # Real-time synchronization from form inputs to staged memory and table
+        self.txt_full_name.textChanged.connect(self._on_form_field_edited)
+        self.combo_dept.currentTextChanged.connect(self._on_form_field_edited)
+        self.combo_sub_unit.currentTextChanged.connect(self._on_form_field_edited)
+        self.txt_machine_names.textChanged.connect(self._on_form_field_edited)
+        self.chk_is_active.stateChanged.connect(self._on_form_field_edited)
+        self.txt_notes.textChanged.connect(self._on_form_field_edited)
+
         single_form_layout.addLayout(form_layout)
         single_form_layout.addSpacing(6)
 
@@ -510,21 +533,21 @@ class MemberRosterDialog(QDialog):
         batch_form.addRow(t("member_roster.lbl_status"), self.combo_batch_status)
 
         self.txt_batch_notes = QLineEdit()
-        self.txt_batch_notes.setPlaceholderText("(Để trống nếu không đổi ghi chú)")
+        self.txt_batch_notes.setPlaceholderText(t("member_roster.ph_batch_notes"))
         batch_form.addRow(t("member_roster.lbl_notes"), self.txt_batch_notes)
 
         batch_layout.addLayout(batch_form)
 
         self.btn_batch_apply = QPushButton(t("member_roster.btn_batch_apply"))
-        self.btn_batch_apply.setIcon(self.theme_mgr.get_styled_icon("check-square", color="#FFFFFF"))
+        self.btn_batch_apply.setIcon(self.theme_mgr.get_styled_icon("check-circle", color="#FFFFFF"))
         self.btn_batch_apply.setStyleSheet(
             "background-color: #2563EB; color: white; font-weight: bold; padding: 7px 14px; border-radius: 4px;"
         )
         self.btn_batch_apply.clicked.connect(self._on_batch_apply_clicked)
         batch_layout.addWidget(self.btn_batch_apply)
 
-        self.btn_batch_cancel = QPushButton("Hủy chọn nhiều dòng")
-        self.btn_batch_cancel.setIcon(self.theme_mgr.get_styled_icon("x"))
+        self.btn_batch_cancel = QPushButton(t("member_roster.btn_batch_cancel"))
+        self.btn_batch_cancel.setIcon(self.theme_mgr.get_styled_icon("x-circle"))
         self.btn_batch_cancel.clicked.connect(lambda: self.member_table.clearSelection())
         batch_layout.addWidget(self.btn_batch_cancel)
 
@@ -648,6 +671,8 @@ class MemberRosterDialog(QDialog):
         self.lbl_model_filter.setText(t("member_roster.lbl_model_filter"))
         if self.combo_model_filter.count() > 0:
             self.combo_model_filter.setItemText(0, t("member_roster.model_all"))
+        self.txt_batch_notes.setPlaceholderText(t("member_roster.ph_batch_notes"))
+        self.btn_batch_cancel.setText(t("member_roster.btn_batch_cancel"))
         self._update_save_all_btn()
         self._load_roster_data()
 
@@ -777,7 +802,6 @@ class MemberRosterDialog(QDialog):
     def _on_open_excel_clicked(self) -> None:
         """Open Danhsachthanhvien.xlsm in default system application."""
         import os
-        import subprocess
         path = self.db_manager.get_member_excel_path()
         if not path.exists():
             QMessageBox.warning(
@@ -788,10 +812,8 @@ class MemberRosterDialog(QDialog):
             return
         try:
             os.startfile(str(path))
-        except Exception:
-            try:
-                subprocess.Popen(["start", "", str(path)], shell=True)
-            except Exception as err:
+        except Exception as err:
+            if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(path))):
                 QMessageBox.warning(
                     self,
                     t("msg.error.open_file_title"),
@@ -828,6 +850,12 @@ class MemberRosterDialog(QDialog):
         self.btn_delete.setIcon(self.theme_mgr.get_styled_icon("trash-2", color="#FFFFFF"))
         self.btn_clear_form.setIcon(self.theme_mgr.get_styled_icon("rotate-ccw"))
         self.btn_sync.setIcon(self.theme_mgr.get_styled_icon("refresh"))
+        if hasattr(self, "btn_save_all"):
+            self.btn_save_all.setIcon(self.theme_mgr.get_styled_icon("save", color="#FFFFFF"))
+        if hasattr(self, "btn_save_all_bottom"):
+            self.btn_save_all_bottom.setIcon(self.theme_mgr.get_styled_icon("save", color="#FFFFFF"))
+        if hasattr(self, "btn_batch_apply"):
+            self.btn_batch_apply.setIcon(self.theme_mgr.get_styled_icon("check-circle", color="#FFFFFF"))
         self.btn_import_excel.setIcon(self.theme_mgr.get_styled_icon("file-spreadsheet"))
         self.btn_export_excel.setIcon(self.theme_mgr.get_styled_icon("download"))
         self.btn_open_excel.setIcon(self.theme_mgr.get_styled_icon("folder"))
@@ -840,24 +868,44 @@ class MemberRosterDialog(QDialog):
         """Fetch records from SQLite and render onto table."""
         self._all_records = self.db_manager.get_members()
         self._reload_departments()
+        self._reload_models_filter()
         self._apply_filters()
 
         # Update connection badge
         _, is_remote = self.db_manager.get_active_db_path()
         self._update_conn_status_badge(is_remote)
 
+    @staticmethod
+    def _member_matches_model_filter(raw_machine_names: str, model_filter: str) -> bool:
+        """Check if comma-separated machine names match a model filter."""
+        if not raw_machine_names or not raw_machine_names.strip():
+            return False
+        tokens = [re.sub(r"\s+", "", t.strip()).lower() for t in raw_machine_names.split(",") if t.strip()]
+        if any(t in ("(tấtcả)", "(tấtcảmodel)", "tấtcả", "all") for t in tokens):
+            return True
+        clean_target = re.sub(r"\s+", "", model_filter.strip()).lower()
+        return any(clean_target == t or clean_target in t or t in clean_target for t in tokens)
+
     def _apply_filters(self) -> None:
-        """Filter table rows by search keyword, department, and active status."""
+        """Filter table rows by search keyword, department, model, and active status."""
         search_kw = self.search_edit.text().strip().lower()
         dept = self.combo_dept_filter.currentText()
         dept_data = self.combo_dept_filter.currentData()
         active_only = self.chk_active_only.isChecked()
         is_all_dept = (dept_data == "__ALL__") or (dept == t("member_roster.dept_all")) or (dept == "Tất cả")
 
+        model_data = self.combo_model_filter.currentData() if hasattr(self, "combo_model_filter") else "__ALL__"
+        model_text = self.combo_model_filter.currentText().strip() if hasattr(self, "combo_model_filter") else ""
+        is_all_model = (model_data == "__ALL__") or (model_text in ("Tất cả", "(Tất cả)", t("member_roster.model_all")))
+
         filtered: list[MemberRecord] = []
         for m in getattr(self, "_all_records", []):
             if dept and not is_all_dept and m.department != dept:
                 continue
+            if not is_all_model and model_text:
+                raw_m = getattr(m, "machine_names", "") or ""
+                if not self._member_matches_model_filter(raw_m, model_text):
+                    continue
             if active_only and not m.is_active:
                 continue
             if search_kw:
@@ -871,94 +919,491 @@ class MemberRosterDialog(QDialog):
 
         self._render_table_rows(filtered)
 
-    def _render_table_rows(self, records: list[MemberRecord]) -> None:
-        """Display records in table."""
-        self.member_table.setRowCount(0)
-        self.lbl_stats.setText(
-            t("member_roster.stats_filtered", shown=len(records), total=len(getattr(self, "_all_records", [])))
+    def _highlight_dirty_row(self, row: int) -> None:
+        """Visually highlight a table row with pending unsaved edits."""
+        is_dark = self.theme_mgr.is_dark()
+        bg_color = QColor("#451A03") if is_dark else QColor("#FEF3C7")
+        fg_color = QColor("#FDE68A") if is_dark else QColor("#92400E")
+        for c in range(self.member_table.columnCount()):
+            it = self.member_table.item(row, c)
+            if it:
+                it.setBackground(bg_color)
+                if c == 1:
+                    it.setForeground(fg_color)
+
+    def _unhighlight_dirty_row(self, row: int) -> None:
+        """Clear dirty highlight on a table row, restoring theme styling."""
+        for c in range(self.member_table.columnCount()):
+            it = self.member_table.item(row, c)
+            if it:
+                it.setData(Qt.ItemDataRole.BackgroundRole, None)
+                if c == 1:
+                    it.setData(Qt.ItemDataRole.ForegroundRole, None)
+
+    def _find_row_by_account_id(self, account_id: str) -> int:
+        """Find the row index in member_table corresponding to an account ID."""
+        target = account_id.strip()
+        for r in range(self.member_table.rowCount()):
+            it = self.member_table.item(r, 1)
+            if it and it.text().strip() == target:
+                return r
+        return -1
+
+    def _sync_staged_record_to_table_row(self, row: int, rec: MemberRecord) -> None:
+        """Update table cells for a record without triggering table item changed events."""
+        self._is_rendering_table = True
+        try:
+            it_name = self.member_table.item(row, 2)
+            if it_name:
+                it_name.setText(rec.full_name)
+
+            it_dept = self.member_table.item(row, 3)
+            if it_dept:
+                it_dept.setText(rec.department)
+
+            it_unit = self.member_table.item(row, 4)
+            if it_unit:
+                it_unit.setText(rec.default_sub_unit)
+
+            it_mach = self.member_table.item(row, 5)
+            if it_mach:
+                it_mach.setText(getattr(rec, "machine_names", "") or "")
+
+            it_status = self.member_table.item(row, 6)
+            if it_status:
+                status_str = t("member_roster.status_active") if rec.is_active else t("member_roster.status_inactive")
+                it_status.setText(status_str)
+                if rec.is_active:
+                    active_fg = "#34D399" if self.theme_mgr.is_dark() else "#15803D"
+                    it_status.setForeground(QColor(active_fg))
+                else:
+                    it_status.setForeground(QColor("#94A3B8"))
+
+            it_notes = self.member_table.item(row, 7)
+            if it_notes:
+                it_notes.setText(rec.notes)
+        finally:
+            self._is_rendering_table = False
+
+    def _on_form_field_edited(self) -> None:
+        """Auto-stage single form field edits in real time and reflect immediately on the table."""
+        if getattr(self, "_is_populating_form", False):
+            return
+        if not self._selected_member:
+            return
+
+        acc_id = self._selected_member.account_id
+        orig = next((m for m in getattr(self, "_all_records", []) if m.account_id == acc_id), None)
+        if not orig:
+            return
+
+        f_name = self.txt_full_name.text().strip() or acc_id
+        dept = self.combo_dept.currentText().strip()
+        unit = self.combo_sub_unit.currentText().strip()
+        mach = normalize_machine_tokens(self.txt_machine_names.text())
+        act = self.chk_is_active.isChecked()
+        notes = self.txt_notes.text().strip()
+
+        orig_mach = normalize_machine_tokens(getattr(orig, "machine_names", "") or "")
+        is_changed = (
+            f_name != orig.full_name
+            or dept != orig.department
+            or unit != orig.default_sub_unit
+            or mach != orig_mach
+            or act != orig.is_active
+            or notes != orig.notes
         )
 
-        for idx, rec in enumerate(records):
-            r = self.member_table.rowCount()
-            self.member_table.insertRow(r)
+        row = self._find_row_by_account_id(acc_id)
 
-            # STT
-            item_stt = QTableWidgetItem(str(idx + 1))
-            item_stt.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            self.member_table.setItem(r, 0, item_stt)
+        if is_changed:
+            staged = MemberRecord(
+                id=self._selected_member.id,
+                account_id=acc_id,
+                full_name=f_name,
+                department=dept,
+                default_sub_unit=unit,
+                machine_names=mach,
+                is_active=act,
+                notes=notes,
+            )
+            self._dirty_records[acc_id] = staged
+            if row >= 0:
+                self._sync_staged_record_to_table_row(row, staged)
+                self._highlight_dirty_row(row)
+        else:
+            if acc_id in self._dirty_records:
+                del self._dirty_records[acc_id]
+            if row >= 0:
+                self._sync_staged_record_to_table_row(row, orig)
+                self._unhighlight_dirty_row(row)
 
-            # Account ID
-            item_id = QTableWidgetItem(rec.account_id)
-            item_id.setFont(QFont("Calibri", 10, QFont.Weight.Bold))
-            self.member_table.setItem(r, 1, item_id)
+        self._update_save_all_btn()
 
-            # Full Name
-            self.member_table.setItem(r, 2, QTableWidgetItem(rec.full_name))
+    def _update_save_all_btn(self) -> None:
+        """Update counter and enabled state on save all buttons."""
+        cnt = len(self._dirty_records)
+        text = t("member_roster.btn_save_all", count=cnt)
+        if hasattr(self, "btn_save_all"):
+            self.btn_save_all.setText(text)
+            self.btn_save_all.setEnabled(cnt > 0)
+        if hasattr(self, "btn_save_all_bottom"):
+            self.btn_save_all_bottom.setText(text)
+            self.btn_save_all_bottom.setEnabled(cnt > 0)
 
-            # Department
-            item_dept = QTableWidgetItem(rec.department)
-            item_dept.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            self.member_table.setItem(r, 3, item_dept)
+    def _render_table_rows(self, records: list[MemberRecord]) -> None:
+        """Display records in table with editable cells and dirty highlighting."""
+        self._is_rendering_table = True
+        try:
+            self.member_table.setRowCount(0)
+            self.lbl_stats.setText(
+                t("member_roster.stats_filtered", shown=len(records), total=len(getattr(self, "_all_records", [])))
+            )
 
-            # Default Sub-unit
-            item_unit = QTableWidgetItem(rec.default_sub_unit)
-            item_unit.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            self.member_table.setItem(r, 4, item_unit)
+            for idx, rec in enumerate(records):
+                r = self.member_table.rowCount()
+                self.member_table.insertRow(r)
 
-            # Machine models
-            item_mach = QTableWidgetItem(getattr(rec, "machine_names", "") or "")
-            self.member_table.setItem(r, 5, item_mach)
+                is_dirty = rec.account_id in self._dirty_records
+                active_rec = self._dirty_records[rec.account_id] if is_dirty else rec
 
-            # Active status
-            status_str = t("member_roster.status_active") if rec.is_active else t("member_roster.status_inactive")
-            item_status = QTableWidgetItem(status_str)
-            item_status.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            if rec.is_active:
-                active_fg = "#34D399" if self.theme_mgr.is_dark() else "#15803D"
-                item_status.setForeground(QColor(active_fg))
-            else:
-                item_status.setForeground(QColor("#94A3B8"))
-            self.member_table.setItem(r, 6, item_status)
+                # STT
+                item_stt = QTableWidgetItem(str(idx + 1))
+                item_stt.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                self.member_table.setItem(r, 0, item_stt)
 
-            # Notes
-            self.member_table.setItem(r, 7, QTableWidgetItem(rec.notes))
+                # Account ID
+                item_id = QTableWidgetItem(active_rec.account_id)
+                item_id.setFont(QFont("Calibri", 10, QFont.Weight.Bold))
+                self.member_table.setItem(r, 1, item_id)
+
+                # Full Name
+                self.member_table.setItem(r, 2, QTableWidgetItem(active_rec.full_name))
+
+                # Department
+                item_dept = QTableWidgetItem(active_rec.department)
+                item_dept.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                self.member_table.setItem(r, 3, item_dept)
+
+                # Default Sub-unit
+                item_unit = QTableWidgetItem(active_rec.default_sub_unit)
+                item_unit.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                self.member_table.setItem(r, 4, item_unit)
+
+                # Machine models
+                item_mach = QTableWidgetItem(getattr(active_rec, "machine_names", "") or "")
+                self.member_table.setItem(r, 5, item_mach)
+
+                # Active status
+                status_str = t("member_roster.status_active") if active_rec.is_active else t("member_roster.status_inactive")
+                item_status = QTableWidgetItem(status_str)
+                item_status.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                if active_rec.is_active:
+                    active_fg = "#34D399" if self.theme_mgr.is_dark() else "#15803D"
+                    item_status.setForeground(QColor(active_fg))
+                else:
+                    item_status.setForeground(QColor("#94A3B8"))
+                self.member_table.setItem(r, 6, item_status)
+
+                # Notes
+                self.member_table.setItem(r, 7, QTableWidgetItem(active_rec.notes))
+
+                # Set editable flags: Col 0 & 1 read only, Col 2..7 editable directly
+                for col in range(8):
+                    it = self.member_table.item(r, col)
+                    if it:
+                        if col in (0, 1):
+                            it.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+                        else:
+                            it.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable | Qt.ItemFlag.ItemIsEditable)
+
+                if is_dirty:
+                    self._highlight_dirty_row(r)
+        finally:
+            self._is_rendering_table = False
 
         auto_fit_table_columns(self.member_table)
 
+    def _on_table_item_changed(self, item: QTableWidgetItem) -> None:
+        """Handle direct cell editing on the member table and record dirty changes."""
+        if getattr(self, "_is_rendering_table", False):
+            return
+        row = item.row()
+        id_item = self.member_table.item(row, 1)
+        if not id_item:
+            return
+        acc_id = id_item.text().strip()
+        if not acc_id:
+            return
+
+        rec = self._dirty_records.get(acc_id)
+        if not rec:
+            orig = next((m for m in getattr(self, "_all_records", []) if m.account_id == acc_id), None)
+            if orig:
+                rec = MemberRecord(
+                    id=orig.id,
+                    account_id=orig.account_id,
+                    full_name=orig.full_name,
+                    department=orig.department,
+                    default_sub_unit=orig.default_sub_unit,
+                    machine_names=orig.machine_names,
+                    is_active=orig.is_active,
+                    notes=orig.notes,
+                )
+            else:
+                return
+
+        col = item.column()
+        val = item.text().strip()
+        if col == 2:
+            rec.full_name = val or rec.account_id
+        elif col == 3:
+            rec.department = val
+        elif col == 4:
+            rec.default_sub_unit = val
+        elif col == 5:
+            rec.machine_names = normalize_machine_tokens(val)
+        elif col == 6:
+            rec.is_active = (
+                val == t("member_roster.status_active")
+                or t("member_roster.status_active").lower() in val.lower()
+                or "active" in val.lower()
+                or val == "1"
+            )
+        elif col == 7:
+            rec.notes = val
+
+        self._dirty_records[acc_id] = rec
+        self._highlight_dirty_row(row)
+        self._update_save_all_btn()
+
     def _on_table_selection_changed(self) -> None:
-        """Populate form when user selects a row in the table."""
+        """Switch between Single Member Form and Batch Edit Panel based on selection."""
         selected_rows = self.member_table.selectionModel().selectedRows()
         if not selected_rows:
             return
-        row = selected_rows[0].row()
 
-        acc_id = self.member_table.item(row, 1).text().strip()
-        rec = next((m for m in getattr(self, "_all_records", []) if m.account_id == acc_id), None)
+        if len(selected_rows) >= 2:
+            # Batch Edit Mode
+            self.single_form_widget.setVisible(False)
+            self.batch_form_widget.setVisible(True)
+            self.right_group.setTitle(t("member_roster.batch_edit_title", count=len(selected_rows)))
+            self.lbl_batch_info.setText(
+                t("member_roster.batch_selected_info", count=len(selected_rows))
+            )
+            self.btn_batch_apply.setText(t("member_roster.btn_batch_apply_count", count=len(selected_rows)))
+            self._selected_member = None
+            return
+
+        # Single member mode
+        self.batch_form_widget.setVisible(False)
+        self.single_form_widget.setVisible(True)
+        self.right_group.setTitle(t("member_roster.form_group_title"))
+
+        row = selected_rows[0].row()
+        id_item = self.member_table.item(row, 1)
+        if not id_item:
+            return
+        acc_id = id_item.text().strip()
+        rec = self._dirty_records.get(acc_id) or next(
+            (m for m in getattr(self, "_all_records", []) if m.account_id == acc_id),
+            None,
+        )
         if rec:
             self._selected_member = rec
-            self.txt_account_id.setText(rec.account_id)
-            self.txt_account_id.setReadOnly(False)  # Allow editing account ID
-            self.txt_full_name.setText(rec.full_name)
-            self.combo_dept.setCurrentText(rec.department)
-            self.combo_sub_unit.setEditText(rec.default_sub_unit)
-            self.txt_machine_names.setText(getattr(rec, "machine_names", "") or "")
-            self.chk_is_active.setChecked(rec.is_active)
-            self.txt_notes.setText(rec.notes)
+            self._is_populating_form = True
+            try:
+                self.txt_account_id.setText(rec.account_id)
+                self.txt_account_id.setReadOnly(False)  # Allow editing account ID
+                self.txt_full_name.setText(rec.full_name)
+                self.combo_dept.setCurrentText(rec.department)
+                self.combo_sub_unit.setEditText(rec.default_sub_unit)
+                self.txt_machine_names.setText(getattr(rec, "machine_names", "") or "")
+                self.chk_is_active.setChecked(rec.is_active)
+                self.txt_notes.setText(rec.notes)
+            finally:
+                self._is_populating_form = False
+
+    def _on_batch_apply_clicked(self) -> None:
+        """Apply batch form values to all selected member rows."""
+        selected_rows = self.member_table.selectionModel().selectedRows()
+        if not selected_rows:
+            return
+
+        batch_dept = self.combo_batch_dept.currentText().strip()
+        has_dept = batch_dept and batch_dept != t("member_roster.batch_no_change")
+
+        batch_sub = self.combo_batch_subunit.currentText().strip()
+        has_sub = batch_sub and batch_sub != t("member_roster.batch_no_change")
+
+        batch_mach = self.txt_batch_machines.text().strip()
+        append_mach = self.chk_batch_append_machine.isChecked()
+
+        batch_status_txt = self.combo_batch_status.currentText().strip()
+        has_status = batch_status_txt and batch_status_txt != t("member_roster.batch_no_change")
+        is_active_val = (
+            batch_status_txt == t("member_roster.status_active")
+            or t("member_roster.status_active").lower() in batch_status_txt.lower()
+            or "active" in batch_status_txt.lower()
+        )
+
+        batch_notes = self.txt_batch_notes.text().strip()
+
+        for sel in selected_rows:
+            r = sel.row()
+            id_item = self.member_table.item(r, 1)
+            if not id_item:
+                continue
+            acc_id = id_item.text().strip()
+
+            rec = self._dirty_records.get(acc_id)
+            if not rec:
+                orig = next((m for m in getattr(self, "_all_records", []) if m.account_id == acc_id), None)
+                if orig:
+                    rec = MemberRecord(
+                        id=orig.id,
+                        account_id=orig.account_id,
+                        full_name=orig.full_name,
+                        department=orig.department,
+                        default_sub_unit=orig.default_sub_unit,
+                        machine_names=orig.machine_names,
+                        is_active=orig.is_active,
+                        notes=orig.notes,
+                    )
+                else:
+                    continue
+
+            if has_dept:
+                rec.department = batch_dept
+                item_d = self.member_table.item(r, 3)
+                if item_d:
+                    item_d.setText(batch_dept)
+
+            if has_sub:
+                rec.default_sub_unit = batch_sub
+                item_s = self.member_table.item(r, 4)
+                if item_s:
+                    item_s.setText(batch_sub)
+
+            if batch_mach:
+                if append_mach and rec.machine_names:
+                    rec.machine_names = normalize_machine_tokens(f"{rec.machine_names}, {batch_mach}")
+                else:
+                    rec.machine_names = normalize_machine_tokens(batch_mach)
+                item_m = self.member_table.item(r, 5)
+                if item_m:
+                    item_m.setText(rec.machine_names)
+
+            if has_status:
+                rec.is_active = is_active_val
+                item_st = self.member_table.item(r, 6)
+                if item_st:
+                    item_st.setText(
+                        t("member_roster.status_active") if is_active_val else t("member_roster.status_inactive")
+                    )
+
+            if batch_notes:
+                rec.notes = batch_notes
+                item_n = self.member_table.item(r, 7)
+                if item_n:
+                    item_n.setText(batch_notes)
+
+            self._dirty_records[acc_id] = rec
+            self._highlight_dirty_row(r)
+
+        self._update_save_all_btn()
+        QMessageBox.information(
+            self,
+            t("common.notice"),
+            t("member_roster.msg_batch_applied_staged", count=len(selected_rows)),
+        )
+
+    def _on_save_all_clicked(self) -> None:
+        """Save all pending dirty edits into SQLite database via batch transaction."""
+        if not self._dirty_records:
+            QMessageBox.information(self, t("common.notice"), t("member_roster.msg_no_changes_to_save"))
+            return
+
+        records_to_save = list(self._dirty_records.values())
+        count, errors = self.db_manager.update_members_batch(records_to_save)
+        if count > 0:
+            msg = t("member_roster.msg_batch_saved", count=count)
+            if errors:
+                msg += "\n" + t("member_roster.msg_batch_saved_errors", count=len(errors), details=", ".join(errors))
+            QMessageBox.information(self, t("common.success"), msg)
+            self._dirty_records.clear()
+            self._update_save_all_btn()
+            self._load_roster_data()
+            self.roster_changed.emit()
+        else:
+            QMessageBox.critical(self, t("common.error"), t("member_roster.msg_db_save_error", error=", ".join(errors)))
+
+    def closeEvent(self, event: Any) -> None:
+        """Prompt to save pending batch edits before closing dialog."""
+        if self._dirty_records:
+            ans = QMessageBox.question(
+                self,
+                t("member_roster.unsaved_changes_title"),
+                t("member_roster.unsaved_changes_body", count=len(self._dirty_records)),
+                QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Discard | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Save,
+            )
+            if ans == QMessageBox.StandardButton.Save:
+                self._on_save_all_clicked()
+                event.accept()
+            elif ans == QMessageBox.StandardButton.Discard:
+                self._dirty_records.clear()
+                event.accept()
+            else:
+                event.ignore()
+                return
+        self._cleanup_subscriptions()
+        super().closeEvent(event)
+
+    def _cleanup_subscriptions(self) -> None:
+        try:
+            self.theme_mgr.theme_changed.disconnect(self._on_theme_changed)
+        except Exception:
+            pass
+        try:
+            get_i18n().unsubscribe(self.retranslate_ui)
+        except Exception:
+            pass
+
+    def done(self, result: int) -> None:
+        self._cleanup_subscriptions()
+        super().done(result)
 
     def _clear_form(self) -> None:
-        """Reset form inputs for adding a new member."""
-        self.member_table.clearSelection()
-        self._selected_member = None
-        self.txt_account_id.setReadOnly(False)
-        self.txt_account_id.clear()
-        self.txt_full_name.clear()
-        self.combo_dept.setCurrentIndex(0)
-        self.combo_sub_unit.setCurrentIndex(0)
-        self.combo_sub_unit.setEditText("")
-        self.txt_machine_names.clear()
-        self.chk_is_active.setChecked(True)
-        self.txt_notes.clear()
-        self.txt_account_id.setFocus()
+        """Reset form inputs for adding a new member, reverting any staged edits of current member."""
+        if self._selected_member:
+            acc_id = self._selected_member.account_id
+            if acc_id in self._dirty_records:
+                del self._dirty_records[acc_id]
+                row = self._find_row_by_account_id(acc_id)
+                if row >= 0:
+                    orig = next((m for m in getattr(self, "_all_records", []) if m.account_id == acc_id), None)
+                    if orig:
+                        self._sync_staged_record_to_table_row(row, orig)
+                        self._unhighlight_dirty_row(row)
+                self._update_save_all_btn()
+
+        self._is_populating_form = True
+        try:
+            self.member_table.clearSelection()
+            self._selected_member = None
+            self.txt_account_id.setReadOnly(False)
+            self.txt_account_id.clear()
+            self.txt_full_name.clear()
+            self.combo_dept.setCurrentIndex(0)
+            self.combo_sub_unit.setCurrentIndex(0)
+            self.combo_sub_unit.setEditText("")
+            self.txt_machine_names.clear()
+            self.chk_is_active.setChecked(True)
+            self.txt_notes.clear()
+            self.txt_account_id.setFocus()
+        finally:
+            self._is_populating_form = False
 
     def _on_add_member(self) -> None:
         """Handle '+ Thêm thành viên mới' action."""
@@ -993,7 +1438,7 @@ class MemberRosterDialog(QDialog):
             QMessageBox.critical(self, t("common.error"), msg)
 
     def _on_update_member(self) -> None:
-        """Handle 'Cập nhật thông tin' action, supporting account_id modification."""
+        """Handle 'Cập nhật thông tin' action, supporting account_id modification and saving all staged edits."""
         if not self._selected_member:
             selected_rows = self.member_table.selectionModel().selectedRows()
             if selected_rows:
@@ -1030,14 +1475,15 @@ class MemberRosterDialog(QDialog):
             notes=self.txt_notes.text().strip(),
         )
 
-        ok, msg = self.db_manager.update_member(rec)
-        if ok:
-            QMessageBox.information(self, t("common.success"), msg)
-            self._selected_member = rec
-            self._load_roster_data()
-            self.roster_changed.emit()
-        else:
-            QMessageBox.critical(self, t("common.error"), msg)
+        self._dirty_records[acc_id] = rec
+        row = self._find_row_by_account_id(acc_id)
+        if row >= 0:
+            self._sync_staged_record_to_table_row(row, rec)
+            self._highlight_dirty_row(row)
+        self._update_save_all_btn()
+
+        # Save all staged changes into DB
+        self._on_save_all_clicked()
 
     def _on_delete_member(self) -> None:
         """Handle 'Xóa thành viên' action."""

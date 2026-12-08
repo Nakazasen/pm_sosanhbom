@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import datetime
 import logging
+import os
 import re
 from pathlib import Path
 from typing import Any
@@ -47,7 +48,7 @@ from PyQt6.QtWidgets import (
 )
 
 from src.core.msi_engine import FixSerialMaster, MSIEngine, evaluate_msi_branch
-from src.core.path_utils import get_app_base_dir
+from src.core.path_utils import get_app_base_dir, safe_dialog_start_dir
 from src.core.reconciliation import (
     ReconciliationEngine,
     _clean_part_code,
@@ -381,6 +382,20 @@ class MemberWorkspaceView(QWidget):
         self.btn_update_bom.setToolTip(t("member.btn_update_bom_tooltip"))
         self.btn_update_bom.clicked.connect(self._open_bom_update_dialog)
         row_a2.addWidget(self.btn_update_bom)
+
+        self.btn_quick_view_cttt = QPushButton(t("member.btn_quick_view_cttt"))
+        self.btn_quick_view_cttt.setIcon(get_theme_manager().get_styled_icon("search", color="#FFFFFF"))
+        self.btn_quick_view_cttt.setStyleSheet("background-color: #0284C7; color: white; font-weight: bold; padding: 4px 12px; border-radius: 4px;")
+        self.btn_quick_view_cttt.setToolTip(t("member.btn_quick_view_cttt_tooltip"))
+        self.btn_quick_view_cttt.clicked.connect(self._open_cttt_total_quick_view)
+        row_a2.addWidget(self.btn_quick_view_cttt)
+
+        self.btn_rev_list_compare = QPushButton(t("member.btn_rev_list_compare"))
+        self.btn_rev_list_compare.setIcon(get_theme_manager().get_styled_icon("check-circle", color="#FFFFFF"))
+        self.btn_rev_list_compare.setStyleSheet("background-color: #0F766E; color: white; font-weight: bold; padding: 4px 12px; border-radius: 4px;")
+        self.btn_rev_list_compare.setToolTip(t("member.btn_rev_list_compare_tooltip"))
+        self.btn_rev_list_compare.clicked.connect(self._open_rev_list_compare)
+        row_a2.addWidget(self.btn_rev_list_compare)
         banner_layout.addLayout(row_a2)
 
         # Row B: Auto-detected badges & status
@@ -861,6 +876,10 @@ class MemberWorkspaceView(QWidget):
             self.lbl_ref_status.setText(t("member.ref_status_loaded_both_file", **self._ref_status_kwargs))
         self.btn_update_bom.setText(t("member.btn_update_bom"))
         self.btn_update_bom.setToolTip(t("member.btn_update_bom_tooltip"))
+        self.btn_quick_view_cttt.setText(t("member.btn_quick_view_cttt"))
+        self.btn_quick_view_cttt.setToolTip(t("member.btn_quick_view_cttt_tooltip"))
+        self.btn_rev_list_compare.setText(t("member.btn_rev_list_compare"))
+        self.btn_rev_list_compare.setToolTip(t("member.btn_rev_list_compare_tooltip"))
 
         self.lbl_engineer_caption.setText(t("member.lbl_engineer"))
         if self._engineer_unassigned and not self.author_edit.text().strip():
@@ -959,7 +978,7 @@ class MemberWorkspaceView(QWidget):
             selected_file, _ = QFileDialog.getOpenFileName(
                 self,
                 t("member.dialog.open_assignment_title"),
-                str(self.base_dir),
+                safe_dialog_start_dir(self.base_dir),
                 t("member.dialog.filter_excel_xlsm"),
             )
             if not selected_file:
@@ -1010,122 +1029,123 @@ class MemberWorkspaceView(QWidget):
         try:
             import openpyxl
             wb = openpyxl.load_workbook(file_path, data_only=True, read_only=True)
-            if "CTTT" in wb.sheetnames:
-                ws_cttt = wb["CTTT"]
-                # Check Q2 status
-                q2_val = str(ws_cttt["Q2"].value).strip() if ws_cttt["Q2"].value is not None else ""
-                if q2_val.upper() == "OK":
-                    self.is_submitted_ok = True
-                    self.lbl_submission_seal.setText(t("member.seal_completed"))
-                    self.lbl_submission_seal.setStyleSheet(
-                        "background-color: #C6EFCE; color: #006100; font-weight: bold; border-radius: 4px; padding: 4px 8px;"
-                    )
-                    self.cttt_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-                else:
-                    self.is_submitted_ok = False
-                    self.lbl_submission_seal.setText(t("member.seal_pending"))
-                    self.lbl_submission_seal.setStyleSheet(
-                        "background-color: #FFF3CD; color: #856404; font-weight: bold; border-radius: 4px; padding: 4px 8px;"
-                    )
-                    self.cttt_table.setEditTriggers(
-                        QTableWidget.EditTrigger.DoubleClicked
-                        | QTableWidget.EditTrigger.SelectedClicked
-                        | QTableWidget.EditTrigger.EditKeyPressed
-                    )
-
-                # Load CTTT data if present (starting row 3)
-                data_rows = []
-                for row_cells in ws_cttt.iter_rows(min_row=3, values_only=True):
-                    if not row_cells or len(row_cells) < 3:
-                        continue
-                    part_code = str(row_cells[2]).strip() if row_cells[2] is not None else ""
-                    if not part_code or part_code.lower() == "nan":
-                        continue
-                    sub_val = str(row_cells[0]).strip() if row_cells[0] is not None else ""
-                    page_val = str(row_cells[1]).strip() if row_cells[1] is not None else "01"
-                    name_val = str(row_cells[3]).strip() if len(row_cells) > 3 and row_cells[3] is not None else ""
-                    try:
-                        qty_val = float(row_cells[4]) if len(row_cells) > 4 and row_cells[4] is not None else 1.0
-                    except (ValueError, TypeError):
-                        qty_val = 1.0
-                    author_val = str(row_cells[5]).strip() if len(row_cells) > 5 and row_cells[5] is not None else stem
-                    plm_q = row_cells[6] if len(row_cells) > 6 and row_cells[6] is not None else "-"
-                    comp_plm_val = str(row_cells[7]).strip() if len(row_cells) > 7 and row_cells[7] is not None else "-"
-                    plm_rev_val = str(row_cells[8]).strip() if len(row_cells) > 8 and row_cells[8] is not None else "-"
-                    r3_q = row_cells[9] if len(row_cells) > 9 and row_cells[9] is not None else "-"
-                    comp_r3_val = str(row_cells[10]).strip() if len(row_cells) > 10 and row_cells[10] is not None else "-"
-                    r3_rev_val = str(row_cells[11]).strip() if len(row_cells) > 11 and row_cells[11] is not None else "-"
-                    comp_rev_val = str(row_cells[12]).strip() if len(row_cells) > 12 and row_cells[12] is not None else "-"
-                    chk_val = str(row_cells[13]).strip() if len(row_cells) > 13 and row_cells[13] is not None else "-"
-                    exp_val = str(row_cells[14]).strip() if len(row_cells) > 14 and row_cells[14] is not None else ""
-
-                    data_rows.append((
-                        page_val,
-                        part_code,
-                        name_val,
-                        qty_val,
-                        exp_val,
-                        chk_val,
-                        sub_val,
-                        author_val,
-                        plm_q,
-                        r3_q,
-                        comp_plm_val,
-                        plm_rev_val,
-                        comp_r3_val,
-                        r3_rev_val,
-                        comp_rev_val,
-                    ))
-
-                if data_rows:
-                    self.clear_cttt_table()
-                    for row_data in data_rows:
-                        self.add_cttt_row(
-                            page=row_data[0],
-                            part_code=row_data[1],
-                            part_name=row_data[2],
-                            quantity=row_data[3],
-                            explanation=row_data[4],
-                            status=row_data[5],
-                            sub_unit=row_data[6],
-                            author=row_data[7],
-                            plm_qty=row_data[8],
-                            r3_qty=row_data[9],
-                            comp_plm=row_data[10],
-                            plm_rev=row_data[11],
-                            comp_r3=row_data[12],
-                            r3_rev=row_data[13],
-                            comp_rev=row_data[14],
+            try:
+                if "CTTT" in wb.sheetnames:
+                    ws_cttt = wb["CTTT"]
+                    # Check Q2 status
+                    q2_val = str(ws_cttt["Q2"].value).strip() if ws_cttt["Q2"].value is not None else ""
+                    if q2_val.upper() == "OK":
+                        self.is_submitted_ok = True
+                        self.lbl_submission_seal.setText(t("member.seal_completed"))
+                        self.lbl_submission_seal.setStyleSheet(
+                            "background-color: #C6EFCE; color: #006100; font-weight: bold; border-radius: 4px; padding: 4px 8px;"
+                        )
+                        self.cttt_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+                    else:
+                        self.is_submitted_ok = False
+                        self.lbl_submission_seal.setText(t("member.seal_pending"))
+                        self.lbl_submission_seal.setStyleSheet(
+                            "background-color: #FFF3CD; color: #856404; font-weight: bold; border-radius: 4px; padding: 4px 8px;"
+                        )
+                        self.cttt_table.setEditTriggers(
+                            QTableWidget.EditTrigger.DoubleClicked
+                            | QTableWidget.EditTrigger.SelectedClicked
+                            | QTableWidget.EditTrigger.EditKeyPressed
                         )
 
-            # Load MSI data if present
-            if "MSI" in wb.sheetnames:
-                ws_msi = wb["MSI"]
-                for r_idx, row_cells in enumerate(ws_msi.iter_rows(min_row=2, max_row=36, values_only=True)):
-                    if r_idx >= self.msi_table.rowCount():
-                        break
-                    for c_idx, cell_val in enumerate(row_cells[:12]):
-                        if cell_val is not None:
-                            item = self.msi_table.item(r_idx, c_idx)
-                            if item:
-                                item.setText(str(cell_val).strip())
-
-            # Load Label_7980_7990 data if present
-            if "Label_7980_7990" in wb.sheetnames:
-                ws_lbl = wb["Label_7980_7990"]
-                lbl_rows = list(ws_lbl.iter_rows(min_row=2, values_only=True))
-                if any(any(c is not None for c in r) for r in lbl_rows):
-                    self.label_table.setRowCount(0)
-                    for r in lbl_rows:
-                        if not any(c is not None for c in r[:12]):
+                    # Load CTTT data if present (starting row 3)
+                    data_rows = []
+                    for row_cells in ws_cttt.iter_rows(min_row=3, values_only=True):
+                        if not row_cells or len(row_cells) < 3:
                             continue
-                        row_idx = self.label_table.rowCount()
-                        self.label_table.insertRow(row_idx)
-                        for c_idx, val in enumerate(r[:12]):
-                            txt = str(val).strip() if val is not None else ""
-                            self.label_table.setItem(row_idx, c_idx, QTableWidgetItem(txt))
+                        part_code = str(row_cells[2]).strip() if row_cells[2] is not None else ""
+                        if not part_code or part_code.lower() == "nan":
+                            continue
+                        sub_val = str(row_cells[0]).strip() if row_cells[0] is not None else ""
+                        page_val = str(row_cells[1]).strip() if row_cells[1] is not None else "01"
+                        name_val = str(row_cells[3]).strip() if len(row_cells) > 3 and row_cells[3] is not None else ""
+                        try:
+                            qty_val = float(row_cells[4]) if len(row_cells) > 4 and row_cells[4] is not None else 1.0
+                        except (ValueError, TypeError):
+                            qty_val = 1.0
+                        author_val = str(row_cells[5]).strip() if len(row_cells) > 5 and row_cells[5] is not None else stem
+                        plm_q = row_cells[6] if len(row_cells) > 6 and row_cells[6] is not None else "-"
+                        comp_plm_val = str(row_cells[7]).strip() if len(row_cells) > 7 and row_cells[7] is not None else "-"
+                        plm_rev_val = str(row_cells[8]).strip() if len(row_cells) > 8 and row_cells[8] is not None else "-"
+                        r3_q = row_cells[9] if len(row_cells) > 9 and row_cells[9] is not None else "-"
+                        comp_r3_val = str(row_cells[10]).strip() if len(row_cells) > 10 and row_cells[10] is not None else "-"
+                        r3_rev_val = str(row_cells[11]).strip() if len(row_cells) > 11 and row_cells[11] is not None else "-"
+                        comp_rev_val = str(row_cells[12]).strip() if len(row_cells) > 12 and row_cells[12] is not None else "-"
+                        chk_val = str(row_cells[13]).strip() if len(row_cells) > 13 and row_cells[13] is not None else "-"
+                        exp_val = str(row_cells[14]).strip() if len(row_cells) > 14 and row_cells[14] is not None else ""
 
-            wb.close()
+                        data_rows.append((
+                            page_val,
+                            part_code,
+                            name_val,
+                            qty_val,
+                            exp_val,
+                            chk_val,
+                            sub_val,
+                            author_val,
+                            plm_q,
+                            r3_q,
+                            comp_plm_val,
+                            plm_rev_val,
+                            comp_r3_val,
+                            r3_rev_val,
+                            comp_rev_val,
+                        ))
+
+                    if data_rows:
+                        self.clear_cttt_table()
+                        for row_data in data_rows:
+                            self.add_cttt_row(
+                                page=row_data[0],
+                                part_code=row_data[1],
+                                part_name=row_data[2],
+                                quantity=row_data[3],
+                                explanation=row_data[4],
+                                status=row_data[5],
+                                sub_unit=row_data[6],
+                                author=row_data[7],
+                                plm_qty=row_data[8],
+                                r3_qty=row_data[9],
+                                comp_plm=row_data[10],
+                                plm_rev=row_data[11],
+                                comp_r3=row_data[12],
+                                r3_rev=row_data[13],
+                                comp_rev=row_data[14],
+                            )
+
+                # Load MSI data if present
+                if "MSI" in wb.sheetnames:
+                    ws_msi = wb["MSI"]
+                    for r_idx, row_cells in enumerate(ws_msi.iter_rows(min_row=2, max_row=36, values_only=True)):
+                        if r_idx >= self.msi_table.rowCount():
+                            break
+                        for c_idx, cell_val in enumerate(row_cells[:12]):
+                            if cell_val is not None:
+                                item = self.msi_table.item(r_idx, c_idx)
+                                if item:
+                                    item.setText(str(cell_val).strip())
+
+                # Load Label_7980_7990 data if present
+                if "Label_7980_7990" in wb.sheetnames:
+                    ws_lbl = wb["Label_7980_7990"]
+                    lbl_rows = list(ws_lbl.iter_rows(min_row=2, values_only=True))
+                    if any(any(c is not None for c in r) for r in lbl_rows):
+                        self.label_table.setRowCount(0)
+                        for r in lbl_rows:
+                            if not any(c is not None for c in r[:12]):
+                                continue
+                            row_idx = self.label_table.rowCount()
+                            self.label_table.insertRow(row_idx)
+                            for c_idx, val in enumerate(r[:12]):
+                                txt = str(val).strip() if val is not None else ""
+                                self.label_table.setItem(row_idx, c_idx, QTableWidgetItem(txt))
+            finally:
+                wb.close()
             auto_fit_table_columns(self.cttt_table)
             auto_fit_table_columns(self.msi_table)
             auto_fit_table_columns(self.label_table)
@@ -1144,7 +1164,7 @@ class MemberWorkspaceView(QWidget):
             selected_dir = QFileDialog.getExistingDirectory(
                 self,
                 t("member.dialog.select_machine_dir_title"),
-                str(self.base_dir),
+                safe_dialog_start_dir(self.base_dir),
             )
             if not selected_dir:
                 return False
@@ -1159,10 +1179,11 @@ class MemberWorkspaceView(QWidget):
         self.machine_code = dir_path.name
         self.lbl_machine_code.setText(self.machine_code)
 
-        # Check for member assignment file
+        # Check for member assignment file (skip Excel ~$ lock files and .~ atomic staging files)
         potential_files = [
             f for f in dir_path.glob("*.xls*")
-            if not f.name.startswith(("PLM_", "R3_", "BOM_", "form_ssbom_"))
+            if f.is_file()
+            and not f.name.startswith(("~$", ".~", "PLM_", "R3_", "BOM_", "form_ssbom_"))
         ]
         if potential_files:
             return self.open_assignment_package(potential_files[0])
@@ -1205,7 +1226,10 @@ class MemberWorkspaceView(QWidget):
         if plm_file is not None:
             plm_found_name = plm_file.name
             try:
+                from src.core.tc24_roundtrip import filter_tc24_removed_dataframe
+
                 df_plm = pd.read_excel(plm_file)
+                df_plm, _ = filter_tc24_removed_dataframe(plm_file, df_plm)
                 if "Name" in df_plm.columns and "item_id" not in df_plm.columns:
                     df_plm["item_id"] = df_plm["Name"]
                 if "Parts Text" in df_plm.columns and "item_name" not in df_plm.columns:
@@ -1396,7 +1420,7 @@ class MemberWorkspaceView(QWidget):
         file_path, _ = QFileDialog.getOpenFileName(
             self,
             t("member.dialog.import_cttt_title"),
-            str(self.base_dir),
+            safe_dialog_start_dir(self.base_dir),
             t("member.dialog.filter_excel_csv"),
         )
         if not file_path:
@@ -1705,12 +1729,15 @@ class MemberWorkspaceView(QWidget):
         plm_path, _ = QFileDialog.getOpenFileName(
             self,
             t("member.dialog.select_plm_title"),
-            str(self.base_dir),
+            safe_dialog_start_dir(self.base_dir),
             t("member.dialog.filter_excel_xlsx"),
         )
         if plm_path:
             try:
+                from src.core.tc24_roundtrip import filter_tc24_removed_dataframe
+
                 df = pd.read_excel(plm_path)
+                df, _ = filter_tc24_removed_dataframe(plm_path, df)
                 if "Name" in df.columns and "item_id" not in df.columns:
                     df["item_id"] = df["Name"]
                 if "Parts Text" in df.columns and "item_name" not in df.columns:
@@ -1730,7 +1757,7 @@ class MemberWorkspaceView(QWidget):
         r3_path, _ = QFileDialog.getOpenFileName(
             self,
             t("member.dialog.select_r3_title"),
-            str(self.base_dir),
+            safe_dialog_start_dir(self.base_dir),
             t("member.dialog.filter_excel_xls"),
         )
         if r3_path:
@@ -1759,6 +1786,47 @@ class MemberWorkspaceView(QWidget):
         from src.gui.bom_update_dialog import BOMUpdateDialog
 
         dlg = BOMUpdateDialog(parent=self, initial_dir=self.current_machine_dir)
+        dlg.exec()
+
+    def _resolve_active_bom_file(self) -> Path | None:
+        """Locate active BOM_<machine_code>.xlsm inside the member's machine folder."""
+        if not self.current_machine_dir or not self.current_machine_dir.is_dir():
+            return None
+        if self.machine_code:
+            cand = self.current_machine_dir / f"BOM_{self.machine_code}.xlsm"
+            if cand.exists():
+                return cand
+        cands = sorted(
+            (f for f in self.current_machine_dir.glob("BOM_*.xls*") if f.is_file() and not f.name.startswith("~$")),
+            key=lambda f: f.stat().st_mtime,
+            reverse=True,
+        )
+        return cands[0] if cands else None
+
+    def _open_cttt_total_quick_view(self) -> None:
+        """Open read-only CTTT_Total Quick-View dialog, locating BOM_<machine_code>.xlsm automatically."""
+        from src.gui.cttt_total_quick_view_dialog import CtttTotalQuickViewDialog
+
+        bom_file = self._resolve_active_bom_file()
+        author_filter = self.author_edit.text().strip()
+        if not author_filter and not self._engineer_unassigned:
+            author_filter = self.engineer_name
+
+        dlg = CtttTotalQuickViewDialog(
+            bom_path=bom_file,
+            initial_member_filter=author_filter or None,
+            parent=self,
+        )
+        dlg.exec()
+
+    def _open_rev_list_compare(self) -> None:
+        """Open DMT/PMT Design Rev List comparison & sheet injection dialog."""
+        from src.gui.rev_list_compare_dialog import RevListCompareDialog
+
+        dlg = RevListCompareDialog(
+            bom_path=self._resolve_active_bom_file(),
+            parent=self,
+        )
         dlg.exec()
 
     def set_reference_data(
@@ -2025,116 +2093,157 @@ class MemberWorkspaceView(QWidget):
 
         try:
             import openpyxl
+            from openpyxl.cell.cell import MergedCell
             from openpyxl.styles import Font, PatternFill
+            from src.reporting.excel_generator import ensure_valid_xlsm_file
 
-            # Load or create workbook
+            def _clear_cell_safe(cell: Any, *, preserve_formulas: bool = False) -> None:
+                if isinstance(cell, MergedCell):
+                    return
+                if preserve_formulas and isinstance(cell.value, str) and cell.value.startswith("="):
+                    return
+                cell.value = None
+
+            is_xlsm = target_file.suffix.lower() == ".xlsm"
+            # Load or create workbook (preserve VBA project for .xlsm files)
             if target_file.exists():
-                wb = openpyxl.load_workbook(target_file)
+                wb = openpyxl.load_workbook(target_file, keep_vba=is_xlsm)
             else:
                 wb = openpyxl.Workbook()
                 if "Sheet" in wb.sheetnames:
                     wb.remove(wb["Sheet"])
 
-            # 1. Update / Create Sheet CTTT
-            if "CTTT" in wb.sheetnames:
-                ws_cttt = wb["CTTT"]
-            else:
-                ws_cttt = wb.create_sheet(title="CTTT", index=0)
-                ws_cttt.append([
-                    "Nhập dữ liệu chỉ thị thao tác lần đầu để tạo file So sánh BOM",
-                    None, None, None, None, None,
-                    "PLM", None, None, None,
-                    "R3", None, None, None,
-                    "Giải thích", None, "Kết quả",
-                ])
-                ws_cttt.append([
-                    "Unit/Assy", "Trang", "Mã linh kiện", "Tên linh kiện", "Số lượng", "Tên người phụ trách",
-                    "Số lượng PLM", "So sánh số lượng CTTT và PLM", "Rev PLM", "Số lượng R3",
-                    "So sánh số lượng CTTT và R3", "Rev R3", "So sánh Rev PLM và R3",
-                    "Check số lượng PLM và kết quả so sánh Rev PLM/R3", "Giải thích", None, None,
-                ])
+            tmp_file = target_file.with_name(f".~{target_file.stem}_{os.getpid()}.tmp{target_file.suffix}")
+            try:
+                try:
+                    # 1. Update / Create Sheet CTTT
+                    if "CTTT" in wb.sheetnames:
+                        ws_cttt = wb["CTTT"]
+                    else:
+                        ws_cttt = wb.create_sheet(title="CTTT", index=0)
+                        ws_cttt.append([
+                            "Nhập dữ liệu chỉ thị thao tác lần đầu để tạo file So sánh BOM",
+                            None, None, None, None, None,
+                            "PLM", None, None, None,
+                            "R3", None, None, None,
+                            "Giải thích", None, "Kết quả",
+                        ])
+                        ws_cttt.append([
+                            "Unit/Assy", "Trang", "Mã linh kiện", "Tên linh kiện", "Số lượng", "Tên người phụ trách",
+                            "Số lượng PLM", "So sánh số lượng CTTT và PLM", "Rev PLM", "Số lượng R3",
+                            "So sánh số lượng CTTT và R3", "Rev R3", "So sánh Rev PLM và R3",
+                            "Check số lượng PLM và kết quả so sánh Rev PLM/R3", "Giải thích", None, None,
+                        ])
 
-            # Write Q2 = "OK" with green fill
-            ws_cttt["Q2"].value = "OK"
-            ws_cttt["Q2"].fill = PatternFill(start_color="C6EFCE", end_color="C6EFCE", fill_type="solid")
-            ws_cttt["Q2"].font = Font(name="Calibri", size=11, bold=True, color="006100")
+                    # Write Q2 = "OK" with green fill
+                    ws_cttt["Q2"].value = "OK"
+                    ws_cttt["Q2"].fill = PatternFill(start_color="C6EFCE", end_color="C6EFCE", fill_type="solid")
+                    ws_cttt["Q2"].font = Font(name="Calibri", size=11, bold=True, color="006100")
 
-            # Write rows into ws_cttt starting at row 3
-            max_r = max(ws_cttt.max_row, len(rows) + 2)
-            for r_idx in range(3, max_r + 1):
-                for c_idx in range(1, 16):
-                    ws_cttt.cell(row=r_idx, column=c_idx, value=None)
+                    # Write rows into ws_cttt starting at row 3 (skip merged cells; keep template
+                    # VLOOKUP/IF formulas in cols G..N on unused trailing rows intact)
+                    max_r = max(ws_cttt.max_row or 2, len(rows) + 2)
+                    for r_idx in range(3, max_r + 1):
+                        for c_idx in range(1, 16):
+                            _clear_cell_safe(
+                                ws_cttt.cell(row=r_idx, column=c_idx),
+                                preserve_formulas=(7 <= c_idx <= 14),
+                            )
 
-            for idx, r_data in enumerate(rows, start=3):
-                t_row = idx - 3
-                plm_qty_val = self.cttt_table.item(t_row, 4).text() if self.cttt_table.item(t_row, 4) else ""
-                r3_qty_val = self.cttt_table.item(t_row, 5).text() if self.cttt_table.item(t_row, 5) else ""
-                comp_plm_val = self.cttt_table.item(t_row, 10).text() if self.cttt_table.item(t_row, 10) else ""
-                plm_rev_val = self.cttt_table.item(t_row, 11).text() if self.cttt_table.item(t_row, 11) else ""
-                comp_r3_val = self.cttt_table.item(t_row, 12).text() if self.cttt_table.item(t_row, 12) else ""
-                r3_rev_val = self.cttt_table.item(t_row, 13).text() if self.cttt_table.item(t_row, 13) else ""
-                comp_rev_val = self.cttt_table.item(t_row, 14).text() if self.cttt_table.item(t_row, 14) else ""
+                    for idx, r_data in enumerate(rows, start=3):
+                        t_row = idx - 3
+                        plm_qty_val = self.cttt_table.item(t_row, 4).text() if self.cttt_table.item(t_row, 4) else ""
+                        r3_qty_val = self.cttt_table.item(t_row, 5).text() if self.cttt_table.item(t_row, 5) else ""
+                        comp_plm_val = self.cttt_table.item(t_row, 10).text() if self.cttt_table.item(t_row, 10) else ""
+                        plm_rev_val = self.cttt_table.item(t_row, 11).text() if self.cttt_table.item(t_row, 11) else ""
+                        comp_r3_val = self.cttt_table.item(t_row, 12).text() if self.cttt_table.item(t_row, 12) else ""
+                        r3_rev_val = self.cttt_table.item(t_row, 13).text() if self.cttt_table.item(t_row, 13) else ""
+                        comp_rev_val = self.cttt_table.item(t_row, 14).text() if self.cttt_table.item(t_row, 14) else ""
 
-                ws_cttt.cell(row=idx, column=1, value=r_data["SUB"])
-                ws_cttt.cell(row=idx, column=2, value=r_data["TRANG CTTT"])
-                ws_cttt.cell(row=idx, column=3, value=r_data["MÃ LINH KIỆN"])
-                ws_cttt.cell(row=idx, column=4, value=r_data["TÊN LINH KIỆN"])
-                ws_cttt.cell(row=idx, column=5, value=r_data["SỐ LƯỢNG"])
-                ws_cttt.cell(row=idx, column=6, value=r_data["PHỤ TRÁCH"])
-                ws_cttt.cell(row=idx, column=7, value=plm_qty_val)
-                ws_cttt.cell(row=idx, column=8, value=comp_plm_val)
-                ws_cttt.cell(row=idx, column=9, value=plm_rev_val)
-                ws_cttt.cell(row=idx, column=10, value=r3_qty_val)
-                ws_cttt.cell(row=idx, column=11, value=comp_r3_val)
-                ws_cttt.cell(row=idx, column=12, value=r3_rev_val)
-                ws_cttt.cell(row=idx, column=13, value=comp_rev_val)
-                ws_cttt.cell(row=idx, column=14, value=r_data["Check"])
-                ws_cttt.cell(row=idx, column=15, value=r_data["Giải thích"])
+                        ws_cttt.cell(row=idx, column=1, value=r_data["SUB"])
+                        ws_cttt.cell(row=idx, column=2, value=r_data["TRANG CTTT"])
+                        ws_cttt.cell(row=idx, column=3, value=r_data["MÃ LINH KIỆN"])
+                        ws_cttt.cell(row=idx, column=4, value=r_data["TÊN LINH KIỆN"])
+                        ws_cttt.cell(row=idx, column=5, value=r_data["SỐ LƯỢNG"])
+                        ws_cttt.cell(row=idx, column=6, value=r_data["PHỤ TRÁCH"])
+                        ws_cttt.cell(row=idx, column=7, value=plm_qty_val)
+                        ws_cttt.cell(row=idx, column=8, value=comp_plm_val)
+                        ws_cttt.cell(row=idx, column=9, value=plm_rev_val)
+                        ws_cttt.cell(row=idx, column=10, value=r3_qty_val)
+                        ws_cttt.cell(row=idx, column=11, value=comp_r3_val)
+                        ws_cttt.cell(row=idx, column=12, value=r3_rev_val)
+                        ws_cttt.cell(row=idx, column=13, value=comp_rev_val)
+                        ws_cttt.cell(row=idx, column=14, value=r_data["Check"])
+                        ws_cttt.cell(row=idx, column=15, value=r_data["Giải thích"])
 
-            # 2. Update / Create Sheet MSI
-            if "MSI" in wb.sheetnames:
-                ws_msi = wb["MSI"]
-            else:
-                ws_msi = wb.create_sheet(title="MSI")
-                ws_msi.append([
-                    "Mã LK Barcode", "Mã UNIT/linh kiện bản mạch", "Tên UNIT", "3 ký tự MSI",
-                    "SEVICE", "ABS", "Trang CTTT", "Điện áp", "Loại Label", "Tên phụ trách",
-                    "Kết quả so sánh", "Ghi chú",
-                ])
+                    # 2. Update / Create Sheet MSI (clear stale trailing rows on resubmit)
+                    if "MSI" in wb.sheetnames:
+                        ws_msi = wb["MSI"]
+                    else:
+                        ws_msi = wb.create_sheet(title="MSI")
+                        ws_msi.append([
+                            "Mã LK Barcode", "Mã UNIT/linh kiện bản mạch", "Tên UNIT", "3 ký tự MSI",
+                            "SEVICE", "ABS", "Trang CTTT", "Điện áp", "Loại Label", "Tên phụ trách",
+                            "Kết quả so sánh", "Ghi chú",
+                        ])
 
-            for r in range(self.msi_table.rowCount()):
-                for c in range(12):
-                    item = self.msi_table.item(r, c)
-                    val = item.text() if item else ""
-                    ws_msi.cell(row=r + 2, column=c + 1, value=val)
+                    msi_row_count = self.msi_table.rowCount()
+                    max_msi_r = max(ws_msi.max_row or 1, msi_row_count + 1)
+                    for r_idx in range(2, max_msi_r + 1):
+                        for c_idx in range(1, 13):
+                            _clear_cell_safe(ws_msi.cell(row=r_idx, column=c_idx))
 
-            # 3. Update / Create Sheet Label_7980_7990
-            if "Label_7980_7990" in wb.sheetnames:
-                ws_lbl = wb["Label_7980_7990"]
-            else:
-                ws_lbl = wb.create_sheet(title="Label_7980_7990")
-                ws_lbl.append([
-                    "Công đoạn quản lý", "Trang chỉ thị thao tác", "Mã label quản lý 7980",
-                    "Tên label quản lý 7980", "Số lượng", "Tên người phụ trách",
-                    "Công đoạn quản lý", "Trang chỉ thị thao tác", "Mã label quản lý 7990",
-                    "Tên label quản lý 7990", "Số lượng", "Tên người phụ trách",
-                ])
+                    for r in range(msi_row_count):
+                        for c in range(12):
+                            item = self.msi_table.item(r, c)
+                            val = item.text() if item else ""
+                            ws_msi.cell(row=r + 2, column=c + 1, value=val)
 
-            if self.label_table.rowCount() > 0:
-                for r in range(self.label_table.rowCount()):
-                    for c in range(12):
-                        item = self.label_table.item(r, c)
-                        val = item.text() if item else ""
-                        ws_lbl.cell(row=r + 2, column=c + 1, value=val)
-            else:
-                ws_lbl.cell(row=2, column=1, value="7980")
-                ws_lbl.cell(row=2, column=2, value="01")
-                ws_lbl.cell(row=2, column=3, value=self.label_code_edit.text().strip())
-                ws_lbl.cell(row=2, column=4, value=self.label_spec_combo.currentText().strip())
-                ws_lbl.cell(row=2, column=5, value=1)
-                ws_lbl.cell(row=2, column=6, value=author)
+                    # 3. Update / Create Sheet Label_7980_7990 (clear stale trailing rows on resubmit)
+                    if "Label_7980_7990" in wb.sheetnames:
+                        ws_lbl = wb["Label_7980_7990"]
+                    else:
+                        ws_lbl = wb.create_sheet(title="Label_7980_7990")
+                        ws_lbl.append([
+                            "Công đoạn quản lý", "Trang chỉ thị thao tác", "Mã label quản lý 7980",
+                            "Tên label quản lý 7980", "Số lượng", "Tên người phụ trách",
+                            "Công đoạn quản lý", "Trang chỉ thị thao tác", "Mã label quản lý 7990",
+                            "Tên label quản lý 7990", "Số lượng", "Tên người phụ trách",
+                        ])
 
-            wb.save(target_file)
+                    lbl_row_count = self.label_table.rowCount()
+                    max_lbl_r = max(ws_lbl.max_row or 1, (lbl_row_count if lbl_row_count > 0 else 1) + 1)
+                    for r_idx in range(2, max_lbl_r + 1):
+                        for c_idx in range(1, 13):
+                            _clear_cell_safe(ws_lbl.cell(row=r_idx, column=c_idx))
+
+                    if lbl_row_count > 0:
+                        for r in range(lbl_row_count):
+                            for c in range(12):
+                                item = self.label_table.item(r, c)
+                                val = item.text() if item else ""
+                                ws_lbl.cell(row=r + 2, column=c + 1, value=val)
+                    else:
+                        ws_lbl.cell(row=2, column=1, value="7980")
+                        ws_lbl.cell(row=2, column=2, value="01")
+                        ws_lbl.cell(row=2, column=3, value=self.label_code_edit.text().strip())
+                        ws_lbl.cell(row=2, column=4, value=self.label_spec_combo.currentText().strip())
+                        ws_lbl.cell(row=2, column=5, value=1)
+                        ws_lbl.cell(row=2, column=6, value=author)
+
+                    wb.save(tmp_file)
+                finally:
+                    wb.close()
+
+                if is_xlsm:
+                    ensure_valid_xlsm_file(tmp_file)
+                tmp_file.replace(target_file)
+            finally:
+                if tmp_file.exists():
+                    try:
+                        tmp_file.unlink()
+                    except OSError:
+                        pass
             logger.info("Đã đóng dấu phê duyệt Q2='OK' thành công vào file: %s", target_file.name)
 
             self.is_submitted_ok = True
@@ -2184,14 +2293,35 @@ class MemberWorkspaceView(QWidget):
             try:
                 import openpyxl
                 from openpyxl.styles import Font, PatternFill
-                wb = openpyxl.load_workbook(self.current_assignment_file)
-                if "CTTT" in wb.sheetnames:
-                    ws_cttt = wb["CTTT"]
-                    ws_cttt["Q2"].value = None
-                    ws_cttt["Q2"].fill = PatternFill(fill_type=None)
-                    ws_cttt["Q2"].font = Font(name="Calibri", size=11)
-                    wb.save(self.current_assignment_file)
-                    logger.info("Đã mở khóa file và xóa dấu cờ Q2 trong file: %s", self.current_assignment_file.name)
+                from src.reporting.excel_generator import ensure_valid_xlsm_file
+
+                target_file = self.current_assignment_file
+                is_xlsm = target_file.suffix.lower() == ".xlsm"
+                tmp_file = target_file.with_name(f".~{target_file.stem}_{os.getpid()}.tmp{target_file.suffix}")
+                saved = False
+                wb = openpyxl.load_workbook(target_file, keep_vba=is_xlsm)
+                try:
+                    try:
+                        if "CTTT" in wb.sheetnames:
+                            ws_cttt = wb["CTTT"]
+                            ws_cttt["Q2"].value = None
+                            ws_cttt["Q2"].fill = PatternFill(fill_type=None)
+                            ws_cttt["Q2"].font = Font(name="Calibri", size=11)
+                            wb.save(tmp_file)
+                            saved = True
+                    finally:
+                        wb.close()
+                    if saved:
+                        if is_xlsm:
+                            ensure_valid_xlsm_file(tmp_file)
+                        tmp_file.replace(target_file)
+                        logger.info("Đã mở khóa file và xóa dấu cờ Q2 trong file: %s", target_file.name)
+                finally:
+                    if tmp_file.exists():
+                        try:
+                            tmp_file.unlink()
+                        except OSError:
+                            pass
             except Exception as exc:
                 logger.warning("Could not clear Q2 in file: %s", exc)
 

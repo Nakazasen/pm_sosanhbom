@@ -4,13 +4,17 @@ from __future__ import annotations
 
 import datetime
 import logging
+import os
 from pathlib import Path
+import shutil
+import time
 from typing import Any, List, Optional
 
 from PyQt6.QtCore import QDate, QObject, Qt, QThread, pyqtSignal
 from PyQt6.QtGui import QColor, QFont, QIcon
 from PyQt6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QCheckBox,
     QComboBox,
     QDateEdit,
@@ -32,6 +36,13 @@ from PyQt6.QtWidgets import (
 )
 
 from src.core.member_database import MemberDatabaseManager, get_member_database_manager
+from src.core.path_utils import (
+    get_app_base_dir,
+    is_unc_path,
+    resolve_accessible_unc_path,
+    safe_dialog_start_dir,
+    safe_is_file,
+)
 from src.gui.styles import (
     apply_smart_dialog_geometry,
     auto_fit_table_columns,
@@ -47,11 +58,11 @@ from src.ui.i18n import get_i18n, sanitize_error_for_user, t
 logger = logging.getLogger(__name__)
 
 DEFAULT_BOM_STORAGE_ROOT = (
-    r"\\fstvn01\Data\10_Production Engineering Department(製造技術部)\02.製造技術課\PE Dept"
+    r"\\fstvn01.kdtvn.local\Data\10_Production Engineering Department(製造技術部)\02.製造技術課\PE Dept"
     r"\4A. QUAN LY BOM-TDTK-BOM管理-設計変更\SO SANH PLM-CTTT-R3"
 )
 DEFAULT_MEMBER_TEMPLATE = (
-    r"\\fstvn01\Data\00_KDTVN Common(KDTVN共通)\⑤Production Engineering(製造技術)"
+    r"\\fstvn01.kdtvn.local\Data\00_KDTVN Common(KDTVN共通)\⑤Production Engineering(製造技術)"
     r"\Hang muc can luu\Vinh\Pm_sosanhBOM\formnguoidung.xlsm"
 )
 
@@ -82,6 +93,92 @@ class PCDSharePointDownloadWorker(QThread):
             self.error.emit(str(exc))
 
 
+_ORPHAN_PCD_WORKERS: list[PCDFolderCreateWorker] = []
+
+
+class PCDFolderCreateWorker(QThread):
+    """Background worker that creates PCD project folders and copies missing engineer .xlsm files."""
+
+    progress = pyqtSignal(int, int)
+    completed = pyqtSignal(list, list)  # (created_folders: list[Path], errors: list[tuple[Path, Exception]])
+
+    def __init__(
+        self,
+        jobs: list[dict[str, Any]],
+        template_path: Path,
+        parent: Optional[QObject] = None,
+    ) -> None:
+        super().__init__(parent)
+        self._jobs = jobs
+        self._template_path = template_path
+
+    def run(self) -> None:
+        from src.reporting.excel_generator import ensure_valid_xlsm_file
+
+        resolved_tpl: Optional[Path] = None
+        if is_unc_path(self._template_path):
+            acc = resolve_accessible_unc_path(self._template_path, timeout=0.5)
+            if acc and safe_is_file(acc):
+                resolved_tpl = Path(acc)
+        elif safe_is_file(self._template_path):
+            resolved_tpl = self._template_path
+        else:
+            logger.warning("Default member template not found at %s", self._template_path)
+
+        created_folders: list[Path] = []
+        errors: list[tuple[Path, Exception]] = []
+        total = len(self._jobs)
+
+        for idx, job in enumerate(self._jobs, start=1):
+            if self.isInterruptionRequested():
+                break
+            target_folder: Path = job["target_folder"]
+            engineers: list[str] = job["engineers"]
+            a1_text: str = job["a1_text"]
+            f1_texts: dict[str, str] = job["f1_texts"]
+            try:
+                target_folder.mkdir(parents=True, exist_ok=True)
+                created_folders.append(target_folder)
+
+                for eng_name in engineers:
+                    if self.isInterruptionRequested():
+                        break
+                    dest_file = target_folder / f"{eng_name}.xlsm"
+                    # Never overwrite an existing engineer package (preserve member CTTT work)
+                    if dest_file.exists():
+                        continue
+                    tmp_file = target_folder / f".~{eng_name}_{os.getpid()}.tmp.xlsm"
+                    try:
+                        if resolved_tpl is not None:
+                            shutil.copy2(str(resolved_tpl), str(tmp_file))
+                        else:
+                            import openpyxl
+
+                            wb = openpyxl.Workbook()
+                            try:
+                                ws = wb.active
+                                ws.title = "CTTT"
+                                ws["A1"] = a1_text
+                                ws["F1"] = f1_texts.get(eng_name, eng_name)
+                                wb.save(str(tmp_file))
+                            finally:
+                                wb.close()
+                        ensure_valid_xlsm_file(tmp_file)
+                        tmp_file.replace(dest_file)
+                    finally:
+                        if tmp_file.exists():
+                            try:
+                                tmp_file.unlink()
+                            except OSError:
+                                pass
+            except Exception as exc:
+                logger.error("Error creating folder %s: %s", target_folder, exc)
+                errors.append((target_folder, exc))
+            self.progress.emit(idx, total)
+
+        self.completed.emit(created_folders, errors)
+
+
 class PCDPlanScanDialog(QDialog):
     """Dialog to scan monthly PCD production plan, map machine types, and auto-setup project folders."""
 
@@ -99,7 +196,14 @@ class PCDPlanScanDialog(QDialog):
         self.plan_service = plan_service or PCDPlanService()
         self.dict_service = dict_service or get_machine_dict_service()
         self.mailer = mailer or OutlookMailer()
-        self.db_manager = db_manager or get_member_database_manager(base_dir=getattr(parent, "base_dir", None))
+        app_base = getattr(parent, "app_install_dir", None)
+        if app_base is None:
+            cand_base = getattr(parent, "base_dir", None)
+            app_base = cand_base if (cand_base and not is_unc_path(cand_base)) else get_app_base_dir()
+        self.db_manager = db_manager or get_member_database_manager(base_dir=app_base)
+        self._create_worker: Optional[PCDFolderCreateWorker] = None
+        self._pending_exec_meta: dict[str, Any] = {}
+        self._has_wait_cursor: bool = False
 
         self.setWindowTitle(t("pcd_plan.title"))
         self._scanned_items: list[PCDPlanItem] = []
@@ -122,6 +226,53 @@ class PCDPlanScanDialog(QDialog):
         """Ensure dialog is cleanly clamped within available geometry before display."""
         super().showEvent(event)
         ensure_window_fits_screen(self, margin_bottom=20)
+
+    def _restore_wait_cursor(self) -> None:
+        if getattr(self, "_has_wait_cursor", False):
+            self._has_wait_cursor = False
+            if QApplication.overrideCursor() is not None:
+                QApplication.restoreOverrideCursor()
+
+    def _cleanup_resources(self) -> None:
+        self._restore_wait_cursor()
+        try:
+            get_i18n().unsubscribe(self.retranslate_ui)
+        except Exception:
+            pass
+        worker = getattr(self, "_create_worker", None)
+        if worker is not None:
+            self._create_worker = None
+            try:
+                worker.progress.disconnect(self._on_folder_create_progress)
+            except Exception:
+                pass
+            try:
+                worker.completed.disconnect(self._on_folder_create_finished)
+            except Exception:
+                pass
+            try:
+                if worker.isRunning():
+                    worker.requestInterruption()
+                    worker.wait(1000)
+                if worker.isRunning():
+                    # Detach from dialog so deleteLater() cannot destroy an active QThread.
+                    worker.setParent(None)
+                    _ORPHAN_PCD_WORKERS.append(worker)
+                    worker.finished.connect(
+                        lambda w=worker: _ORPHAN_PCD_WORKERS.remove(w)
+                        if w in _ORPHAN_PCD_WORKERS
+                        else None
+                    )
+            except Exception:
+                pass
+
+    def done(self, result: int) -> None:
+        self._cleanup_resources()
+        super().done(result)
+
+    def closeEvent(self, event: Any) -> None:
+        self._cleanup_resources()
+        super().closeEvent(event)
 
     def _init_ui(self) -> None:
         layout = QVBoxLayout(self)
@@ -311,6 +462,12 @@ class PCDPlanScanDialog(QDialog):
         h_action.addWidget(self.btn_close)
         bot_layout.addLayout(h_action)
 
+        self.exec_progress = QProgressBar(self)
+        self.exec_progress.setMaximumHeight(14)
+        self.exec_progress.setTextVisible(True)
+        self.exec_progress.hide()
+        bot_layout.addWidget(self.exec_progress)
+
         layout.addWidget(self.bot_group)
 
     def retranslate_ui(self, _lang: str | None = None) -> None:
@@ -387,7 +544,7 @@ class PCDPlanScanDialog(QDialog):
             self.lbl_file_type.setStyleSheet("color: #D32F2F;")
 
     def _browse_plan_file(self) -> None:
-        start_dir = str(self.plan_service.base_dir) if self.plan_service.base_dir.exists() else ""
+        start_dir = safe_dialog_start_dir(self.plan_service.base_dir)
         path, _ = QFileDialog.getOpenFileName(
             self,
             t("pcd_plan.file_dialog_title"),
@@ -714,7 +871,10 @@ class PCDPlanScanDialog(QDialog):
         btn_box.addWidget(btn_save)
         btn_box.addWidget(btn_cancel)
         d_layout.addLayout(btn_box)
-        dlg.exec()
+        try:
+            dlg.exec()
+        finally:
+            dlg.deleteLater()
 
     def _on_execute_clicked(self) -> None:
         """Execute folder creation and member package distribution for selected items."""
@@ -730,14 +890,16 @@ class PCDPlanScanDialog(QDialog):
             QMessageBox.warning(self, t("msg.error.not_selected_title"), t("pcd_plan.msg_select_at_least_one"))
             return
 
-        # Prepare template
-        template_path = Path(DEFAULT_MEMBER_TEMPLATE)
-        if not template_path.exists():
-            logger.warning("Default member template not found at %s", template_path)
+        if self._create_worker is not None and self._create_worker.isRunning():
+            return
 
-        created_folders: list[Path] = []
+        # Prepare jobs on UI thread (prompt confirmations & read DB/i18n safely before entering worker thread)
+        template_path = Path(DEFAULT_MEMBER_TEMPLATE)
+        jobs: list[dict[str, Any]] = []
+        pre_errors: list[tuple[Path, Exception]] = []
         skipped_count = 0
         now_str = datetime.datetime.now().strftime("%d/%m")
+        selected_email_rows: list[tuple[str, str, Path]] = []
 
         for r in selected_indices:
             mat_item = self.table.item(r, 1)
@@ -752,10 +914,23 @@ class PCDPlanScanDialog(QDialog):
             if not folder_str:
                 continue
 
-            target_folder = Path(folder_str)
+            if is_unc_path(folder_str):
+                resolved_folder = resolve_accessible_unc_path(folder_str, timeout=0.5)
+                if not resolved_folder:
+                    # Never fall through to raw Path.exists()/mkdir() on an unreachable/incomplete UNC path.
+                    pre_errors.append((Path(folder_str), OSError(f"UNC path unreachable: {folder_str}")))
+                    continue
+                target_folder = Path(resolved_folder)
+            else:
+                target_folder = Path(folder_str)
 
             # Check if directory already exists
-            if target_folder.exists():
+            exists_now = False
+            try:
+                exists_now = target_folder.exists()
+            except OSError:
+                exists_now = False
+            if exists_now:
                 reply = QMessageBox.question(
                     self,
                     t("msg.confirm.folder_exists_title"),
@@ -767,46 +942,106 @@ class PCDPlanScanDialog(QDialog):
                     skipped_count += 1
                     continue
 
+            matched_members = self.db_manager.get_members_for_machine(model_name)
+            if matched_members:
+                engineers = [m.account_id for m in matched_members]
+            else:
+                active_members = self.db_manager.get_members(active_only=True)
+                engineers = [m.account_id for m in active_members[:4]] if active_members else [
+                    "Toan_mecha",
+                    "Hung_mecha1",
+                    "Huong_mecha2",
+                    "Dien_electrical",
+                ]
+
+            jobs.append({
+                "mat_code": mat_code,
+                "model_name": model_name,
+                "phase": phase,
+                "target_folder": target_folder,
+                "engineers": engineers,
+                "a1_text": t("pcd_plan.excel_machine_code", code=mat_code),
+                "f1_texts": {eng: t("pcd_plan.excel_in_charge", name=eng) for eng in engineers},
+            })
+            selected_email_rows.append((model_name, phase, target_folder))
+
+        self._pending_exec_meta = {
+            "skipped_count": skipped_count,
+            "now_str": now_str,
+            "email_rows": selected_email_rows,
+            "pre_errors": pre_errors,
+            "done": False,
+        }
+
+        if not jobs:
+            self._on_folder_create_finished([], [])
+            return
+
+        self.btn_execute.setEnabled(False)
+        self.btn_close.setEnabled(False)
+        self.exec_progress.setRange(0, len(jobs))
+        self.exec_progress.setValue(0)
+        self.exec_progress.show()
+        if not self._has_wait_cursor:
+            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+            self._has_wait_cursor = True
+
+        worker = PCDFolderCreateWorker(jobs=jobs, template_path=template_path, parent=self)
+        self._create_worker = worker
+        worker.progress.connect(self._on_folder_create_progress)
+        worker.completed.connect(self._on_folder_create_finished)
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
+
+        # Keep headless pytest callers deterministic while still exercising the real QThread worker
+        if os.environ.get("PYTEST_CURRENT_TEST"):
+            app = QApplication.instance()
+            deadline = time.monotonic() + 30.0
+            while not self._pending_exec_meta.get("done") and time.monotonic() < deadline:
+                if app is not None:
+                    app.processEvents()
+                try:
+                    if worker.isRunning():
+                        worker.wait(20)
+                except RuntimeError:
+                    break
+            if app is not None:
+                app.processEvents()
+
+    def _on_folder_create_progress(self, current: int, total: int) -> None:
+        self.exec_progress.setRange(0, max(1, total))
+        self.exec_progress.setValue(current)
+
+    def _on_folder_create_finished(
+        self,
+        created_folders: list[Path],
+        errors: list[tuple[Path, Exception]],
+    ) -> None:
+        meta = self._pending_exec_meta
+        meta["done"] = True
+        self._restore_wait_cursor()
+        self.exec_progress.hide()
+        self.btn_execute.setEnabled(True)
+        self.btn_close.setEnabled(True)
+        if self._create_worker is not None:
             try:
-                target_folder.mkdir(parents=True, exist_ok=True)
-                created_folders.append(target_folder)
+                if self._create_worker.isRunning():
+                    self._create_worker.wait(2000)
+            except RuntimeError:
+                pass
+            self._create_worker = None
 
-                # Generate member packages from template based on assigned machine models
-                matched_members = self.db_manager.get_members_for_machine(model_name)
-                if matched_members:
-                    engineers = [m.account_id for m in matched_members]
-                else:
-                    # Fallback to active members in database if none specifically matched, or default sample
-                    active_members = self.db_manager.get_members(active_only=True)
-                    engineers = [m.account_id for m in active_members[:4]] if active_members else [
-                        "Toan_mecha",
-                        "Hung_mecha1",
-                        "Huong_mecha2",
-                        "Dien_electrical",
-                    ]
-                for eng_name in engineers:
-                    dest_file = target_folder / f"{eng_name}.xlsm"
-                    if template_path.exists():
-                        import shutil
-                        shutil.copy2(str(template_path), str(dest_file))
-                    else:
-                        # Fallback empty workbook
-                        import openpyxl
-                        wb = openpyxl.Workbook()
-                        ws = wb.active
-                        ws.title = "CTTT"
-                        ws["A1"] = t("pcd_plan.excel_machine_code", code=mat_code)
-                        ws["F1"] = t("pcd_plan.excel_in_charge", name=eng_name)
-                        wb.save(str(dest_file))
-                        wb.close()
+        all_errors = list(meta.get("pre_errors") or []) + list(errors)
+        for target_folder, exc in all_errors:
+            QMessageBox.critical(
+                self,
+                t("msg.error.create_folder_title"),
+                t("msg.error.create_folder_body", path=target_folder, error=sanitize_error_for_user(exc)),
+            )
 
-            except Exception as e:
-                logger.error("Error creating folder %s: %s", target_folder, e)
-                QMessageBox.critical(
-                    self,
-                    t("msg.error.create_folder_title"),
-                    t("msg.error.create_folder_body", path=target_folder, error=sanitize_error_for_user(e)),
-                )
+        skipped_count = int(meta.get("skipped_count", 0))
+        now_str = str(meta.get("now_str") or datetime.datetime.now().strftime("%d/%m"))
+        email_rows: list[tuple[str, str, Path]] = list(meta.get("email_rows") or [])
 
         msg = t("pcd_plan.msg_created_folders", count=len(created_folders))
         if skipped_count > 0:
@@ -819,14 +1054,10 @@ class PCDPlanScanDialog(QDialog):
 
             from collections import defaultdict
             model_groups: dict[str, list[tuple[str, Path]]] = defaultdict(list)
-            for r in selected_indices:
-                model_item = self.table.item(r, 4)
-                mod_name = model_item.text().strip() if model_item else "Unknown_Model"
-                phase_combo = self.table.cellWidget(r, 5)
-                phase_str = phase_combo.currentText().strip() if isinstance(phase_combo, QComboBox) else "MP"
-                path_item = self.table.item(r, 6)
-                p = Path(path_item.text().strip()) if path_item else Path()
-                model_groups[mod_name].append((phase_str, p))
+            created_set = set(created_folders)
+            for mod_name, phase_str, p in email_rows:
+                if p in created_set:
+                    model_groups[mod_name].append((phase_str, p))
 
             from src.gui.leader_view import EmailPreviewDialog
             total_groups = len(model_groups)
@@ -849,7 +1080,10 @@ class PCDPlanScanDialog(QDialog):
                 dlg.setWindowTitle(
                     t("pcd_plan.email_preview_title", idx=idx, total=total_groups, model=mod_name, qty=qty)
                 )
-                dlg.exec()
+                try:
+                    dlg.exec()
+                finally:
+                    dlg.deleteLater()
 
         self.projects_created.emit(created_folders)
         self.accept()

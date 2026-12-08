@@ -30,7 +30,7 @@ import shutil
 import subprocess
 from typing import Any, Optional
 
-from PyQt6.QtCore import QObject, Qt, QThread, pyqtSignal, pyqtSlot
+from PyQt6.QtCore import QObject, Qt, QThread, QTimer, pyqtSignal, pyqtSlot
 from PyQt6.QtGui import QColor, QFont
 from PyQt6.QtWidgets import (
     QApplication,
@@ -54,6 +54,16 @@ from PyQt6.QtWidgets import (
 )
 
 from src.core.inheritance_engine import InheritanceEngine, InheritanceSummary
+from src.core.path_utils import (
+    get_app_base_dir,
+    is_incomplete_unc_path,
+    is_unc_path,
+    resolve_accessible_unc_path,
+    safe_dialog_start_dir,
+    safe_is_dir,
+    safe_is_file,
+)
+from src.gui.async_scan import GenerationalScanController, should_run_async
 from src.gui.styles import (
     apply_smart_dialog_geometry,
     ensure_window_fits_screen,
@@ -200,6 +210,11 @@ class BOMUpdateDialog(QDialog):
         self.current_plm_file: Optional[Path] = None
         self.current_r3_file: Optional[Path] = None
         self._worker: Optional[BOMUpdateWorker] = None
+        self._scan_ctrl = GenerationalScanController(self)
+        self._folder_debounce_timer = QTimer(self)
+        self._folder_debounce_timer.setSingleShot(True)
+        self._folder_debounce_timer.setInterval(450)
+        self._folder_debounce_timer.timeout.connect(self._on_folder_debounce_timeout)
 
         self._init_ui()
         self.theme_mgr.theme_changed.connect(self._apply_theme_styles)
@@ -216,12 +231,43 @@ class BOMUpdateDialog(QDialog):
         )
         get_i18n().subscribe(self.retranslate_ui)
 
-        if self.current_dir and self.current_dir.is_dir():
-            self.txt_folder.setText(str(self.current_dir))
-            self._scan_folder(self.current_dir)
-        elif self.current_bom_file and self.current_bom_file.is_file():
-            self.txt_folder.setText(str(self.current_bom_file.parent))
-            self._scan_folder(self.current_bom_file.parent)
+        init_folder: Optional[Path] = None
+        if self.current_dir and not is_incomplete_unc_path(self.current_dir):
+            resolved = resolve_accessible_unc_path(self.current_dir, timeout=0.3) if is_unc_path(self.current_dir) else str(self.current_dir)
+            if resolved and safe_is_dir(resolved):
+                init_folder = Path(resolved)
+        elif self.current_bom_file and not is_incomplete_unc_path(self.current_bom_file):
+            resolved_f = resolve_accessible_unc_path(self.current_bom_file, timeout=0.3) if is_unc_path(self.current_bom_file) else str(self.current_bom_file)
+            if resolved_f and safe_is_file(resolved_f):
+                init_folder = Path(resolved_f).parent
+
+        if init_folder is not None:
+            self.txt_folder.blockSignals(True)
+            self.txt_folder.setText(str(init_folder))
+            self.txt_folder.blockSignals(False)
+            self._scan_folder(init_folder, allow_pickup=False)
+
+    def _cleanup_resources(self) -> None:
+        if hasattr(self, "_folder_debounce_timer"):
+            self._folder_debounce_timer.stop()
+        if hasattr(self, "_scan_ctrl"):
+            self._scan_ctrl.dispose()
+        try:
+            self.theme_mgr.theme_changed.disconnect(self._apply_theme_styles)
+        except Exception:
+            pass
+        try:
+            get_i18n().unsubscribe(self.retranslate_ui)
+        except Exception:
+            pass
+
+    def done(self, result: int) -> None:
+        self._cleanup_resources()
+        super().done(result)
+
+    def closeEvent(self, event: Any) -> None:
+        self._cleanup_resources()
+        super().closeEvent(event)
 
     def showEvent(self, event: Any) -> None:
         """Ensure dialog is cleanly clamped within available geometry before display."""
@@ -263,6 +309,7 @@ class BOMUpdateDialog(QDialog):
         self.txt_folder = QLineEdit(self)
         self.txt_folder.setPlaceholderText(t("bom_update.folder_placeholder"))
         self.txt_folder.textChanged.connect(self._on_folder_text_changed)
+        self.txt_folder.editingFinished.connect(self._on_folder_editing_finished)
         h_folder.addWidget(self.txt_folder)
 
         self.btn_browse_folder = QPushButton(t("bom_update.btn_browse_folder"), self)
@@ -272,7 +319,7 @@ class BOMUpdateDialog(QDialog):
 
         self.btn_rescan = QPushButton(t("bom_update.btn_rescan"), self)
         self.btn_rescan.setIcon(self.theme_mgr.get_styled_icon("refresh"))
-        self.btn_rescan.clicked.connect(lambda: self._scan_folder(Path(self.txt_folder.text().strip())))
+        self.btn_rescan.clicked.connect(self._on_rescan_clicked)
         h_folder.addWidget(self.btn_rescan)
         src_layout.addLayout(h_folder)
 
@@ -598,10 +645,10 @@ class BOMUpdateDialog(QDialog):
         self._update_status_labels_styling()
 
     def _update_status_labels_styling(self) -> None:
-        """Apply theme-appropriate contrast colors to file detection status labels."""
+        """Apply theme-appropriate contrast colors to file detection status labels (cached, no SMB I/O)."""
         is_dark = self.theme_mgr.is_dark()
         # BOM status
-        if self.current_bom_file and self.current_bom_file.is_file():
+        if self.current_bom_file is not None:
             self.lbl_detected_bom.setStyleSheet(
                 "color: #4ADE80; font-weight: bold; font-size: 12px;" if is_dark else "color: #16A34A; font-weight: bold; font-size: 12px;"
             )
@@ -611,7 +658,7 @@ class BOMUpdateDialog(QDialog):
             )
 
         # PLM status
-        if self.current_plm_file and self.current_plm_file.is_file():
+        if self.current_plm_file is not None:
             self.lbl_detected_plm.setStyleSheet(
                 "color: #60A5FA; font-weight: bold; font-size: 12px;" if is_dark else "color: #2563EB; font-weight: bold; font-size: 12px;"
             )
@@ -621,7 +668,7 @@ class BOMUpdateDialog(QDialog):
             )
 
         # R3 status
-        if self.current_r3_file and self.current_r3_file.is_file():
+        if self.current_r3_file is not None:
             self.lbl_detected_r3.setStyleSheet(
                 "color: #FBBF24; font-weight: bold; font-size: 12px;" if is_dark else "color: #D97706; font-weight: bold; font-size: 12px;"
             )
@@ -635,21 +682,48 @@ class BOMUpdateDialog(QDialog):
     # =========================================================================
 
     def _browse_folder(self) -> None:
-        start_dir = self.txt_folder.text().strip() or str(Path.cwd())
+        start_dir = safe_dialog_start_dir(self.txt_folder.text().strip(), fallback=get_app_base_dir())
         selected = QFileDialog.getExistingDirectory(self, t("bom_update.browse_folder_title"), start_dir)
         if selected:
+            self._folder_debounce_timer.stop()
+            self.txt_folder.blockSignals(True)
             self.txt_folder.setText(selected)
-            self._scan_folder(Path(selected))
+            self.txt_folder.blockSignals(False)
+            self._scan_folder(Path(selected), allow_pickup=True)
 
     def _on_folder_text_changed(self, text: str) -> None:
+        """Debounce folder path edits; never run SMB I/O or file moves on individual keystrokes."""
         clean = text.strip().strip('"').strip("'")
-        p = Path(clean)
-        if p.is_dir():
-            self._scan_folder(p)
+        if not clean or is_incomplete_unc_path(clean):
+            self._folder_debounce_timer.stop()
+            self._scan_ctrl.cancel()
+            return
+        self._folder_debounce_timer.start()
+
+    def _on_folder_editing_finished(self) -> None:
+        self._folder_debounce_timer.stop()
+        self._trigger_text_folder_scan()
+
+    def _on_folder_debounce_timeout(self) -> None:
+        self._trigger_text_folder_scan()
+
+    def _trigger_text_folder_scan(self) -> None:
+        clean = self.txt_folder.text().strip().strip('"').strip("'")
+        if not clean or is_incomplete_unc_path(clean):
+            return
+        # Typing/pasting is strictly read-only: NEVER move/delete outer source files here.
+        self._scan_folder(Path(clean), allow_pickup=False)
+
+    def _on_rescan_clicked(self) -> None:
+        self._folder_debounce_timer.stop()
+        clean = self.txt_folder.text().strip().strip('"').strip("'")
+        if not clean or is_incomplete_unc_path(clean):
+            return
+        self._scan_folder(Path(clean), allow_pickup=True)
 
     def _auto_pickup_outer_files(self, folder: Path) -> None:
         """Automatically route outer PLM_* / R3_* files into their matching machine code folders (archiving superseded copies to capnhat/old/)."""
-        if not folder or not folder.is_dir():
+        if not folder or not safe_is_dir(folder):
             return
 
         from src.services.bom_workspace_router import BOMWorkspaceRouter
@@ -657,10 +731,19 @@ class BOMUpdateDialog(QDialog):
         router = BOMWorkspaceRouter(max_depth=3)
 
         # Case A: 'folder' is an outer parent directory containing machine code sub-folders
-        subdirs = [
-            d for d in folder.iterdir()
-            if d.is_dir() and d.name.lower() not in ("capnhat", "old", "plm", "r3", "cttt", "reports")
-        ]
+        skip_low = {
+            "capnhat", "old", "old_removed", "plm", "r3", "cttt", "reports",
+            "phutrach", "secondsource", "second_source", "data", ".git", "venv",
+        }
+        subdirs = []
+        try:
+            with os.scandir(folder) as it:
+                for entry in it:
+                    name_low = entry.name.lower()
+                    if entry.is_dir(follow_symlinks=False) and name_low not in skip_low and not name_low.startswith("backup_before_"):
+                        subdirs.append(Path(entry.path))
+        except OSError:
+            return
         if subdirs:
             router.sync_loose_files_in_directory(
                 source_dir=folder,
@@ -668,24 +751,29 @@ class BOMUpdateDialog(QDialog):
                 remove_outer_source=True,
             )
 
-        # Case B: 'folder' is a specific Machine Code folder (e.g. 1102YJ3NL0), check folder.parent
+        # Case B: 'folder' is a specific Machine Code folder (e.g. 1102YJ3NL0), check folder.parent.
+        # Strict exact machine-code matching only (NEVER strip 3-char prefix to avoid mixing 110... MP and T10... prototype BOMs).
         code_up = folder.name.strip().upper()
-        core_7 = code_up[3:] if len(code_up) >= 10 and code_up.startswith(("110", "T10")) else code_up
-        if len(code_up) >= 6 and folder.parent and folder.parent.is_dir():
+        if len(code_up) >= 6 and folder.parent and safe_is_dir(folder.parent):
             known_map = {code_up: folder}
             for search_d in (folder.parent, folder.parent / "PLM", folder.parent / "R3"):
-                if not search_d.is_dir():
+                if not safe_is_dir(search_d):
                     continue
-                outer_files = [
-                    f for f in search_d.iterdir()
-                    if f.is_file()
-                    and f.name.upper().startswith(("PLM", "R3"))
-                    and f.suffix.lower() in (".xlsx", ".xlsm", ".xls")
-                    and not f.name.startswith("~$")
-                ]
+                try:
+                    with os.scandir(search_d) as it:
+                        outer_files = [
+                            Path(entry.path)
+                            for entry in it
+                            if entry.is_file(follow_symlinks=False)
+                            and entry.name.upper().startswith(("PLM", "R3"))
+                            and Path(entry.name).suffix.lower() in (".xlsx", ".xlsm", ".xls")
+                            and not entry.name.startswith(("~$", ".~"))
+                        ]
+                except OSError:
+                    continue
                 for p in outer_files:
                     fname = p.name.upper()
-                    if code_up in fname or (len(core_7) >= 6 and core_7 in fname):
+                    if code_up in fname:
                         router.route_file(
                             source_file=p,
                             known_machine_dirs=known_map,
@@ -694,66 +782,106 @@ class BOMUpdateDialog(QDialog):
                             explicit_part_code=code_up,
                         )
 
-    def _scan_folder(self, folder: Path) -> None:
-        if not folder or not folder.is_dir():
-            return
+    def _scan_folder_worker(self, raw_folder: Path, allow_pickup: bool) -> dict[str, Any] | None:
+        """Pure filesystem scan worker (safe to run off the Qt UI thread)."""
         from src.services.bom_workspace_router import pick_latest_file
 
+        folder_str = str(raw_folder).strip().strip('"').strip("'")
+        if not folder_str or is_incomplete_unc_path(folder_str):
+            return None
+        if is_unc_path(folder_str):
+            resolved = resolve_accessible_unc_path(folder_str, timeout=0.4)
+            if not resolved:
+                return None
+            folder = Path(resolved)
+        else:
+            folder = Path(folder_str)
+
+        if not safe_is_dir(folder):
+            return None
+
+        if allow_pickup:
+            self._auto_pickup_outer_files(folder)
+
+        bom_candidates: list[Path] = []
+        plm_candidates: list[Path] = []
+        r3_candidates: list[Path] = []
+        try:
+            with os.scandir(folder) as it:
+                for entry in it:
+                    name = entry.name
+                    if name.startswith(("~$", ".~")) or not entry.is_file(follow_symlinks=False):
+                        continue
+                    up = name.upper()
+                    ext = Path(name).suffix.lower()
+                    if up.startswith("BOM") and ext in (".xlsx", ".xlsm"):
+                        bom_candidates.append(Path(entry.path))
+                    elif up.startswith("PLM") and ext in (".xlsx", ".xlsm", ".xls"):
+                        plm_candidates.append(Path(entry.path))
+                    elif up.startswith("R3") and ext in (".xlsx", ".xlsm", ".xls"):
+                        r3_candidates.append(Path(entry.path))
+        except OSError:
+            return None
+
+        def _pick_with_size(cands: list[Path]) -> tuple[Optional[Path], int]:
+            best = pick_latest_file(cands)
+            if best is None:
+                return None, 0
+            try:
+                return best, best.stat().st_size // 1024
+            except OSError:
+                return best, 0
+
+        bom_file, bom_kb = _pick_with_size(bom_candidates)
+        plm_file, plm_kb = _pick_with_size(plm_candidates)
+        r3_file, r3_kb = _pick_with_size(r3_candidates)
+        return {
+            "folder": folder,
+            "bom_file": bom_file,
+            "bom_kb": bom_kb,
+            "plm_file": plm_file,
+            "plm_kb": plm_kb,
+            "r3_file": r3_file,
+            "r3_kb": r3_kb,
+        }
+
+    def _apply_scan_result(self, payload: dict[str, Any] | None) -> None:
+        if payload is None:
+            return
+        folder: Path = payload["folder"]
         self.current_dir = folder
         self.txt_log.appendPlainText(t("bom_update.log.scanning_folder", path=folder))
-        self._auto_pickup_outer_files(folder)
 
-        # 1. Search for BOM file: BOM*.xlsx / xlsm (pick newest mtime)
-        bom_candidates = [
-            f for f in folder.iterdir()
-            if f.is_file() and f.name.upper().startswith("BOM") and f.suffix.lower() in (".xlsx", ".xlsm")
-            and not f.name.startswith("~$")
-        ]
-        latest_bom = pick_latest_file(bom_candidates)
-        if latest_bom is not None:
-            self.current_bom_file = latest_bom
-            size_kb = self.current_bom_file.stat().st_size // 1024
+        bom_file: Optional[Path] = payload["bom_file"]
+        if bom_file is not None:
+            self.current_bom_file = bom_file
             self.lbl_detected_bom.setText(
-                t("bom_update.status_file_found", name=self.current_bom_file.name, size_kb=size_kb)
+                t("bom_update.status_file_found", name=bom_file.name, size_kb=payload["bom_kb"])
             )
-            self.txt_log.appendPlainText(t("bom_update.log.found_bom", name=self.current_bom_file.name))
+            self.txt_log.appendPlainText(t("bom_update.log.found_bom", name=bom_file.name))
         else:
             self.current_bom_file = None
             self.lbl_detected_bom.setText(t("bom_update.status_bom_not_found"))
             self.txt_log.appendPlainText(t("bom_update.log.bom_not_found"))
 
-        # 2. Search for PLM file: PLM*.xlsx / xlsm / xls (pick newest mtime)
-        plm_candidates = [
-            f for f in folder.iterdir()
-            if f.is_file() and f.name.upper().startswith("PLM") and f.suffix.lower() in (".xlsx", ".xlsm", ".xls")
-            and not f.name.startswith("~$")
-        ]
-        latest_plm = pick_latest_file(plm_candidates)
-        if latest_plm is not None:
-            self.current_plm_file = latest_plm
-            size_kb = self.current_plm_file.stat().st_size // 1024
+        plm_file: Optional[Path] = payload["plm_file"]
+        if plm_file is not None:
+            self.current_plm_file = plm_file
             self.lbl_detected_plm.setText(
-                t("bom_update.status_file_found", name=self.current_plm_file.name, size_kb=size_kb)
+                t("bom_update.status_file_found", name=plm_file.name, size_kb=payload["plm_kb"])
             )
-            self.txt_log.appendPlainText(t("bom_update.log.found_plm", name=self.current_plm_file.name))
+            self.txt_log.appendPlainText(t("bom_update.log.found_plm", name=plm_file.name))
         else:
             self.current_plm_file = None
             self.lbl_detected_plm.setText(t("bom_update.status_plm_not_found"))
 
-        # 3. Search for R3 file: R3*.xlsx / xlsm / xls (pick newest mtime)
-        r3_candidates = [
-            f for f in folder.iterdir()
-            if f.is_file() and f.name.upper().startswith("R3") and f.suffix.lower() in (".xlsx", ".xlsm", ".xls")
-            and not f.name.startswith("~$")
-        ]
-        latest_r3 = pick_latest_file(r3_candidates)
-        if latest_r3 is not None:
-            self.current_r3_file = latest_r3
-            size_kb = self.current_r3_file.stat().st_size // 1024
+        r3_file: Optional[Path] = payload["r3_file"]
+        if r3_file is not None:
+            self.current_r3_file = r3_file
             self.lbl_detected_r3.setText(
-                t("bom_update.status_file_found", name=self.current_r3_file.name, size_kb=size_kb)
+                t("bom_update.status_file_found", name=r3_file.name, size_kb=payload["r3_kb"])
             )
-            self.txt_log.appendPlainText(t("bom_update.log.found_r3", name=self.current_r3_file.name))
+            self.txt_log.appendPlainText(t("bom_update.log.found_r3", name=r3_file.name))
         else:
             self.current_r3_file = None
             self.lbl_detected_r3.setText(t("bom_update.status_r3_not_found"))
@@ -761,8 +889,33 @@ class BOMUpdateDialog(QDialog):
         self._update_status_labels_styling()
         self._update_button_states()
 
+    def _scan_folder(
+        self,
+        folder: Path | None,
+        *,
+        allow_pickup: bool = False,
+        async_scan: bool | None = None,
+    ) -> None:
+        if folder is None:
+            return
+        folder_str = str(folder).strip().strip('"').strip("'")
+        if not folder_str or is_incomplete_unc_path(folder_str):
+            return
+
+        target = Path(folder_str)
+        if should_run_async(async_scan):
+            self._scan_ctrl.submit(
+                lambda f=target, p=allow_pickup: self._scan_folder_worker(f, p),
+                on_result=self._apply_scan_result,
+            )
+            return
+
+        self._scan_ctrl.next_generation()
+        payload = self._scan_folder_worker(target, allow_pickup)
+        self._apply_scan_result(payload)
+
     def _pick_custom_bom(self) -> None:
-        start = str(self.current_dir) if self.current_dir else str(Path.cwd())
+        start = safe_dialog_start_dir(self.current_dir, fallback=get_app_base_dir())
         f, _ = QFileDialog.getOpenFileName(
             self,
             t("bom_update.pick_bom_title"),
@@ -775,13 +928,15 @@ class BOMUpdateDialog(QDialog):
             self.lbl_detected_bom.setText(f"✓ {p.name}")
             if not self.current_dir:
                 self.current_dir = p.parent
+                self.txt_folder.blockSignals(True)
                 self.txt_folder.setText(str(p.parent))
+                self.txt_folder.blockSignals(False)
             self.txt_log.appendPlainText(t("bom_update.log.picked_bom", name=self.current_bom_file.name))
             self._update_status_labels_styling()
             self._update_button_states()
 
     def _pick_custom_plm(self) -> None:
-        start = str(self.current_dir) if self.current_dir else str(Path.cwd())
+        start = safe_dialog_start_dir(self.current_dir, fallback=get_app_base_dir())
         f, _ = QFileDialog.getOpenFileName(
             self,
             t("bom_update.pick_plm_title"),
@@ -797,7 +952,7 @@ class BOMUpdateDialog(QDialog):
             self._update_button_states()
 
     def _pick_custom_r3(self) -> None:
-        start = str(self.current_dir) if self.current_dir else str(Path.cwd())
+        start = safe_dialog_start_dir(self.current_dir, fallback=get_app_base_dir())
         f, _ = QFileDialog.getOpenFileName(
             self,
             t("bom_update.pick_r3_title"),
@@ -813,9 +968,9 @@ class BOMUpdateDialog(QDialog):
             self._update_button_states()
 
     def _update_button_states(self) -> None:
-        has_bom = self.current_bom_file is not None and self.current_bom_file.is_file()
-        has_plm = self.current_plm_file is not None and self.current_plm_file.is_file()
-        has_r3 = self.current_r3_file is not None and self.current_r3_file.is_file()
+        has_bom = self.current_bom_file is not None
+        has_plm = self.current_plm_file is not None
+        has_r3 = self.current_r3_file is not None
 
         plm_enabled = has_bom and has_plm
         r3_enabled = has_bom and has_r3

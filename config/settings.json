@@ -4,29 +4,5 @@
     "shared_db_path": "\\\\fstvn01\\Data\\00_KDTVN Common(KDTVN共通)\\⑤Production Engineering(製造技術)\\Hang muc can luu\\Vinh\\Pm_sosanhBOM\\ssbom_master.db",
     "update_dir": "\\\\fstvn01\\Data\\00_KDTVN Common(KDTVN共通)\\⑤Production Engineering(製造技術)\\Hang muc can luu\\Vinh\\Pm_sosanhBOM\\release_update"
   },
-  "project_configs": {
-    "VIRGO2": {
-      "stage": "MP (ma1 - tiền tố 110)",
-      "machines": [
-        {
-          "code": "T10C4B2US0",
-          "model_name": "VIRGO2",
-          "is_excluded": false,
-          "note": ""
-        }
-      ]
-    },
-    "Libra235ppm": {
-      "stage": "DMT (maT - tiền tố T10)",
-      "machines": [
-        {
-          "code": "T100C3CNL0",
-          "model_name": "Libra235ppm",
-          "is_excluded": false,
-          "note": ""
-        }
-      ]
-    }
-  },
-  "last_selected_model": "Libra235ppm"
+  "project_configs": {}
 }

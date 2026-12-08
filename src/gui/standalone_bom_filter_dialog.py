@@ -54,7 +54,11 @@ from PyQt6.QtWidgets import (
 )
 
 from src.core.bom_filter_manager import BOMFilterManager, get_bom_filter_manager
-from src.core.model_pruner import ModelPruner, auto_detect_model_from_path
+from src.core.model_pruner import (
+    ModelPruner,
+    auto_detect_model_from_path,
+    should_skip_bom_discovery_path,
+)
 from src.gui.styles import (
     apply_smart_dialog_geometry,
     auto_fit_table_columns,
@@ -62,6 +66,7 @@ from src.gui.styles import (
     get_theme_manager,
     setup_interactive_table,
 )
+from src.core.path_utils import get_app_base_dir, safe_dialog_start_dir, safe_is_dir
 from src.ui.i18n import get_i18n, sanitize_error_for_user, t
 
 logger = logging.getLogger(__name__)
@@ -208,6 +213,7 @@ class StandaloneBOMFilterDialog(QDialog):
         self.initial_path = Path(initial_path) if initial_path else None
 
         self.detected_files: list[Path] = []
+        self._selected_file_paths: list[Path] = []
         self.worker: Optional[StandalonePruneWorker] = None
 
         self._init_ui()
@@ -643,26 +649,39 @@ class StandaloneBOMFilterDialog(QDialog):
         self.chk_recursive.setEnabled(is_folder)
         self.txt_source_path.clear()
         self.detected_files.clear()
+        self._selected_file_paths.clear()
         self._populate_table()
 
     def _on_browse(self) -> None:
         """Browse file or folder based on selected mode."""
         if self.rb_mode_folder.isChecked():
-            start_dir = self.txt_source_path.text().strip() or str(Path.cwd())
+            start_dir = safe_dialog_start_dir(
+                self.txt_source_path.text().strip(), fallback=get_app_base_dir()
+            )
             folder = QFileDialog.getExistingDirectory(self, t("standalone_filter.browse_folder_title"), start_dir)
             if folder:
                 self.txt_source_path.setText(folder)
                 self._scan_folder_files()
         else:
+            file_start_cand: Path | str = ""
+            if self._selected_file_paths:
+                file_start_cand = self._selected_file_paths[0].parent
+            else:
+                raw_txt = self.txt_source_path.text().strip()
+                first_tok = raw_txt.split(";", 1)[0].strip().strip('"').strip("'") if raw_txt else ""
+                if first_tok:
+                    first_p = Path(first_tok)
+                    file_start_cand = first_p.parent if first_p.suffix else first_p
             files, _ = QFileDialog.getOpenFileNames(
                 self,
                 t("standalone_filter.browse_files_title"),
-                str(Path.cwd()),
+                safe_dialog_start_dir(file_start_cand, fallback=get_app_base_dir()),
                 t("common.file_filter_excel"),
             )
             if files:
                 paths = [Path(f) for f in files]
-                self.txt_source_path.setText("; ".join(p.name for p in paths))
+                self._selected_file_paths = list(paths)
+                self.txt_source_path.setText("; ".join(str(p) for p in paths))
                 self._load_selected_files(paths)
 
     def _on_rescan(self) -> None:
@@ -673,8 +692,37 @@ class StandaloneBOMFilterDialog(QDialog):
         if self.rb_mode_folder.isChecked():
             self._scan_folder_files()
         else:
-            # If comma or semicolon separated
-            paths = [Path(p.strip()) for p in re.split(r"[;,]", p_str) if p.strip()]
+            # Resolve semicolon-separated full paths without breaking Windows paths
+            # containing commas (e.g. 'LEO, 2026\\PLM_110A.xlsx').
+            cached_by_name = {p.name.lower(): p for p in self._selected_file_paths}
+            stripped_whole = p_str.strip('"').strip("'")
+            if ";" in p_str:
+                raw_tokens = p_str.split(";")
+            elif Path(stripped_whole).is_file() or stripped_whole.lower() in cached_by_name:
+                raw_tokens = [stripped_whole]
+            elif "," in p_str:
+                comma_tokens = [tok.strip().strip('"').strip("'") for tok in p_str.split(",") if tok.strip()]
+                if len(comma_tokens) > 1 and all(
+                    Path(tok).is_file() or tok.lower() in cached_by_name for tok in comma_tokens
+                ):
+                    raw_tokens = comma_tokens
+                else:
+                    raw_tokens = [stripped_whole]
+            else:
+                raw_tokens = [stripped_whole]
+
+            paths: list[Path] = []
+            for raw_tok in raw_tokens:
+                tok = raw_tok.strip().strip('"').strip("'")
+                if not tok:
+                    continue
+                cand = Path(tok)
+                if cand.is_absolute() or cand.is_file():
+                    paths.append(cand)
+                elif tok.lower() in cached_by_name:
+                    paths.append(cached_by_name[tok.lower()])
+                else:
+                    paths.append(cand)
             self._load_selected_files(paths)
 
     def _scan_folder_files(self) -> None:
@@ -683,7 +731,7 @@ class StandaloneBOMFilterDialog(QDialog):
         if not dir_str:
             return
         d_p = Path(dir_str)
-        if not d_p.is_dir():
+        if not safe_is_dir(d_p):
             QMessageBox.warning(
                 self,
                 t("msg.error.invalid_path_title"),
@@ -698,21 +746,19 @@ class StandaloneBOMFilterDialog(QDialog):
         for f in iterator:
             if not f.is_file():
                 continue
-            if any(b in f.parts for b in ("backup_before_filter", "backupTC14full", ".bak", "old")):
+            if should_skip_bom_discovery_path(f, root_dir=d_p):
                 continue
-            if f.name.startswith("~$") or f.stem.endswith("_filtered"):
-                continue
-            if f.suffix.lower() in (".xlsx", ".xlsm", ".xltm"):
-                files.append(f)
+            files.append(f)
 
-        files.sort(key=lambda p: p.name.lower())
+        files.sort(key=lambda p: (p.name.lower(), str(p).lower()))
         self.detected_files = files
         self._populate_table()
 
     def _load_selected_files(self, paths: list[Path]) -> None:
         """Load an explicit list of files into table."""
-        valid_files = [p for p in paths if p.is_file() and not p.name.startswith("~$")]
-        self.detected_files = sorted(valid_files, key=lambda p: p.name.lower())
+        valid_files = [p for p in paths if p.is_file() and not p.name.startswith(("~$", ".~"))]
+        self.detected_files = sorted(valid_files, key=lambda p: (p.name.lower(), str(p).lower()))
+        self._selected_file_paths = list(self.detected_files)
         self._populate_table()
 
     def _resolve_model_for_file(self, file_path: Path) -> str:
@@ -959,4 +1005,15 @@ class StandaloneBOMFilterDialog(QDialog):
             else:
                 event.ignore()
                 return
+        self._unsubscribe_i18n()
         super().closeEvent(event)
+
+    def _unsubscribe_i18n(self) -> None:
+        try:
+            get_i18n().unsubscribe(self.retranslate_ui)
+        except Exception:
+            pass
+
+    def done(self, result: int) -> None:
+        self._unsubscribe_i18n()
+        super().done(result)

@@ -1,16 +1,11 @@
-"""Application Update Staging, Verification, Health-Check, and Activation Manager.
+"""Application Update Staging, Verification, Health-Check, Activation, and Async Pruning Manager.
 
-Strictly follows: huongdansetup_autoupdate.md
-- Fail-closed lifecycle:
-  1. Validate package & manifest
-  2. Extract safely into .staging/<version>
-  3. Verify all SHA-256 hashes against manifest
-  4. Promote staging to apps/<version>
-  5. Run isolated --health-check
-  6. Backup runtime databases to backups/before-<version>/
-  7. Atomically save current.json -> previous.json
-  8. Atomically activate new current.json
-- Rollback support: swap previous.json <-> current.json
+Strictly follows HASH_ONLY_LAN + TIER 3 Desktop Delta Auto-Update Rules:
+- Supports full .mpupdate and differential .mpdelta archives (delta_meta.json).
+- Uses NTFS hardlinks (os.link -> shutil.copy2 fallback) for unchanged base files.
+- Verifies manifest integrity (SHA-256 + size) strictly ONCE in .staging/<version> before
+  atomic promotion to apps/<version>; standalone activate_staged_update() defaults verify=True.
+- Defers heavy old version/backup/download pruning to background daemon thread after restart.
 """
 
 from __future__ import annotations
@@ -22,10 +17,11 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from src.services.update_delivery import is_version_greater, parse_version_tuple
 from src.services.update_security import (
@@ -33,6 +29,7 @@ from src.services.update_security import (
     UpdateSecurityError,
     compute_file_sha256,
     is_safe_relative_path,
+    link_or_copy_file,
     verify_manifest_integrity,
 )
 
@@ -45,13 +42,14 @@ class AppUpdateError(Exception):
 
 
 class AppUpdateManager:
-    """Manages the installation, staging, health-checking, activation, and rollback of updates."""
+    """Manages installation, delta staging, single-pass verification, health-checking, activation, and rollback."""
 
     def __init__(self, install_root: Path) -> None:
         self.install_root = Path(install_root).resolve()
         self.staging_dir = self.install_root / ".staging"
         self.apps_dir = self.install_root / "apps"
         self.backups_dir = self.install_root / "backups"
+        self.downloads_dir = self.install_root / ".updates" / "downloads"
         self.current_json_path = self.install_root / "current.json"
         self.previous_json_path = self.install_root / "previous.json"
         self.release_json_path = self.install_root / "release.json"
@@ -67,7 +65,6 @@ class AppUpdateManager:
             except Exception as exc:
                 logger.error("Failed to read current.json: %s", exc)
 
-        # Fallback to release.json if current.json not present
         if self.release_json_path.is_file():
             try:
                 with open(self.release_json_path, "r", encoding="utf-8") as fp:
@@ -87,38 +84,107 @@ class AppUpdateManager:
         """Get string representation of the currently active version."""
         return str(self.get_current_state().get("active_version", "1.0.0"))
 
+    def clean_staging_cache(self) -> None:
+        """Synchronously clean temporary .staging directories."""
+        if self.staging_dir.is_dir():
+            for child in list(self.staging_dir.iterdir()):
+                try:
+                    if child.is_dir():
+                        shutil.rmtree(child, ignore_errors=True)
+                    else:
+                        child.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
     def install_update_package(
         self,
         package_path: Path,
         allow_same_version: bool = False,
     ) -> Dict[str, Any]:
-        """Execute full fail-closed update lifecycle.
-        
-        Args:
-            package_path: Path to verified .mpupdate file.
-            allow_same_version: Only True in testing / re-installation scenarios.
-            
-        Returns:
-            Dictionary with update summary including activated version and manifest hash.
-        """
+        """Execute full fail-closed update lifecycle for .mpdelta or .mpupdate packages."""
         pkg = Path(package_path).resolve()
         if not pkg.is_file():
             raise FileNotFoundError(f"Update package not found: {pkg}")
 
         current_ver = self.get_active_version()
+        is_delta_pkg = False
+        delta_base_version = ""
+        delta_files_set: set[str] = set()
 
-        # Step 1: Open archive & read manifest.json
+        # Step 1: Open archive & validate manifest.json (+ delta_meta.json if delta)
         try:
             with zipfile.ZipFile(pkg, "r") as zf:
-                if "manifest.json" not in zf.namelist():
+                namelist = zf.namelist()
+                if "manifest.json" not in namelist:
                     raise AppUpdateError("Package is missing 'manifest.json' at root.")
                 with zf.open("manifest.json") as mf:
                     manifest_data = json.loads(mf.read().decode("utf-8"))
+
+                manifest_files = manifest_data.get("files", {})
+                if not isinstance(manifest_files, dict):
+                    raise AppUpdateError("Manifest 'files' field must be a dictionary.")
+
+                manifest_keys = [k.replace("\\", "/") for k in manifest_files.keys()]
+                manifest_keys_set = set(manifest_keys)
+
+                if "delta_meta.json" in namelist:
+                    is_delta_pkg = True
+                    with zf.open("delta_meta.json") as dmf:
+                        delta_meta = json.loads(dmf.read().decode("utf-8"))
+                    if not isinstance(delta_meta, dict) or delta_meta.get("package_type") != "delta":
+                        raise AppUpdateError("Invalid delta_meta.json in delta update package.")
+                    delta_base_version = str(delta_meta.get("base_version") or "").strip()
+                    raw_delta_files = delta_meta.get("delta_files")
+                    if not delta_base_version or not isinstance(raw_delta_files, list):
+                        raise AppUpdateError("Delta package missing valid 'base_version' or 'delta_files'.")
+                    for df in raw_delta_files:
+                        if not isinstance(df, str) or not is_safe_relative_path(df):
+                            raise AppUpdateError(f"Unsafe path in delta_files: '{df}'")
+                        norm_df = df.replace("\\", "/")
+                        if norm_df not in manifest_keys_set:
+                            raise AppUpdateError(
+                                f"Delta file '{norm_df}' is not declared in target manifest.json."
+                            )
+                        delta_files_set.add(norm_df)
+
+                    base_app_dir = self.apps_dir / delta_base_version
+                    if not (base_app_dir / "manifest.json").is_file():
+                        raise AppUpdateError(
+                            f"Delta base version '{delta_base_version}' is not installed at {base_app_dir}."
+                        )
+
+                    archive_non_dirs = [
+                        m.filename.replace("\\", "/")
+                        for m in zf.infolist()
+                        if not m.is_dir() and m.filename not in ("manifest.json", "delta_meta.json")
+                    ]
+                    archive_set = set(archive_non_dirs)
+                    for df in delta_files_set:
+                        if df not in archive_set:
+                            raise AppUpdateError(f"Delta archive missing declared delta file: '{df}'")
+                    for a_file in archive_non_dirs:
+                        if a_file not in delta_files_set:
+                            raise AppUpdateError(f"Delta archive contains undeclared extra file: '{a_file}'")
+                else:
+                    archive_non_dirs = [
+                        m.filename.replace("\\", "/")
+                        for m in zf.infolist()
+                        if not m.is_dir() and m.filename != "manifest.json"
+                    ]
+                    archive_set = set(archive_non_dirs)
+                    for k in manifest_keys:
+                        if k not in archive_set:
+                            raise AppUpdateError(f"Archive missing declared file from manifest: '{k}'")
+                    for a_file in archive_non_dirs:
+                        if a_file not in manifest_keys_set:
+                            raise AppUpdateError(f"Archive contains undeclared extra file: '{a_file}'")
         except Exception as exc:
-            raise AppUpdateError(f"Cannot read manifest from update archive: {exc}") from exc
+            if isinstance(exc, AppUpdateError):
+                raise
+            raise AppUpdateError(f"Cannot read or validate manifest from update archive: {exc}") from exc
 
         target_version = manifest_data.get("version")
-        if not target_version:
+        if not target_version or not isinstance(target_version, str):
             raise AppUpdateError("Manifest does not specify target version.")
 
         if not allow_same_version and not is_version_greater(target_version, current_ver):
@@ -126,54 +192,122 @@ class AppUpdateManager:
                 f"Target update version ({target_version}) is not newer than current ({current_ver})."
             )
 
-        # Validate minimum app version if declared
         min_app_ver = manifest_data.get("min_app_version")
-        if min_app_ver and parse_version_tuple(current_ver) < parse_version_tuple(min_app_ver):
+        if min_app_ver and parse_version_tuple(current_ver) < parse_version_tuple(str(min_app_ver)):
             raise AppUpdateError(
                 f"Current app version {current_ver} is lower than required minimum {min_app_ver}."
             )
 
-        # Validate entrypoint safety
         entrypoint = manifest_data.get("entrypoint", "SSBOM_App.py")
         if not is_safe_relative_path(entrypoint):
             raise AppUpdateError(f"Unsafe entrypoint specified in manifest: '{entrypoint}'")
 
-        # Step 2: Extract safely into .staging/<target_version>
+        # Step 2: Stage into .staging/<target_version> using NTFS hardlinks for unchanged files
         self.staging_dir.mkdir(parents=True, exist_ok=True)
         staged_target = self.staging_dir / target_version
         if staged_target.exists():
             shutil.rmtree(staged_target, ignore_errors=True)
+        staged_target.mkdir(parents=True, exist_ok=True)
+
+        if is_delta_pkg:
+            base_app_dir = (self.apps_dir / delta_base_version).resolve()
+            hardlinked_count = 0
+            copied_count = 0
+            try:
+                for rel_k in manifest_keys:
+                    if rel_k in delta_files_set:
+                        continue
+                    src_f = (base_app_dir / rel_k).resolve()
+                    src_f.relative_to(base_app_dir)
+                    if not src_f.is_file():
+                        raise AppUpdateError(f"Missing unchanged base file '{rel_k}' in {base_app_dir}")
+                    dst_f = (staged_target / rel_k).resolve()
+                    dst_f.relative_to(staged_target.resolve())
+                    if link_or_copy_file(src_f, dst_f):
+                        hardlinked_count += 1
+                    else:
+                        copied_count += 1
+                logger.info(
+                    "Staged unchanged base files from v%s (hardlinked=%d, copied=%d)",
+                    delta_base_version,
+                    hardlinked_count,
+                    copied_count,
+                )
+            except Exception as exc:
+                shutil.rmtree(staged_target, ignore_errors=True)
+                if isinstance(exc, AppUpdateError):
+                    raise
+                raise AppUpdateError(f"Failed linking unchanged base files for delta update: {exc}") from exc
 
         logger.info("Extracting package to staging area: %s", staged_target)
         extractor = SafeArchiveExtractor()
         try:
             extractor.extract_all(pkg, staged_target)
+            if is_delta_pkg:
+                (staged_target / "delta_meta.json").unlink(missing_ok=True)
         except UpdateSecurityError as exc:
             shutil.rmtree(staged_target, ignore_errors=True)
             raise AppUpdateError(f"Security violation during package extraction: {exc}") from exc
 
-        # Step 3: Verify manifest integrity against extracted files
+        # Step 3: Verify manifest integrity STRICTLY ONCE in .staging/<target_version> (Rule 3)
         is_intact, reason = verify_manifest_integrity(manifest_data, staged_target)
         if not is_intact:
             shutil.rmtree(staged_target, ignore_errors=True)
             raise AppUpdateError(f"Manifest integrity verification failed: {reason}")
 
-        manifest_file_on_disk = staged_target / "manifest.json"
-        manifest_sha256 = compute_file_sha256(manifest_file_on_disk)
+        manifest_sha256 = compute_file_sha256(staged_target / "manifest.json")
 
-        # Step 4: Promote staging to apps/<target_version>
+        # Step 4..8: Promote, health-check, backup, and activate atomically (skip redundant second hash pass)
+        return self.activate_staged_update(
+            target_version=target_version,
+            verify=False,
+            _preverified_manifest_data=manifest_data,
+            _preverified_manifest_sha256=manifest_sha256,
+        )
+
+    def activate_staged_update(
+        self,
+        target_version: str,
+        verify: bool = True,
+        _preverified_manifest_data: Optional[Dict[str, Any]] = None,
+        _preverified_manifest_sha256: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Promote .staging/<target_version> -> apps/<target_version>, health-check, and activate."""
+        staged_target = self.staging_dir / target_version
+        manifest_path_staged = staged_target / "manifest.json"
+
+        manifest_data = _preverified_manifest_data
+        if manifest_data is None:
+            if not manifest_path_staged.is_file():
+                raise AppUpdateError(f"Staged manifest missing: {manifest_path_staged}")
+            manifest_data = json.loads(manifest_path_staged.read_text(encoding="utf-8"))
+
+        entrypoint = str(manifest_data.get("entrypoint") or "SSBOM_App.py")
+        if not is_safe_relative_path(entrypoint):
+            raise AppUpdateError(f"Unsafe entrypoint specified in manifest: '{entrypoint}'")
+
+        if verify:
+            is_intact, reason = verify_manifest_integrity(manifest_data, staged_target)
+            if not is_intact:
+                shutil.rmtree(staged_target, ignore_errors=True)
+                raise AppUpdateError(f"Manifest integrity verification failed: {reason}")
+
+        manifest_sha256 = _preverified_manifest_sha256 or compute_file_sha256(manifest_path_staged)
+
         self.apps_dir.mkdir(parents=True, exist_ok=True)
         final_app_dir = self.apps_dir / target_version
         if final_app_dir.exists():
             shutil.rmtree(final_app_dir, ignore_errors=True)
 
         try:
-            shutil.move(str(staged_target), str(final_app_dir))
-        except Exception as exc:
-            shutil.rmtree(staged_target, ignore_errors=True)
-            raise AppUpdateError(f"Failed to promote staged files to apps directory: {exc}") from exc
+            os.replace(str(staged_target), str(final_app_dir))
+        except OSError:
+            try:
+                shutil.move(str(staged_target), str(final_app_dir))
+            except Exception as exc:
+                shutil.rmtree(staged_target, ignore_errors=True)
+                raise AppUpdateError(f"Failed to promote staged files to apps directory: {exc}") from exc
 
-        # Step 5: Execute isolated health check
         health_passed = self._run_health_check(final_app_dir, entrypoint)
         if not health_passed:
             shutil.rmtree(final_app_dir, ignore_errors=True)
@@ -181,15 +315,16 @@ class AppUpdateManager:
                 f"Health check failed for version {target_version}. Aborting update."
             )
 
-        # Step 6: Backup runtime databases if present
         self._backup_runtime_data(target_version)
 
-        # Step 7 & 8: Atomic Pointer Update
         self._activate_version_atomically(
             target_version=target_version,
             entrypoint=f"apps/{target_version}/{entrypoint}",
             manifest_sha256=manifest_sha256,
         )
+
+        # Clean only lightweight staging leftovers synchronously; prune old versions asynchronously after restart
+        self.clean_staging_cache()
 
         logger.info("Update to version %s successfully installed and activated!", target_version)
         return {
@@ -198,6 +333,115 @@ class AppUpdateManager:
             "installed_at": datetime.now(timezone.utc).isoformat() + "Z",
             "entrypoint": f"apps/{target_version}/{entrypoint}",
         }
+
+    def prune_old_versions(
+        self,
+        keep_versions: Optional[Set[str]] = None,
+        keep_backups: int = 3,
+        keep_downloads: int = 2,
+    ) -> Dict[str, int]:
+        """Remove obsolete apps/, old update downloads, and excess backups safely.
+
+        Never removes active_version, previous_version, running build version, or any
+        cached package currently referenced by .updates/pending_update.json.
+        """
+        protected: Set[str] = set(keep_versions or set())
+        protected.add(self.get_active_version())
+
+        build_ver = get_build_version()
+        if build_ver and build_ver != "unknown":
+            protected.add(build_ver)
+
+        if self.previous_json_path.is_file():
+            try:
+                prev_data = json.loads(self.previous_json_path.read_text(encoding="utf-8"))
+                prev_ver = str(prev_data.get("active_version") or "").strip()
+                if prev_ver:
+                    protected.add(prev_ver)
+            except Exception:
+                pass
+
+        pending_pkg_names: Set[str] = set()
+        pending_file = self.install_root / ".updates" / "pending_update.json"
+        if pending_file.is_file():
+            try:
+                pend = json.loads(pending_file.read_text(encoding="utf-8"))
+                p_ver = str(pend.get("version") or "").strip()
+                if p_ver:
+                    protected.add(p_ver)
+                p_name = str(pend.get("package_name") or "").strip()
+                if p_name:
+                    pending_pkg_names.add(p_name)
+                fb_name = str(pend.get("fallback_package_name") or "").strip()
+                if fb_name:
+                    pending_pkg_names.add(fb_name)
+            except Exception:
+                pass
+
+        removed_apps = 0
+        if self.apps_dir.is_dir():
+            for sub in list(self.apps_dir.iterdir()):
+                if not sub.is_dir() or sub.name in protected:
+                    continue
+                try:
+                    shutil.rmtree(sub)
+                    removed_apps += 1
+                except OSError as exc:
+                    logger.debug("Skipping prune for active/locked app dir %s: %s", sub, exc)
+
+        removed_downloads = 0
+        if self.downloads_dir.is_dir():
+            dl_files = [
+                f for f in self.downloads_dir.iterdir()
+                if f.is_file() and f.name not in pending_pkg_names
+            ]
+            dl_files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+            for obsolete in dl_files[max(0, keep_downloads):]:
+                try:
+                    obsolete.unlink()
+                    removed_downloads += 1
+                except OSError:
+                    pass
+
+        removed_backups = 0
+        if self.backups_dir.is_dir():
+            bak_dirs = [d for d in self.backups_dir.iterdir() if d.is_dir()]
+            bak_dirs.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+            for old_bak in bak_dirs[max(0, keep_backups):]:
+                try:
+                    shutil.rmtree(old_bak)
+                    removed_backups += 1
+                except OSError:
+                    pass
+
+        return {
+            "removed_apps": removed_apps,
+            "removed_downloads": removed_downloads,
+            "removed_backups": removed_backups,
+        }
+
+    def prune_old_versions_async(
+        self,
+        keep_versions: Optional[Set[str]] = None,
+        keep_backups: int = 3,
+        keep_downloads: int = 2,
+    ) -> threading.Thread:
+        """Deferred Rule-4 cleanup executed in a background daemon thread after startup."""
+        def _run() -> None:
+            try:
+                summary = self.prune_old_versions(
+                    keep_versions=keep_versions,
+                    keep_backups=keep_backups,
+                    keep_downloads=keep_downloads,
+                )
+                if any(summary.values()):
+                    logger.info("Background update pruning complete: %s", summary)
+            except Exception as exc:
+                logger.debug("Background update pruning skipped: %s", exc)
+
+        thread = threading.Thread(target=_run, daemon=True)
+        thread.start()
+        return thread
 
     def _run_health_check(self, app_dir: Path, entrypoint: str) -> bool:
         """Run health check against the newly deployed app directory in an isolated profile."""
@@ -230,13 +474,12 @@ class AppUpdateManager:
                 if res.returncode == 0:
                     logger.info("Health check passed successfully: %s", res.stdout.strip())
                     return True
-                else:
-                    logger.error(
-                        "Health check returned non-zero exit code %d. Stderr: %s",
-                        res.returncode,
-                        res.stderr,
-                    )
-                    return False
+                logger.error(
+                    "Health check returned non-zero exit code %d. Stderr: %s",
+                    res.returncode,
+                    res.stderr,
+                )
+                return False
             except subprocess.TimeoutExpired:
                 logger.error("Health check timed out after 60 seconds.")
                 return False
@@ -255,7 +498,6 @@ class AppUpdateManager:
             "files": {},
         }
 
-        # Backup any .db, .sqlite, .sqlite3 files in install root
         for db_file in self.install_root.glob("*.db"):
             dest = backup_folder / db_file.name
             shutil.copy2(db_file, dest)
@@ -281,14 +523,12 @@ class AppUpdateManager:
         entrypoint: str,
         manifest_sha256: str,
     ) -> None:
-        """Atomically promote target_version as the new current.json."""
-        # 1. If current.json exists, atomically back it up to previous.json
+        """Atomically promote target_version as the new current.json pointer."""
         if self.current_json_path.is_file():
             tmp_prev = self.previous_json_path.with_suffix(".tmp")
             shutil.copy2(self.current_json_path, tmp_prev)
             tmp_prev.replace(self.previous_json_path)
 
-        # 2. Write new current.json via temporary file
         new_state = {
             "active_version": target_version,
             "entrypoint": entrypoint,
@@ -327,7 +567,6 @@ class AppUpdateManager:
             logger.error("Rollback target entrypoint does not exist on disk: %s", entry_path)
             return False
 
-        # Atomic swap: read current, write current = prev, write previous = old current
         old_current_data = self.get_current_state()
 
         tmp_curr = self.current_json_path.with_suffix(".tmp")
@@ -345,11 +584,7 @@ class AppUpdateManager:
 
 
 def get_build_version() -> str:
-    """Version of the code that is actually running (not the install pointer).
-
-    Frozen builds ship release.json next to SSBOM_Portable.exe (apps/<version>/release.json);
-    source runs use the repository root release.json.
-    """
+    """Version of the code that is actually running (not the install pointer)."""
     if getattr(sys, "frozen", False):
         candidates = [Path(sys.executable).resolve().parent / "release.json"]
         meipass = getattr(sys, "_MEIPASS", None)

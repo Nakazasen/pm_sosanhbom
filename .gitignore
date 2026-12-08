@@ -60,6 +60,8 @@ Spica/
 apps/
 release_update/*.mpupdate
 *.mpupdate
+release_update/*.mpdelta
+*.mpdelta
 *.zip
 
 # Local test data & logs

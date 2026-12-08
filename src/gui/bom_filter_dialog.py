@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
+import re
 from typing import Any
 
 from PyQt6.QtCore import Qt
@@ -53,6 +54,7 @@ from src.gui.styles import (
     setup_interactive_table,
 )
 from src.services.machine_dict_service import MachineDictService, get_machine_dict_service
+from src.core.path_utils import get_app_base_dir, safe_dialog_start_dir
 from src.ui.i18n import get_i18n, sanitize_error_for_user, t
 
 logger = logging.getLogger(__name__)
@@ -95,6 +97,20 @@ class BOMFilterConfigDialog(QDialog):
     def showEvent(self, event: Any) -> None:
         super().showEvent(event)
         ensure_window_fits_screen(self, margin_bottom=20)
+
+    def _unsubscribe_i18n(self) -> None:
+        try:
+            get_i18n().unsubscribe(self.retranslate_ui)
+        except Exception:
+            pass
+
+    def done(self, result: int) -> None:
+        self._unsubscribe_i18n()
+        super().done(result)
+
+    def closeEvent(self, event: Any) -> None:
+        self._unsubscribe_i18n()
+        super().closeEvent(event)
 
     def _init_ui(self) -> None:
         main_layout = QVBoxLayout(self)
@@ -306,6 +322,7 @@ class BOMFilterConfigDialog(QDialog):
         bottom_bar.addWidget(self.btn_apply_existing)
 
         self.btn_visual_builder = QPushButton(t("bom_filter.btn_visual_builder"))
+        self.btn_visual_builder.setToolTip(t("bom_filter.tooltip_visual_builder"))
         self.btn_visual_builder.setFont(QFont("Calibri", 9, QFont.Weight.Bold))
         self.btn_visual_builder.setStyleSheet(
             "background-color: #059669; color: white; border-radius: 4px; padding: 6px 12px;"
@@ -381,6 +398,7 @@ class BOMFilterConfigDialog(QDialog):
         self.btn_apply_existing.setText(t("bom_filter.btn_apply_existing"))
         self.btn_apply_existing.setToolTip(t("bom_filter.tooltip_apply_existing"))
         self.btn_visual_builder.setText(t("bom_filter.btn_visual_builder"))
+        self.btn_visual_builder.setToolTip(t("bom_filter.tooltip_visual_builder"))
         self.btn_import.setText(t("bom_filter.btn_import_excel"))
         self.btn_export.setText(t("bom_filter.btn_export_excel"))
         self.btn_reset_default.setText(t("bom_filter.btn_reset_default"))
@@ -587,12 +605,26 @@ class BOMFilterConfigDialog(QDialog):
         """Load distinct machine models from DB into left list widget."""
         self.model_list.clear()
         models = self.filter_manager.get_all_models()
+        snapshot_map = self.filter_manager.get_snapshot_metadata_map()
 
         selected_row = -1
         for idx, model_name in enumerate(models):
             rules = self.filter_manager.get_rules_for_model(model_name)
-            item = QListWidgetItem(t("bom_filter.model_item_count", model=model_name, count=len(rules)))
+            label_text = t("bom_filter.model_item_count", model=model_name, count=len(rules))
+            snap_meta = snapshot_map.get(re.sub(r"\s+", "", model_name.strip()).lower())
+            if snap_meta:
+                label_text = f"{label_text}  🌳"
+            item = QListWidgetItem(label_text)
             item.setData(Qt.ItemDataRole.UserRole, model_name)
+            if snap_meta:
+                item.setToolTip(
+                    t(
+                        "bom_filter.model_snapshot_tooltip",
+                        source=snap_meta.get("source_filename") or "-",
+                        count=snap_meta.get("node_count", 0),
+                        updated=snap_meta.get("updated_at") or "-",
+                    )
+                )
             self.model_list.addItem(item)
 
             if select_model and model_name.strip().lower() == select_model.strip().lower():
@@ -945,7 +977,7 @@ class BOMFilterConfigDialog(QDialog):
         file_path, _ = QFileDialog.getOpenFileName(
             self,
             t("bom_filter.import_dialog_title"),
-            "",
+            safe_dialog_start_dir("", fallback=get_app_base_dir()),
             t("common.file_filter_excel"),
         )
         if not file_path:
@@ -979,7 +1011,10 @@ class BOMFilterConfigDialog(QDialog):
         out_file, _ = QFileDialog.getSaveFileName(
             self,
             t("bom_filter.export_dialog_title"),
-            f"BolocBom_{self.current_model or 'All'}.xlsx",
+            safe_dialog_start_dir(
+                f"BolocBom_{self.current_model or 'All'}.xlsx",
+                allow_filename=True,
+            ),
             t("common.file_filter_xlsx"),
         )
         if not out_file:
@@ -1001,7 +1036,7 @@ class BOMFilterConfigDialog(QDialog):
             )
 
     def _on_open_visual_builder(self) -> None:
-        """Open the visual tree simulation dialog to create rules interactively from a real BOM."""
+        """Open the visual tree simulation dialog to view/edit rules interactively from a real BOM."""
         from src.gui.bom_visual_builder_dialog import BOMVisualRuleBuilderDialog
         dlg = BOMVisualRuleBuilderDialog(
             filter_manager=self.filter_manager,
@@ -1009,11 +1044,11 @@ class BOMFilterConfigDialog(QDialog):
             parent=self,
         )
         dlg.rules_saved.connect(self._on_visual_rules_saved)
-        if dlg.exec() == QDialog.DialogCode.Accepted:
-            target_model = dlg.current_model or self.current_model
-            self.current_model = target_model
-            self._load_models(select_model=target_model)
-            self._refresh_rules_table()
+        dlg.exec()
+        target_model = dlg.current_model or self.current_model
+        self.current_model = target_model
+        self._load_models(select_model=target_model)
+        self._refresh_rules_table()
 
     def _on_visual_rules_saved(self, model_name: str, rule_count: int) -> None:
         """Handle rules_saved signal emitted by BOMVisualRuleBuilderDialog."""

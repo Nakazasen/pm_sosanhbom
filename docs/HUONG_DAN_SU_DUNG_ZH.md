@@ -1,41 +1,107 @@
-# SSBOM Manager 使用指南 (v1.1.4)
+# SSBOM Manager 使用指南 (v1.2.6)
 
-本文根据对机种代码 **110C3M3AK0**（Model Virgo）的一次实际操作，说明软件的各项功能。截图均在该次操作中直接从软件截取。在 v1.0.6 上拍摄的截图，状态栏显示 v1.0.6；这些步骤的核心业务操作在 v1.1.0 中保持一致。
+本文结合 **Leo** 系列 **DMT** 阶段实际量产准备数据（`T10C213NL1` [LeoPRT] 与 `T10C2D3NL1` [LeoMFP]，经只读复制到本地隔离沙盒中运行验证，绝不改动局域网共享原始文件），全面介绍 **SSBOM Manager v1.2.6** 的全部功能、界面及真实测试数据。
 
-**自 v1.1.0 起，软件支持在“越南语（Tiếng Việt）”、“日语（日本語）”与“简体中文（中文）”之间实时切换全部界面语言，无需重启软件。** 本文部分历史业务截图在越南语界面下截取，切换到简体中文后，所有菜单、按钮、表格列头及提示对话框均会直接显示为中文。
+本手册支持三种语言（**Tiếng Việt / 日本語 / 中文**）。在 HTML 版中，可通过页面顶部的语言切换按钮与**左侧导航目录**快速跳转至对应章节；在软件菜单点击 **“帮助 → 使用指南 (F1)”** 时也会按当前界面语言自动打开对应页签。
 
-在 HTML 版本中，可使用页面顶部的语言切换按钮和**左侧菜单**跳转到各个章节。
+## v1.2.6（及 v1.2.5 / v1.2.4 / v1.2.3）版本更新内容
+
+### 功能速查表（什么场景用哪个按钮？）
+
+| 当您需要... | 打开位置 / 快捷键 | 详细章节 |
+|---|---|---|
+| **快速查看 `CTTT / R3 / PLM` 数量差异、追溯多录/漏录成员，并直接编辑保存 K列说明** | 工具栏（`🔍 快速查看 CTTT_Total 差异`，**`Ctrl+Shift+V`**）、步骤 4、看板卡片或成员界面 | [4.14c 节](#414c-快速查看-cttt-r3-plm-数量差异成员追溯与-k列保存-ctrlshiftv) |
+| **使用 LAN 共用标准 BOM 树直接查看和修改 `BolocBom` 过滤规则** | 工具栏（**`Ctrl+B`**）/ 步骤 2 ➔ 选中有 `🌳` 徽标的机型 ➔ **`🌳 在 BOM 树上查看/编辑...`** | [4.9 节](#49-设置-plm-bom-过滤器-bolocbom) · [4.10 节](#410-在-bom-树上直接查看与编辑过滤规则) |
+| **导入设计试产 Rev List (DMT/PMT)、比对 SAP R3 `RevLev` 并写入 `Rev_List` 工作表** | 工具栏（`✅ 导入与比对 Rev List`，**`Ctrl+Shift+R`**）、步骤 4 或成员界面 | [4.14d 节](#414d-导入与比对设计-rev-list-dmtpmt-vs-r3-revlev-及生成-rev_list-工作表-ctrlshiftr) |
+| **次日恢复未完成的 BOM 项目，或从局域网母容器目录批量加载多机型** | 步骤 1.1（**`📂 打开进行中的项目...`** 或绿色自动恢复横幅） | [4.1 节](#41-步骤-1-建立项目与分工) |
+| **在工序成员工作区录入 CTTT、MSI (35 Unit) 与 LCP 7980 / 7990 标签** | **`Thành Viên Công Đoạn`（工序成员）** 标签页 | [4.12 节](#412-步骤-3-负责人录入thành-viên-công-đoạn-界面) |
+| **生成总 BOM（11 列 `A..K` 标准），或将源文件还原至 BOM 根目录** | 标签页 **`4. 主BOM对比 & 报告`** | [4.14 节](#414-步骤-4-状态看板总览快速检索与单台批量生成汇总-bom标签页-4) · [4.14b 节](#414b-还原-bom-源文件-undo-将负责人文件与-plmr3-移回-bom-根目录) |
+| **将新版 `PLM` / `SAP R3` 更新至已有 BOM，并筛选异常项 (`NG/#N/A`)** | 工具栏（**`Ctrl+U`**）或步骤 4 “更新最新 BOM 数据” 区域 | [4.15 节](#415-把新的-plmr3-更新到-bom-文件) · [4.16 节](#416-筛选不一致数据ng-na) |
+| **从 Teamcenter 2412 自动下载含 `Iris*` Second Source (`3V...`) 的 BOM 或导出 SAP R3** | 工具栏（`下载 BOM (PLM/SAP)`，**`Ctrl+D`**）或步骤 2 | [4.7 节](#47-从-plm-teamcenter-和-sap-r3-自动下载) |
+| **配置 TC24、SAP R3（VN 工厂 2200 / CN 2100 预设）、LAN 路径、主题语言与测试邮箱** | 菜单 **`系统 → 系统设置`**（**`Ctrl+,`**） | [3.2 节](#32-系统设置) |
+
+- **修复 3 项 Excel COM / BOM 解析缺陷并全面同步 Leo DMT 三语使用指南 (v1.2.6 新功能):**
+  - **Excel COM 写入 `Rev_List` 修复：** 修复 `CalculateFullRebuild()` 调用对象与条件格式参数，取消对公式列 `I/J` 预先设置文本格式 `@`，确保 Excel 正确计算并显示 `OK / NG / Thiếu R3 / Trống Rev TK`。
+  - **`PLM` 工作表差异筛选修复：** 将第 14 列 `AutoFilter` 筛选条件修正为精确错误值 `=#N/A`，防止漏筛或误隐藏缺失 CTTT 的物料行。
+  - **`CTTT_Total` 解析修复：** 读取 `PLM` 时保留 C 列原始 `Item Id`（不被末尾未缓存的公式列 `PART CODE` 覆盖），并按 Leo DMT 实测数据同步更新三语使用指南 (`F1`)。
+
+- **`Rev_List` 15列结构新增动态 `Người Phụ Trách (CTTT)` 公式列与旧版清单兼容 (v1.2.5):**
+  - 向 BOM 写入的 `Rev_List` 工作表新增 **`L列: Người Phụ Trách (CTTT)`**，通过动态 `INDEX/MATCH` 公式自动从 `CTTT` 拉取负责人（并突出显示 `J4:L4` 绿色表头），同时兼容 *Virgo / Spica / Sirius* 等旧版 Rev List 中的 **`品目テキスト`** / **`部品名`** 列及单 `REV` 列。
+
+- **`CTTT_Total` 数量差异快速查看、成员录入追溯与 K列直接写回 (`Ctrl+Shift+V` - v1.2.4):**
+  - 以**严格只读（不锁定 LAN 文件）**方式直接读取 `BOM_*.xlsm`，实时重算 `CTTT / R3 / PLM` 数量（自动排除 `PLM_old*`），配备 6 张可点击 KPI 过滤卡片（支持通过所属单元推断 **`漏录 (CTTT 数量 = 0)`** 责任人）。
+  - **直接在线编辑并保存 K列（`Giải thích sai khác SL CTTT/R3/PLM`）：** 在部件明细（标签页 1）或成员明细（标签页 2）双击/`F2` 编辑 K列单元格 ➔ 点击 **`💾 保存K列`** 安全写回 BOM 文件（优先使用 Excel COM 保留 VBA 宏与数据透视表；旧版 9 列模板会自动补全 `K1` 表头）。
+
+- **在 BOM 树上直接查看/修改过滤规则 + LAN 树快照同步 (v1.2.4):**
+  - 按机型自动把 gzip 压缩的 BOM 树结构存入 LAN 共享库 `ssbom_master.db`（列表显示 **`🌳`** 徽标），再次编辑时无需重新选择 Excel 即可秒开 BOM 树。
+  - 将树节点直接绑定数据库原始 **`rule.id`** 实现增量差分保存（`diff-save`），完整保留原有 `Part_name`/`Full_name` 规则且绝不重复创建；新增 **标签页 2（`📋 未匹配规则`）** 查看/检索/删除当前树未命中的规则。
+
+- **设计 Rev List (DMT/PMT) 导入与 SAP R3 `RevLev` 比对 + 动态公式 `Rev_List` 生成 (`Ctrl+Shift+R` - v1.2.4):**
+  - 自动解析多工作表（`本体` + `梱包`，跳过 `統合済`/`改訂履歴`/`Sheet1`），支持在 **`本生産 Rev`**（默认）与 **`先行組立 Rev`** 间切换基准、自动匹配机种列（`110... ↔ T10...`），并支持单台或批量写入含 `INDEX/MATCH` 动态公式与条件格式的 **`Rev_List`** 工作表。
+
+- **标准化 `form_ssbom.xlsm` 第 11 列 K列及 VBA `Locdl_focus` 筛选范围 (v1.2.4):**
+  - 在模板 `CTTT_Total` 新增 K列标题 `"Giải thích sai khác SL CTTT/R3/PLM"`，并将 VBA 筛选范围扩展至 `$C$1:$K$`。
+
+- **Teamcenter 2412 `Iris*` 7/7 Second Source 完整提取热修复 (v1.2.3):**
+  - 修复带 `,,AWBCB` 后缀的 UID 匹配问题以及通过 `expansionLevel` 直接展开第 2 层节点，确保 100% 稳定提取 `3V...` 替代组件 BOM。
+
+## v1.2.2 版本更新内容
+
+- **`Iris*` 机型 Second Source BOM 自动下载、`BolocBom` 过滤与合并 (v1.2.2):**
+  - 在 BOM 下载窗口的 **Siemens Teamcenter (TC24)** 标签页中新增复选框 **`自动下载并合并 Iris* 机型的 Second Source (3V...) 组件 BOM`**。
+  - 采用**严格只读模式（Read-Only SOA）**采集 `Substitutes` 替代件信息——**绝不点击 `Import`**，也**绝不修改公用列配置模板 `KTCT_Trong`**。
+  - 仅针对主组件不以 `3V...` 开头的第 2 层（Level 2）子组件自动抓取越南 KDTVN 产 **`3V...`** 替代组件（`DLP K/M/C/Y`、`LSU 4BEAM/2BEAM/MONO`、`DRUM H/Y`），避免将原本即为 `3V...` 的组件（如 `ISU L 3V2YP58420`）重复统计。
+  - 按 `(MBC_ID, Rev)` 自动缓存，应用各组件对应的 **`BolocBom`** 裁剪规则，按父项数量倍增（如 `DRUM x3`），并标注 **`2nd BOM Flag = True`** 合并写入 `PLM_<机种代码>.xlsx`，同时在 `<机种目录>\SecondSource\PLM_<2nd代码>.xlsx` 保存独立组件 BOM。
+- **对其他机型保持 `0 ms` 零影响 (`Zero-Impact Gate` - v1.2.2):**
+  - Second Source 全流程严格限定在 `Iris*` 系列机型中启用——`Leo`、`Virgo`、`Libra2`、`Spica`、`Polaris`、`Sirius2`、`Mebius` 等其他机型不增加任何 JS/DOM 交互、I/O 操作或耗时（`0 ms`）。
+- **带日期备注的 10 位标准机种代码自动规范化 (v1.2.2):**
+  - 自动剥离操作人员以点号或空格分隔附加的日期备注（例如 `110C2G2US1. 13.11`、`110C2G9JP2.9.11`、`110C2R9JP1 9.11` → 规范 10 位代码），避免误判为 SAP R3 生效日期；在存在重复文件夹时优先选用活跃或最新目录，并在项目扫描与路由时自动忽略 `SecondSource/` 子目录。
+- **LAN 超轻量级差分增量自动更新 (`Delta CAS Auto-Update .mpdelta` - v1.2.2):**
+  - 采用 PyInstaller 散列模块打包模式（`noarchive=True`），优先下载仅包含变更文件的轻量 **`.mpdelta`** 增量包（未变更文件通过 NTFS 硬链接 `os.link` 复用、单次 SHA-256 校验、点击“稍后”时后台预缓存、必要时自动回退至完整包 `.mpupdate`、通过 `--wait-for-pid` 可靠重启并在后台异步清理旧版本）。
+
+## v1.2.1 版本更新内容
+
+- **步骤 4 BOM 源文件批量还原功能 (`Undo Source Files` - v1.2.1):**
+  - 在步骤 4 工具栏新增 **`↩ 还原源文件`**（作用于看板中已勾选的机种或当前处理机种）与 **`📂 选择外部目录还原...`**（支持选取单个 BOM 机种文件夹或 `LEO\DMT_BOM` 等包含 `LeoMFP`、`LeoPRT` 分支的多层父目录自动递归扫描）。
+  - 自动将 `phutrach/` 中的负责人文件与最近一次生成总 BOM 时归档至 `capnhat/old/` 的原始 `PLM` / `R3` 文件精准移回 `<机种代码>/` 根目录，同时**完整保留** `capnhat/old/` 中的历史备份 `BOM_*_backup_*.xlsm`。
+- **`BOM_<机种代码>.xlsm` 处理选项（方案 A - v1.2.1):**
+  - **默认：** 将 `BOM_<机种代码>.xlsm` 移入 `capnhat/old/`（若重名自动附加 `_undo_<日期时间>`），使看板卡片自动回到 **`⏳ 未生成总BOM`** 列，方便修改源文件后重新生成。
+  - **选项 2：** 在根目录保留 `BOM_<机种代码>.xlsm`，仅将负责人文件与 `PLM` / `R3` 移回外层目录。
+- **预览阶段安全预警拦截 (`Preview Conflict Gate` - v1.2.1):**
+  - 打开 **BOM 源文件还原预览与确认** 对话框时自动检查是否存在 Excel 占用锁文件 (`~$*`) 或根目录同名文件冲突；若存在冲突则标红并禁用 **`↩ 执行还原`** 按钮直到解除冲突。
+- **越 / 日 / 中三语界面与 `F1` 交互式使用指南全面同步 (v1.2.1):**
+  - 全面同步所有还原按钮、预览弹窗（支持弹窗打开状态下实时切换语言）、冲突提示语及 3 语版 `F1` 使用指南。
+
+## v1.2.0 版本更新内容
+
+- **步骤 4 总 BOM 状态汇总看板 (`Kanban Status Board` - v1.2.0):**
+  - 进入步骤 4（“4. 主BOM对比 & 报告”）时，4.1 区域自动以双列看板展示 **`⏳ 未生成总BOM (N)`** 与 **`✅ 已生成总BOM (M)`**，每张卡片实时呈现 `PLM:✓/✗ | R3:✓/✗ | 负责:<数量>` 或已生成文件大小与更新时间，并集成 **`📊 打开BOM`** / **`🔍 快速查看`** / **`📂 文件夹`** 快捷按钮。
+- **多选机种批量生成总 BOM (`Batch Master BOM` - v1.2.0):**
+  - 通过 **`☑ 全选`**、**`☐ 取消选择`**、**`⚡ 选择未生成BOM`** 选中 2 台及以上机种时，主按钮变为 **`⚡ 批量生成总BOM (N 台)`**，后台复用单个隔离 Excel COM 实例高速批处理并输出完整统计摘要。
+- **BOM 代码快速搜索与总 BOM 模板双选 (v1.2.0):**
+  - 支持看板快速搜索与下拉框子串模糊匹配（`MatchContains`），可自由选择 **`PE标准模板 (form_ssbom.xlsm)`**（100% 保留 `VLOOKUP`、VBA 宏与数据透视表，支持更换模板）或 **`现代模板 (Python)`**。
+
+## v1.1.9（及 v1.1.8 / v1.1.7 / v1.1.6）版本更新内容
+
+- **`CTTT_Total` 工作表 R3 与 PLM 双重数量比对（标准 10 列 `A..J` ➔ 11 列 `A..K`）(v1.1.9):**
+  - 直接从当前最新 **`PLM`** 工作表汇总对比数量（自动排除历史表 `PLM_old*`），与 R3 并排校验，并支持通过 Excel COM 高速筛选异常及同步更新继承结果。
+- **同系列多分类机种统一项目管理 (`Multi-Variant Leo PRT & Leo MFP` - v1.1.8 / v1.1.7):**
+  - 自动将 `LeoPRT` 与 `LeoMFP` 合并入统一项目目录，并按人员名册中的担当产品分类精准生成个人文件及发送邮件。
+- **母容器目录多机种恢复 & 人员名册 Auto-Staged 批量编辑 (v1.1.8 / v1.1.7):**
+  - 支持直接选定 `DMT_BOM` 等母目录恢复多个子机种；人员管理对话框支持按机种筛选、自动暂存修改队列 (`_dirty_records`)、`Ctrl`/`Shift` 多行批量修改及一键写入 `ssbom_master.db`。
+- **二级 Outlook 邮件全屏预览 & TC24 `<dimension ref="A1"/>` 热修复 (v1.1.8 / v1.1.6):**
+  - 邮件预览区域支持展开与全屏视图并统一对齐制造技术课标准格式；修复 TC24 小型 BOM 读取 XML 异常。
 
 ## v1.1.4（及 v1.1.3 / v1.1.2 / v1.1.0）版本更新内容
 
-- **项目状态自动保存与断点续做功能（Project Resume & Disk-Truth Recovery - v1.1.4 - 最新）：**
-  - **磁盘项目状态自动持久化（`.ssbom_project.json`）：** 自动记录每个机种代码（如 `110C103NL0`）的 BOM 来源状态（`PLM`、`SAP R3`）、工序负责人文件完成数（`CTTT!Q2 = OK`）、已归档汇总数据（`phutrach/`）以及当前停留的步骤（步骤 1..4）。
-  - **步骤 1.1 智能续做提示条（Auto-Resume Banner）：** 次日重新打开软件时，系统会自动检测磁盘上未完成的项目，并显示绿色提示条与**“从步骤 3 继续：跟踪与汇总 CTTT ➔”**按钮，无需重做步骤 1 和步骤 2 即可一键直达步骤 3。
-  - **“📂 打开进行中的项目...”对话框：** 支持扫描并查看磁盘上所有已创建项目的实时进度（包括 `<Model>\<阶段>\<YYYY.MM>\<机种代码>` 层级目录），或手动浏览任意机种文件夹并直接跳转到步骤 2、步骤 3 或步骤 4。
-  - **成员文件防覆盖安全保护（Fail-Safe Overwrite Guard）：** 自动解锁顶部“3. 跟踪负责人文件”导航栏与“检查 CTTT 进度”快捷按钮，并防止在点击“继续下一步”时误覆盖已有的成员 `.xlsm` 文件。
-
-- **全面升级 UI/UX、智能表格列宽调节与自动同步分配（v1.1.3 - 最新）：**
-  - **全部 14 个表格支持自由拖拽列宽与智能自适应（Smart Auto-Fit）：** 所有数据表和 BOM 树均开放自由拖拽列宽（Interactive），支持像 Excel 一样双击列分隔线自动适应最长内容，或右键点击表头一键自适应单列/全部列。
-  - **输入机种代码时自动识别机种并筛选负责人：** 在表格 1.2 中输入或粘贴机种代码时，系统自动识别所属机种、同步 `1.1 机种型号`，并自动筛选表格 1.3 中对应的工序负责人（同时支持单机种与多机种混合项目），新增“重新加载负责人”按钮。
-  - **彻底解决小屏幕（1366×768）及高缩放（125%–150% DPI）下按钮重叠与文字遮挡：** 修复更新主 BOM 对话框中“选择文件”按钮重叠、机种管理对话框按钮遮挡问题，并将步骤 1、2、4、成员工作区及 PLM/SAP 下载界面的密集按钮栏重构为清晰的多行布局。
-  - **全局同步暗色模式（Ctrl+T）与矢量 SVG 图标：** 统一所有对话框与邮件预览框的明亮/暗色模式配色，移除带 SVG 图标按钮上的重复 Emoji，并采用 `WeakMethod` 消除多语言监听器的内存泄漏。
-- **跨工厂 SAP R3 连接（越南 / 中国 / 日本）与集中发送错误诊断日志（v1.1.2）：**
-  - 支持越南工厂（Plant 2200）与中国石龙工厂（Plant 2100）SAP R3（CS12）自动登录与下载，支持跨工厂代码自动回退（2200 ↔ 2100 ↔ 2101），并提供一键“发送错误日志”（`error_logs`）至 LAN 服务器功能。
-
-- **全面支持三语界面（越南语 / 日语 / 简体中文）与运行时即时切换（v1.1.0 - 最新）：**
-  - 软件全部界面（`locales/vi.json`、`locales/ja.json`、`locales/zh.json` 共 1,363 个翻译键 1 对 1 完整同步）支持在 **越南语 (`Tiếng Việt`)**、**日语 (`日本語`)** 和 **简体中文 (`中文`)** 之间实时无缝切换，无需重启程序。
-  - 可随时通过 **顶部工具栏右侧的语言选择框**、主菜单 **“语言 (Language)”** 或 **“系统设置 (Ctrl+,) → 界面主题 (UI Theme)”** 切换语言。所选语言会自动保存在 `config/settings.json` 中，下次启动自动生效。
-  - 完整汉化组长向导（4个步骤）、工序成员工作区、PLM/SAP BOM 下载、BOM 过滤器管理、BOM 更新、人员名单管理、PCD 计划，以及所有提示/确认/报错对话框（包括 `QMessageBox` 的 `确定`/`取消`/`是`/`否`/`重试` 标准按钮）。
-  - 支持按所选语言自动格式化显示日期与小数（中文与日语显示为 `2026年10月20日`，越南语显示为 `20/10/2026`），同时严格保持与 SAP / Teamcenter / Excel 交互的数据格式不变。
-
-- **优化并修复 PLM Teamcenter (TC24) 下载：**
-  - **v1.0.9（最新）：** 彻底解决批量下载超大型 BOM（如 Iris2024 的 `110C2MTTW0`、`110C2M4US0` 等超过 6,000 行的机种）时的失败问题：为每个机种隔离独立的 Edge 浏览器实例，避免 Chromium 内存耗尽与 DOM 膨胀；修复 TC24 路由误跳至 KDC 标签页而非 Content 标签页的问题；增加动态渲染时的 `StaleElementReferenceException` 防护；下载后干净关闭 Export 面板并彻底释放 SAP R3 COM 连接。
-  - **v1.0.8：** 移除会导致 JavaScript 崩溃（`Cannot read properties of null (reading type)`）和虚拟表格卡死的“Select All”（第 7 步）操作，改为直接从 BOM 树根节点（Root Assembly）导出完整零件结构（例如 1,715 行仅需约 88 秒）。
-- **支持试制机种（Prototype / DMT / PMT）代码与同步 Leo 机种：**
-  - 升级机种代码与零件代码的正则识别（Regex），支持自动识别 `T10C172US0`、`P10...` 等试制代码。
-  - 自动从 LAN 汇总字典同步 **Leo** 机种目录（代码范围 `0C17..0C2F`），确保自动识别机种并正确应用 `BolocBom` 过滤器。
-- **更新 BOM 时保留宏与公式：** 执行更新新 BOM（PLM & R3）时，完整保留 `.xlsm` 文件中的 VBA 宏（`vbaProject.bin`）和公式。
-- **完善界面与稳定性：** 改善暗色主题（Dark Theme）在各向导步骤和对话框中的文字对比度与清晰度；修复打开系统设置的快捷键（`Ctrl+,`）；新增崩溃捕获机制（Crash Handler）与按屏幕分辨率自适应窗口大小功能。
+- **项目状态自动保存与断点继续 (`Project Resume & Disk-Truth Recovery` - v1.1.4):**
+  - 自动把每台机种进度记录至 `.ssbom_project.json`，次日重启可通过绿色提示横幅或 **`📂 打开进行中的项目...`** 直达步骤 3 / 4，且自动防止覆盖成员已填文件。
+- **UX/UI 全面升级、表格自由自适应 (`Auto-Fit`) 与 1366×768 / 高 DPI 适配 (v1.1.3):**
+  - 全软件 14 张数据表/树均支持双击表头分隔线或右键自适应列宽，并在表格 1.2 输入代码后自动识别机种与联动筛选人员。
+- **SAP R3 跨工厂连接（VN Plant 2200 / CN Plant 2100）与一键上传错误日志 (v1.1.2):**
+  - 内置工厂预设切换与 `P1J` Message Server 直连，帮助菜单支持一键上传诊断日志（`error_logs`）到局域网共享服务器。
+- **越 / 日 / 中三语实时无缝切换（`1,863` 组 1 对 1 同步译文 - v1.1.0):**
+  - 同步 `locales/vi.json`、`locales/ja.json` 与 `locales/zh.json` 共 **`1,863`** 条译文键，运行中实时热切换语言及日期数字显示习惯，且保持 SAP/TC24/Excel 底层格式不变。
 
 ## 1. 安装与更新
 
@@ -44,371 +110,353 @@
 运行以下安装程序：
 
 ```
-\\fstvn01.kdtvn.local\Data\00_KDTVN Common(KDTVN共通)\⑤Production Engineering(製造技術)\Hang muc can luu\Vinh\Pm_sosanhBOM\SSBOM_Manager_Setup_1.1.5.exe
+\\fstvn01.kdtvn.local\Data\00_KDTVN Common(KDTVN共通)\⑤Production Engineering(製造技術)\Hang muc can luu\Vinh\Pm_sosanhBOM\SSBOM_Manager_Setup_1.2.6.exe
 ```
 
-安装后启动软件。版本号显示在窗口右下角（v1.1.4）。
+安装完成后打开软件，右下角状态栏显示当前版本号（**`v1.2.6`**）。
 
 ### 1.2 通过 LAN 更新
 
-当 LAN 上的 `release_update` 文件夹中有更新的版本时，软件会弹出 "Có Phiên Bản Mới Sẵn Sàng!"（有新版本）对话框，显示当前版本、新版本、安装包大小和更新内容。点击 "Tải & Cập Nhật Ngay"（立即更新）进行更新，或点击 "Để sau"（稍后）。
+当 LAN 共享目录 `release_update` 中发布新版本时，软件会自动提示 **“发现新版本！”（Có Phiên Bản Mới Sẵn Sàng!）**，列出当前版本、目标版本、包体积（实际发布包 `v1.2.4 → v1.2.5` 对应 `.mpdelta` 差分包 **`4.58 MB`** / `4,798,777 字节`、变更 `5 个文件` 与 `HASH_ONLY_LAN` 策略）及更新说明。
 
-![软件更新对话框](images/g27_software_update.png)
+- 点击 **“立即下载并更新”**，优先通过 `.mpdelta` + NTFS 硬链接（`os.link`，缺失基线时自动回退至 `.mpupdate` 全量包）极速升级并经 `--wait-for-pid` 平稳重启。
+- 若点击 **“稍后”**，软件将在后台静默预缓存安装包并在下次启动时生效。也可随时在菜单 **“帮助 → 检查更新...”** 手动检查。
 
-此图是用真实的 1.0.7 安装包信息打开对话框后截取的（为便于说明，当前版本写为 v1.0.6）。编写本文时未重新执行自动下载和安装。
+![软件更新对话框（展示 v1.2.4 至 v1.2.5 差分更新）](images/g27_software_update.png)
+
+*(截图按 v1.2.5 发布包元数据模拟弹窗展示；实际在线覆盖更新未在本沙盒中重复触发。)*
 
 ## 2. 示例使用的数据
 
-使用示例文件 `C3MAKO - Copy.zip`：
+本文全部操作演示及最新截图均基于局域网 **Leo DMT** 实际生产数据（`LEO\DMT_BOM`），经**只读复制至本地隔离沙盒**后完整跑通流程（LAN 共享原始文件 `100%` 保持原样未做任何写入）：
 
-| 文件 | 内容 |
+| 项目 / 示例文件 | 实际使用的验证数据 |
 |---|---|
-| `PLM_110C3M3AK0.xlsx` | 从 PLM (Teamcenter) 导出的 BOM，1890 行 |
-| `BOM_110C3M3AK0.xlsm` | 事先做好的示例 BOM。其 CTTT 工作表（2198 行）和 R3 工作表被用作示例的输入数据 |
+| Model 与阶段 | **`Leo`** — **`DMT`** 阶段（文件夹标识 `maT`），包含 2 个衍生机种：**`T10C213NL1`**（*LeoPRT*）与 **`T10C2D3NL1`**（*LeoMFP*） |
+| 基线数据源 (`13/11/2026`) | PLM 原始导出文件（`T10C213NL1` 2,217 行；`T10C2D3NL1` 3,121 行）与 `R3_T10C213NL1_13_11_2026.xls`（725 项物料）/ `R3_T10C2D3NL1_13_11_2026.xls` |
+| 成员 CTTT 数据 | `T10C213NL1` 涉及 **9 名 PE 工程师**（`Chinh_mecha1.1`, `Hung_mecha1.1`, `Khai_mecha1.1`, `KhiemA_mecha1.1`, `Nghia_mecha1.1`, `Nguyet_mecha1.1`, `Phan_mecha1.1`, `Thuan_mecha1.1`, `VietA_mecha1.1`）；`T10C2D3NL1` 共 **10 名 PE 工程师**（含 **`Minh_mecha2.1`**） |
+| 更新数据源 (`19/11/2026`) | 新版 `PLM` 与 `R3_T10C213NL1_19_11_2026.xls`（725 项 R3 物料），用于步骤 4 BOM 增量更新与不整合筛选 |
+| Design Rev List | 真实设计发布清单 **`Leo_DMT_Rev_List_Rev02.xlsx`**（`Ver 02`，发布日期 `2026-11-18`，作者 `大西`，包含 `本体` 与 `梱包` 工作表） |
 
-注意事项：
+安全与测试范围说明：
 
-- 编写本文时未连接 Teamcenter 和 SAP，因此示例中的 R3 文件是从示例 BOM 的 R3 工作表导出的，不是直接从 SAP 导出的文件。
-- 9 名负责人的 CTTT 数据取自示例 BOM 的 CTTT 工作表。示例中的旧账号名被对应到当前人员名单中的账号（例如 `AnQuyDuong` → `Duong_mecha1.2`）。该对应是文档作者的假设，仅用于试运行。
-- 示例的工作目录为 `sample_data\run` 和 `sample_data\run_feat`（试用副本，不是真实数据）。
-- 设置类对话框的截图中，真实的账号和密码已替换为占位符。
+- 设置及邮件窗口中的所有 TC24、SAP 账号密码与个人邮箱已全部掩码处理（如 `<tài khoản TC24>`、`pe_leader@company.local`）。
+- 演练期间始终开启 **测试模式 (Test Mode)**，未向真实收件人发送邮件，也未实时登录 Teamcenter/SAP 服务器。
 
 ## 3. 界面概览
 
-主窗口有顶部工具栏和两个界面："Trưởng Nhóm"（组长）和 "Thành Viên Công Đoạn"（工序成员）。
+主窗口由顶部菜单栏、快捷工具栏以及 **“组长 (Trưởng Nhóm)”** 与 **“工序成员 (Thành Viên Công Đoạn)”** 两大工作区组成；底部状态栏集成 **`📋 日志 (Ctrl+L)`** 实时日志停靠面板开关、TC24 / SAP R3 状态灯及版本标识 **`v1.2.6`**。
 
-工具栏按钮："Tải BOM (PLM/SAP)"、"Quản lý Bộ lọc BOM PLM"、"Áp dụng bộ lọc cho file có sẵn"、"Cập nhật BOM mới (PLM & R3)"、"Quản lý Trưởng nhóm"、"Nhập liệu Thành viên"、"Giao diện: Sáng [Ctrl+T]"。
+- **帮助菜单 (`帮助`):** **`使用指南 (F1)`**、**`检查更新...`**、**`打开错误日志目录 (Crash Logs)...`**、**`向服务器发送诊断日志 (00_KDTVN Common)`**、**`关于软件...`**。
+- **工具栏按键：** `下载 BOM (PLM/SAP)`、`管理 PLM BOM 过滤器`、`对现有文件应用过滤器`、`更新最新 BOM (PLM & R3)`、`🔍 CTTT_Total 差异快速查看`、`✅ 导入与比对 Rev 清单`、工作区切换、主题切换 `[Ctrl+T]` 与语言下拉框（`Tiếng Việt` / `日本語` / `中文`）。
+
+| 快捷键 | 快速打开功能 |
+|---|---|
+| `Ctrl+D` | 自动下载 BOM (PLM Teamcenter / SAP R3) |
+| `Ctrl+B` | 打开 **PLM BOM 过滤器管理 (`BolocBom`)** |
+| `Ctrl+Shift+B` | 打开 **对磁盘现有 PLM 文件应用过滤器** |
+| `Ctrl+U` | 打开 **更新最新 BOM (`PLM` & `SAP R3`)** |
+| `Ctrl+Shift+V` | 打开 **CTTT / R3 / PLM 数量差异快速查看与 K列保存** |
+| `Ctrl+Shift+R` | 打开 **导入与比对设计 Rev List (DMT/PMT) vs R3 `RevLev`** |
+| `Ctrl+T` | 实时切换 **明亮 / 暗色主题** |
+| `Ctrl+L` | 显示 / 隐藏窗口底部的 **运行日志面板 (`Log Dock`)** |
+| `Ctrl+,` | 打开 **系统设置** 对话框（5 个标签页） |
+| `F1` | 打开 **三语交互式使用指南 (HTML)** |
+| `Alt+F4` | 退出软件 |
 
 ### 3.1 明亮/暗色主题与多语言实时切换（Tiếng Việt / 日本語 / 中文）
 
-- **切换明亮/暗色主题：** 点击工具栏的主题按钮或按 `Ctrl+T` 切换，也可在“系统设置”的“界面主题 (UI Theme)”标签页中选择，无需重启即可生效。
-- **切换界面语言（`Tiếng Việt` / `日本語` / `中文`）：** 可在顶部工具栏右侧的语言下拉框、顶部菜单栏“语言 (Language)”或“系统设置 → 界面主题 (UI Theme)”中直接选择简体中文、日语或越南语。主窗口、所有工作区标签页及当前打开的对话框都会立即更新为所选语言。
+- **明亮 / 暗色 / 跟随 Windows 系统主题：** 点击工具栏主题按钮或按 **`Ctrl+T`** 可在明亮 (*Slate Industrial*) 与暗色模式间即时切换；在“系统设置 → 界面与语言”中还可选第三项 **跟随 Windows 系统设置**。
+- **三语实时热切换（`Tiếng Việt` / `日本語` / `中文`）：** 通过工具栏右上角下拉框、顶部“语言 (Language)”菜单或系统设置切换语言后，全软件 **`1,863`** 条译文会在不重启的情况下立即更新主界面及全部已打开弹窗。
 
-![简体中文主界面](images/g29_i18n_zh.png)
+![日语界面主窗口（显示 Leo DMT 项目）](images/g28_i18n_ja.png)
 
-![简体中文系统设置对话框](images/g31_settings_zh.png)
+![日语界面系统设置（主题与显示语言页签）](images/g30_settings_ja.png)
 
-![暗色主题：建立项目界面](images/g25_dark_step1.png)
+![简体中文界面主窗口（显示 Leo DMT 项目）](images/g29_i18n_zh.png)
 
-![暗色主题：汇总 BOM 比较界面](images/g26_dark_step4.png)
+![简体中文界面系统设置（主题与显示语言页签）](images/g31_settings_zh.png)
+
+![暗色主题：步骤 1 建立 Leo DMT 项目](images/g25_dark_step1.png)
+
+![暗色主题：步骤 4 Leo DMT 主 BOM 比较看板](images/g26_dark_step4.png)
 
 ### 3.2 系统设置
 
-通过菜单 "Hệ thống" → "Cấu hình hệ thống"（快捷键 `Ctrl+,`）打开。共有 5 个标签页。
+通过菜单 **系统 → 系统设置**（**`Ctrl+,`**）打开，包含 **5 个标签页**：
 
-**Teamcenter TC24：** 门户 URL、账号、密码、浏览器、无界面运行 (Headless)、等待时间。带 "Kiểm tra kết nối TC24"（检查连接）按钮。
+**1. Teamcenter TC24：** 门户地址、账号、密码、浏览器、无头模式 (Headless)、超时等待与“检查 TC24 连接”按钮。
 
-![TC24 设置](images/g20_settings_tc24.png)
+![Teamcenter TC24 配置页签](images/g20_settings_tc24.png)
 
-**SAP R3：** System Description、SAP Client、SAP 账号和密码、语言、Plant、BOM Usage、Alternative、`saplogon.exe` 路径。带 "Kiểm tra kết nối SAP GUI" 按钮。
+**2. SAP R3：** 顶部新增 **工厂配置预设 (Preset)**，可一键切换 **VN (`KDTVN - 越南工厂 Plant 2200`)** 与 **CN (`Plant 2100`)**；下方包含 System ID (`P1J(ERP60-AWS)-VN`)、Client (`100`)、SAP 用户与密码、语言 (`EN`)、Plant (`2200`)、BOM Usage (`pp01`)、Alternative (`01`)、`saplogon.exe` 路径与“检查 SAP GUI 连接”按钮。
 
-![SAP R3 设置](images/g21_settings_sap.png)
+![SAP R3 配置页签（带 VN/CN 工厂预设）](images/g21_settings_sap.png)
 
-**Đường dẫn Dữ liệu（路径）：** 项目根目录、Master Fix Serial Tool 文件、报告输出目录、共用人员数据库 (SQLite)、LAN 更新目录。
+**3. 路径与邮件（数据路径）：** 项目根目录、Master Fix Serial Tool、报告输出目录、局域网共享人员数据库 (`ssbom_master.db`) 及 LAN 自动更新目录。
 
-![路径设置](images/g22_settings_paths.png)
+![数据路径配置页签](images/g22_settings_paths.png)
 
-**Giao diện (UI Theme)：** 选择明亮或暗色主题。
+**4. 界面与语言 (UI Theme)：** 在同一页签内集中提供 **界面主题**（浅色 / 深色 / 跟随 Windows 系统）与 **显示语言**（`Tiếng Việt` / `日本語` / `中文`），无需重启即时热重载。
 
-![主题设置](images/g23_settings_theme.png)
+![界面主题与显示语言配置页签](images/g23_settings_theme.png)
 
-**Email Mẫu Form：** "Chế độ Thử nghiệm"（测试模式）、测试收件人、默认发件人，以及 LAN 上模板文件的路径（机种字典、`formnguoidung.xlsm`、`form_ssbom.xlsm`）。
+**5. 邮件与模板 (Email Mẫu Form)：** 开关 **测试模式 (Test Mode)**、测试收件人 (To/CC) 与局域网标准表单模板路径（`file_loaimay_nhommail.xlsx`、`formnguoidung.xlsm`、`form_ssbom.xlsm`）。
 
-![邮件设置](images/g24_settings_email.png)
+![邮件及标准模板配置页签](images/g24_settings_email.png)
 
-测试模式开启时，所有邮件都会转发给测试人员，而不是发给真实收件人（见 4.5、4.17 和第 6 节）。正式使用时需关闭。
+提示：测试模式开启期间所有发出邮件均会转向测试收件人（见 4.5、4.17 及第 6 节）；正式运行请关闭测试模式。
 
 ## 4. 组长的操作流程
 
-"Trưởng Nhóm" 界面有 4 个标签页："1. Lập Dự Án & Phân Công"（建立项目与分工）、"2. Tải & Xử Lý Nguồn BOM"（获取并处理 BOM 来源）、"3. Theo dõi tổng hợp file của phụ trách"（跟踪负责人文件）、"4. So Sánh BOM Tổng & Báo Cáo"（汇总 BOM 比较与报告）。
+“组长”工作区按 **`1. 项目设置 & 人员分配`**、**`2. 获取 & 处理BOM数据源`**、**`3. 跟踪与汇总负责人文件`**、**`4. 主BOM对比 & 报告`** 四个顺序标签页推进，顶部始终显示 4 张进度 KPI 卡和 3 个快捷操作按钮。
 
 ### 4.1 步骤 1. 建立项目与分工
 
-1. 在 "Model máy" 选择 `Virgo`。机种代码 `110C3M3AK0` 在 "1.2 Danh sách Mã Máy" 表中。根目录设为 `sample_data\run`。
-2. 在 "1.3 Phân Công Nhân Sự Phụ Trách" 表中选择 9 名负责人，并分配工序（DRUM、LSU、DLP、IMAGE、FUSER、DP、ISU、HONTAI、FRAME UNIT）。
-3. 点击 "Khởi Tạo Thư Mục && Phân Công"。
+**Leo DMT** 多衍生机型联合演练步骤：
 
-![步骤 1：项目设置](images/e01_step1_setup.png)
+1. 在 **1.1** 选择 Model：`Leo`，生产阶段：**`DMT`**（对应目录后缀 `maT`），并选定根目录。
+2. 在 **1.2** 机种代码表中同时加入 **`T10C213NL1`**（*LeoPRT*）与 **`T10C2D3NL1`**（*LeoMFP*）。
+3. 在 **1.3** 人员分配表勾选负责 Leo 的 **10 名工程师**（`Chinh_mecha1.1`, `Hung_mecha1.1`, `Khai_mecha1.1`, `KhiemA_mecha1.1`, `Minh_mecha2.1`, `Nghia_mecha1.1`, `Nguyet_mecha1.1`, `Phan_mecha1.1`, `Thuan_mecha1.1`, `VietA_mecha1.1`，其中 `Minh_mecha2.1` 仅对应 *LeoMFP*）。
+4. 点击 **“Khởi Tạo Thư Mục && Phân Công”**（创建目录并分工）。
 
-软件提示：
+![步骤 1：配置 Leo DMT 多衍生机种项目与人员](images/e01_step1_setup.png)
 
-> Đã tạo xong danh sách BOM và các gói file CTTT của phụ trách được phân lập theo từng dòng máy: Model 'Virgo': 1 mã máy
-> Cấu trúc: <Thư mục gốc>\<Tên Model>\<Mã máy>\<Tên phụ trách>.xlsm
+软件按机种分类精准生成文件包（`T10C213NL1` 9 份，`T10C2D3NL1` 10 份），结构为 `<根目录>\Leo\<机种代码>\<负责人>.xlsm`：
 
-（含义：已按机种生成负责人的 CTTT 文件包。结构为 <根目录>\<Model 名>\<机种代码>\<负责人名>.xlsm）
+> Đã tạo xong danh sách BOM và các gói file CTTT của phụ trách được phân lập theo từng dòng máy: Model 'Leo': 2 mã máy
+> Cấu trúc: `<Thư mục gốc>\Leo\<Mã máy>\<Tên phụ trách>.xlsm`
 
-![步骤 1：创建之后](images/e02_step1_created.png)
+![步骤 1：创建完成的 Leo DMT 机种目录](images/e02_step1_created.png)
 
-在 `Virgo\110C3M3AK0\` 中生成 9 个 `<账号>.xlsm`（Chien_mecha1.2、Duong_mecha1.2、Hung_mecha1.1、Ly_mecha1.2、Nhung_mecha1.2、Thai_mecha1.2、Thuong_mecha1.2、Tu_mecha1.2、VietE_mecha1.2）。这些文件复制自 `formnguoidung.xlsm`。
+**次日继续未完成项目 (`ResumeProjectDialog`)：**
 
-**次日继续未完成的项目（v1.1.4）：** 当项目在步骤 3 中途暂停（例如等待负责人提交 `110C103NL0` 的 CTTT 文件），次日重新打开软件时，组长无需重做步骤 1 和步骤 2，可通过以下任一方式直接继续：
-- 点击 1.1 区域绿色提示条上的**“从步骤 3 继续：跟踪与汇总 CTTT ➔”**按钮；
-- 点击 1.1 区域的**“📂 打开进行中的项目...”**按钮，从列表中选择项目并直接跳转到目标步骤；
-- 或直接点击顶部向导栏的**“3. 跟踪负责人文件”**标签页 / 右上角的**“检查 CTTT 进度”**快捷按钮。
+- 再次启动时，可通过 1.1 绿色检测条一键续接进度，或点击 **`📂 打开进行中的项目...`** 使用快速搜索、隐藏草稿/备份复选框、打开目录、删除项目、一键清理垃圾、从磁盘选取父文件夹加载多机种，并选定目标跳转步骤后点击 **`▶ Tiếp Tục Dự Án Đã Chọn`**。
+
+![打开进行中的项目对话框（已扫描出 2 台 Leo DMT）](images/g36_resume_project.png)
 
 ### 4.2 管理 Model 与机种代码
 
-点击 1.1 中的 "Quản lý Model & Mã máy..."。对话框分三部分：选择 Model 和生产阶段；该 Model 已登记的 4 位机种代码列表（例如 Virgo 有 10 个）；各部门负责人邮件组（To、CC1、CC2…）。按钮："Tạo Model Mới"（新建 Model）、"Tải lại Excel"、"+ Bổ sung mã vào Model"、"Lưu Nhóm Mail Vào Từ Điển"、"Đưa Danh Sách Mã Này Vào Bảng 1.2"、"Chọn Model Này"。
+点击 1.1 中的 “Quản lý Model & Mã máy...” 可管理机型与阶段字典、4 位代码列表及各部门邮件发送组（To/CC1/CC2...）。
 
-![Model 与机种代码管理](images/g16_model_manager.png)
+![Model 与机种代码管理对话框](images/g16_model_manager.png)
 
-### 4.3 人员管理
+### 4.3 人员名单管理（Roster Management）
 
-点击 1.3 中的 "Quản lý nhân sự..."。"Danh mục Nhân sự Kỹ thuật Sản xuất"（生产技术人员名册）列出成员（示例中为 47 人），可按姓名或账号搜索、按部门筛选，并有 "Chỉ đang hoạt động"（仅在岗）筛选。右侧详细信息表单带有 "+ Thêm thành viên mới"、"Cập nhật thông tin"、"Xóa thành viên"、"Làm mới ô nhập" 按钮。下方有 "Đồng bộ & Nạp lại từ CSDL"、"Nạp lại từ Excel (Refresh)"、"Ghi sang Danhsachthanhvien.xlsm"、"Mở File Excel"。共用数据保存在网络数据库 `ssbom_master.db` 中。
+点击 1.3 中的 “Quản lý nhân sự...” 打开连接共享库 `ssbom_master.db` 的工程人员名册。支持按姓名/账号检索、按部门与 **`Loại máy`（机种）** 筛选、双击或表单编辑并自动暂存（`_dirty_records` 琥珀色高亮且切换成员不丢失）、按住 `Ctrl`/`Shift` 多行批量编辑及一键 **`💾 Cập nhật tất cả (N)`** 事务写入 SQLite / 导出 Excel。
 
-![人员管理](images/g15_roster.png)
+![人员名单管理对话框](images/g15_roster.png)
 
 ### 4.4 扫描 PCD 计划
 
-点击 1.1 中的 "Quét Kế Hoạch PCD"。对话框分三部分：月度生产计划信息（年、月、计划 Excel 文件；按钮 "Tải Tự Động Từ SharePoint"、"Mở SharePoint PCD..."、"Quét Dữ Liệu"）；找到的新机种代码列表；创建文件夹与邮件通知设置。最下方的 "Khởi Tạo Thư Mục & Sinh Gói File Làm Việc Cho Mã Đã Chọn" 为所选代码创建文件夹。
+点击 1.1 中的 “Quét Kế Hoạch PCD” 可从月度生产计划 Excel（支持 SharePoint 自动拉取或本地选择）扫描新增机种并批量初始化文件夹与任务包。
 
-![PCD 计划扫描](images/g17_pcd_scan.png)
+![PCD 计划扫描对话框](images/g17_pcd_scan.png)
 
-编写本文时没有真实的计划文件，因此未执行此功能。图中为无数据状态。
+*(编写本文时未接入实际计划表，图像展示未载入数据时的真实界面。)*
 
 ### 4.5 向负责人发送分工邮件
 
-点击 1.1 中的 "Gửi Mail Phụ Trách"。软件打开邮件预览窗口（收件人、抄送、主题、HTML 正文），带有 "Mở trong Microsoft Outlook" 和 "Gửi trực tiếp qua Outlook" 按钮。
+点击 1.1 中的 “Gửi Mail Phụ Trách”，软件按产品线自动整理收件人与标准化通知正文，提供富文本编辑器及“在 Microsoft Outlook 中打开” / “直接通过 Outlook 发送”按钮。
 
-![分工邮件](images/g18_mail_assign.png)
+![向负责人发送分工邮件预览（测试模式开启）](images/g18_mail_assign.png)
 
-图中测试模式已开启，邮件转发给测试人员，正文开头注明了正式运行时的实际收件人。编写本文时未发送真实邮件。
+*(测试模式启用时正文顶端显示重定向提示及正式收件人列表；编写本手册时未发送真实邮件。)*
 
 ### 4.6 步骤 2. 获取并处理 BOM 来源
 
-"2.2 Bảng Trạng Thái Nguồn Dữ Liệu" 表中，PLM TC24 与 SAP R3 CS12 两列起初都显示 "Thiếu file"（缺少文件）。表格下方有按钮："Tải BOM Tự Động (PLM TC24 / SAP R3)"、"Nạp Tệp Sẵn Có Từ Ổ Đĩa"、"Lọc BOM TC24 Level 1..6 & Sao Lưu"、"Cấu Hình Bộ Lọc BOM"、"Tạo Lọc Trực Quan"、"Lọc Lại File Có Sẵn..."、"Làm mới trạng thái"。
+初始状态下“2.2 数据源状态表”两列均显示 `Thiếu file`（缺少文件），下方集成下载、本地导入、Level 1..6 过滤备份、规则配置、BOM 树编辑与重过滤功能。
 
-![步骤 2：尚未加载文件](images/e03_step2_before.png)
-
-导入来源文件有两种方式：从 PLM/SAP 自动下载（4.7），或读取磁盘上已有的文件（4.8）。
+![步骤 2：尚未加载文件前的状态](images/e03_step2_before.png)
 
 ### 4.7 从 PLM (Teamcenter) 和 SAP R3 自动下载
 
-点击步骤 2 中的 "Tải BOM Tự Động (PLM TC24 / SAP R3)"，或工具栏的 "Tải BOM (PLM/SAP)"（`Ctrl+D`）。对话框顶部有 3 步说明：
+点击步骤 2 按钮或工具栏 **`Ctrl+D`** 打开三步下载向导：
 
-1. 把机种代码/BOM 代码列表粘贴到下方输入框。
-2. 如需从 SAP R3 下载，选择生效日期（Teamcenter TC24 总是自动获取最新 BOM，不需要日期）。
-3. 点击底部栏中的按钮开始下载。
+1. 粘贴机种清单（带日期后缀的编码会自动规范化为 10 位编码），或点击 **`🔍 扫描并加载代码...`**、**`📁 同步至机种文件夹...`**（自动把散落的 `PLM_*`/`R3_*` 分配到已建目录并归档旧版至 `capnhat/old/`），亦可使用绿色检测横幅一键导入（如 `2/2 个新机种目录` ➔ **`🆕 加载 2 个新代码`** / **`⚡ 全部加载 (2)`** / **`📂 详情...`**）。
+2. 在配置区可开启下载后自动 **`BolocBom`** 裁剪；在 **Siemens Teamcenter (TC24)** 页签可勾选 14 列标准化与 **`Iris*` Second Source (`3V...`) 自动抓取合并**；在 **SAP R3** 页签可设定 `Plant` / `Usage` / `Alt` / 生效日期、勾选 **`按代码单独指定生效日期`** 及 **`下载完成后自动退出账号并关闭 SAP GUI`**。
+3. 底部栏支持并行下载 PLM & R3 或单独下载，并提供 **`📤 发送错误日志`** 及 **`🔄 立即打开继承BOM更新`** 快捷入口。
 
-![下载对话框：Teamcenter 标签页](images/g01_plm_download_tc24.png)
+![自动下载 BOM 对话框：Teamcenter TC24 标签页](images/g01_plm_download_tc24.png)
 
-组成部分：
+![自动下载 BOM 对话框：SAP R3 标签页](images/g02_plm_download_sap.png)
 
-- "Dòng máy / Model"：默认 "Tự động nhận diện theo mã BOM"（按 BOM 代码自动识别；从 v1.0.8 起支持 `T10C172US0`、`P10...` 等 Prototype / DMT / PMT 试制代码，并自动识别 `0C17..0C2F` 范围的 Leo 机种）。
-- 复选框 "Tự động áp dụng Bộ lọc BOM (BolocBom) theo từng loại máy ngay sau khi tải"（下载后立即按机种自动应用 BOM 过滤器）。
-- "Quét Nạp mã..."、"Dán từ Clipboard"、"Xóa hết"：输入代码列表。机种文件夹中已有代码时，会提示 "Tìm thấy 1 mã BOM trong thư mục Virgo" 并出现 "Nạp tất cả (1)" 和 "Chi tiết..." 按钮。
-- 标签页 "Siemens Teamcenter (TC24)"：TC24 账号，以及 PLM 的 "Tự động chuẩn hóa 14 cột tiêu chuẩn"（自动规范为 14 个标准列）。在 v1.0.9 中，TC24 下载直接从 BOM 树根节点（Root Assembly）导出，跳过易导致虚拟表格卡死的 Select All 操作，并在批量下载大型 BOM（>6,000 行）时为每个代码隔离独立的 Edge 浏览器会话。
-- 标签页 "SAP R3"："Mã nhà máy (Plant)"、"BOM Usage"、"Alternative (Alt)"、"Ngày hiệu lực"（生效日期）。
-- 底部栏："Tải đồng thời cả PLM & SAP R3"（同时下载）、"Chỉ tải BOM PLM (TC24)"、"Chỉ tải BOM SAP R3"、"Đóng"。
+![目录与项目机种代码扫描界面](images/g03_bom_scan.png)
 
-![下载对话框：SAP R3 标签页](images/g02_plm_download_sap.png)
-
-账号、密码和连接参数取自 "Cấu hình hệ thống"（3.2）。请先填写并点击 "Kiểm tra kết nối"。
-
-**未执行：** 从 Teamcenter 和 SAP 实际下载需要账号和网络连接，因此编写本文时只打开了对话框并截图。以上说明依据实际界面，并非来自一次成功的下载。
-
-**按文件夹或项目扫描机种代码：** "Quét Nạp mã..." 会打开扫描对话框，从某个文件夹或当前项目中识别机种代码，并显示每个代码是否已有 PLM 文件和 R3 文件。有快捷筛选 "Tất cả"、"Chỉ thiếu R3"、"Chỉ thiếu PLM"、"Đã đủ cả 2"，以及 "Lọc lại file có sẵn..." 和 "Nạp vào danh sách tải" 按钮。
-
-![机种代码/BOM 扫描](images/g03_bom_scan.png)
+*(编写本指南时未实时登录 TC24 与 SAP 服务器，截图用于记录 Leo DMT 项目上下文中的真实弹窗布局。)*
 
 ### 4.8 读取磁盘上已有的 BOM 文件
 
-1. 点击 "Nạp Tệp Sẵn Có Từ Ổ Đĩa"，选择 PLM 文件和 R3 文件。
-2. 软件提示 "Đã nạp và phân tuyến 2 tệp vào các thư mục máy tương ứng."（已将 2 个文件加载并分配到对应机种文件夹），两列变为 "Sẵn sàng"（就绪）（PLM 123 KB，R3 175 KB）。
+1. 点击 **“Nạp Tệp Sẵn Có Từ Ổ Đĩa”** 导入 **`13/11/2026`** 基线源文件：`T10C213NL1`（生 PLM `2,217` 行 `543,172 字节` + `R3_T10C213NL1_13_11_2026.xls` `212,714 字节`）与 `T10C2D3NL1`（生 PLM `3,121` 行 + R3），两台状态均切换为 **`Sẵn sàng`**（就绪）。
 
-![步骤 2：文件已加载](images/e04_step2_imported.png)
+![步骤 2：从磁盘导入两台 Leo 基线源文件后](images/e04_step2_imported.png)
 
-3. 点击 "Lọc BOM TC24 Level 1..6 & Sao Lưu"。软件提示 "Đã hoàn thành lọc BOM Level 1..6 và sao lưu 1 tệp vào backupTC14full/."（已完成 Level 1..6 过滤，并将 1 个文件备份到 backupTC14full/）。
+2. 点击 **“Lọc BOM TC24 Level 1..6 & Sao Lưu”**，原文件备份至 `backupTC14full/` 并按 **`Leo` 的 49 条 `BolocBom` 规则** 完成裁剪：
+   - **`T10C213NL1`**：`2,217 行 → 939 行`（裁剪掉 **1,278 行子件**，体积降至 `61,528 字节`）。
+   - **`T10C2D3NL1`**：`3,121 行 → 1,207 行`（裁剪掉 **1,914 行**）。
 
-本次运行中，PLM 文件过滤前 1890 行，过滤后 1878 行。
-
-![步骤 2：过滤之后](images/e05_step2_filtered.png)
+![步骤 2：应用 Leo 49 条规则过滤 Level 1..6 之后](images/e05_step2_filtered.png)
 
 ### 4.9 设置 PLM BOM 过滤器 (BolocBom)
 
-过滤器是一份清单，列出按机种展开 PLM BOM 时需要排除的子装配/零件。点击工具栏的 "Quản lý Bộ lọc BOM PLM"，或步骤 2 中的 "Cấu Hình Bộ Lọc BOM"。
+通过工具栏（**`Ctrl+B`**）或步骤 2 打开，左侧列出各机型规则数量（例如 **`Leo (49 条规则)`**，已有快照带 **`🌳`** 徽标），右侧展示 `Full`/`Part` 规则明细及新增表单，底部包含 **`🌳 在 BOM 树上查看/编辑...`** 等按键。
 
-对话框构成：左侧为机种列表（带规则数，例如 Virgo 77 条规则）；右侧为规则表（零件/装配名称、匹配方式 "Chính xác (Full)"（完全匹配）或 "Chứa từ (Part)"（包含匹配）、零件代码、备注、编辑/删除按钮）；"Thêm Mới Quy Tắc Lọc"（新增规则）表单。数据集中保存在 LAN 共用数据库中（右上角的 "LAN Server (UNC)" 标识）。
+![PLM BOM 过滤器管理对话框（Leo 49 条规则）](images/g04_filter_config.png)
 
-底部按钮："Áp Dụng Cho File Có Sẵn..."、"Tạo Lọc Trực Quan Từ Cây BOM..."、"Nhập từ Excel (Sheet BolocBom)"、"Xuất ra Excel"、"Khôi Phục Mặc Định"、"Đóng"。
+### 4.10 在 BOM 树上直接查看与编辑过滤规则
 
-![BOM 过滤器设置](images/g04_filter_config.png)
+点击 **`🌳 在 BOM 树上查看/编辑...`** 即可直接从 LAN 共享数据库（`ssbom_master.db`）的 gzip 快照秒开 **`Leo`** 的分级 BOM 树，绑定 `rule.id` 精准修改并增量保存（`diff-save`），并在标签页 2（**`📋 未匹配规则`**）查看或清理不适用于当前衍生树的其他规则。
 
-### 4.10 从 BOM 树创建可视化过滤器
-
-点击步骤 2 中的 "Tạo Lọc Trực Quan"。对话框可以加载 PLM Full 文件（"Nạp Tệp BOM PLM Full"），按层级 (Level) 显示 BOM 树，用 "Cấp 1-2"、"Mở rộng tất cả"、"Thu gọn tất cả" 展开/折叠，搜索，并直接勾选需要排除的 Phantom 或装配。"Quy Tắc Lọc Áp Dụng" 列显示每一行当前应用的规则。底部栏显示零件总数、过滤后零件数和被规则命中的组件数；"Lưu Vào Bộ Lọc Của Model" 把选择保存为规则。
-
-![可视化过滤器](images/g05_visual_builder.png)
-
-示例中，`110C3M3AK0` 的 PLM 树有 1,889 个零件；应用 Virgo 的 77 条规则后，21 个组件被规则命中，对话框中显示剩余 1,879 个零件。
+![BOM 树上直接查看编辑 Leo 规则与未匹配规则页签](images/g34_visual_builder_edit_tree.png)
 
 ### 4.11 对已有文件应用过滤器
 
-适用于磁盘上已有 PLM 文件、只需重新运行过滤器而不必从 Teamcenter 重新下载的情况。点击工具栏的 "Áp dụng bộ lọc cho file có sẵn"，或步骤 2 中的 "Lọc Lại File Có Sẵn..."。
+通过工具栏（**`Ctrl+Shift+B`**）或步骤 2 打开，直接对磁盘上的 `PLM_*.xlsx` 再次应用裁剪规则。以 `PLM_T10C213NL1.xlsx` 原文件副本（`Leo` 49 条规则）实测：**`2,217 行 → 939 行（共删除 1,278 行子组件）`**，并自动在 `backup_before_filter/` 生成带时间戳备份。
 
-1. 选择来源：扫描整个文件夹，或选择一个或多个 Excel 文件。可选择是否扫描子文件夹，以及是否只识别以 "PLM_" 开头的文件。
-2. 选择机种（也可由软件按文件名/文件夹名自动识别）。对话框会显示正在应用的规则数（例如 "Có 77 quy tắc đang áp dụng cho [Virgo]"）。
-3. 选择写入方式："Tự động tạo bản sao lưu (.bak) trước khi cắt tỉa"（处理前自动备份），以及 "Ghi đè trực tiếp lên tệp gốc"（直接覆盖原文件）或 "Lưu thành tệp mới (*_filtered.xlsx)"（另存为新文件）。
-4. 点击 "Bắt Đầu Lọc BOM"。
+![对已有 PLM 文件应用过滤器：执行前](images/g06_standalone_before.png)
 
-![对已有文件过滤：运行前](images/g06_standalone_before.png)
-
-对话框中有提示：只能继续删除文件中仍存在的行；已从文件中删除的行不会自动恢复，需要用备份文件或重新从 Teamcenter 下载。
-
-在示例 PLM 文件副本上的运行结果：
-
-> Hoàn tất (77 quy tắc): Ban đầu 1,890 dòng -> Còn lại 1,878 dòng (Đã cắt 12 dòng linh kiện con).
-> Kết thúc: Đã xử lý 1/1 tệp (1 thành công, 0 lỗi). Tổng số dòng đã cắt tỉa: 12 dòng.
-
-（含义：完成（77 条规则）：原 1,890 行 → 剩余 1,878 行（删除 12 行子零件）。已处理 1/1 个文件（成功 1，错误 0）。共删除 12 行。）
-
-覆盖前软件会创建备份（`PLM_110C3M3AK0_<日期时间>.xlsx`，位于 `backup_before_filter` 文件夹）。
-
-![对已有文件过滤：运行后](images/g07_standalone_after.png)
+![对已有 PLM 文件应用过滤器：执行后（2,217行 → 939行）](images/g07_standalone_after.png)
 
 ### 4.12 步骤 3. 负责人录入（"Thành Viên Công Đoạn" 界面）
 
-此部分由各工程师在自己的电脑上完成。示例中在同一台电脑上依次用各账号操作。
+工程师在“工序成员”界面打开个人分配文件并录入物料明细：
 
-1. 打开自己的分配文件（"Mở file phân công..."）。界面显示负责人、机种代码、部门，以及状态 "CHƯA HOÀN THÀNH (Q2 TRỐNG)"（未完成，Q2 为空）。
-2. 在标签页 "1. Linh kiện CTTT (A:N)" 录入零件清单（"Thêm dòng" 或 "Nhập từ Excel/CSV..."）。
+1. 点击 **“Mở file phân công...”**（或 “Chọn thư mục máy...”）打开 `T10C213NL1` 的 **`Nguyet_mecha1.1.xlsm`**；若文件只读锁定可点击 **`Mở khóa chỉnh sửa file`**（Unlock）解锁。
+2. 分配栏顶部自带 **5 枚快捷辅助按钮**（`Nạp PLM & R3 đối chiếu...`、`Cập nhật BOM (PLM/R3)...`、`🔍 Xem Nhanh Sai Khác CTTT`、`✅ So Sánh Rev List`），便于工程师自助对账。
+3. 成员工作区包含 **3 个标签页**：
+   - **标签页 1 `1. Linh kiện CTTT (A:N)`**：支持 `Thêm dòng`、`Nhập từ Excel/CSV...` 与从 Excel 直接 **`Dán Clipboard`** 粘贴（`Nguyet_mecha1.1` 在 `T10C213NL1` 录入 **182 行**，在 `T10C2D3NL1` 录入 **193 行**）。
 
-![步骤 3：录入零件](images/e07_member_entered.png)
+![成员界面：Nguyet_mecha1.1 已录入 182 行 CTTT](images/e07_member_entered.png)
 
-3. 点击 "Kiểm tra Sơ bộ (Self-Check PLM & R3)"，与 PLM、R3 核对数量。
+   - **标签页 2 `2. Quản lý MSI (35 Unit)`**：管理 35 单元及主机 Barcode 与 MSI 3 位固定字符（配快速编辑区与一键更新按钮）。
+   - **标签页 3 `3. Nhãn LCP 7980 / 7990`**：管理 LCP 7980 标签、高压 7990 标签及贴附位置/检查规格说明。
 
-![步骤 3：Self-Check 之后](images/e08_member_selfcheck.png)
+![成员界面 标签页2（MSI 35 单元管理）与标签页3（LCP 7980/7990 标签）](images/g38_member_msi_label.png)
 
-4. 点击 "Xác nhận Hoàn Thành (đóng dấu Q2 = OK)"。如果有差异零件尚未填写 "Giải thích"（说明），软件会询问是否继续。同意后提示：
+4. 点击 **“Kiểm tra Sơ bộ (Self-Check PLM & R3)”** 进行个人预对账（共用件出现 `NG` 的原理说明见第 6 节）。
 
-> Đã đóng dấu Q2 = OK và lưu file thành công!
+![成员界面：执行 Self-Check 预核对后](images/e08_member_selfcheck.png)
 
-（已写入 Q2 = OK 并保存文件）
+5. 点击 **“Xác nhận Hoàn Thành (Đóng dấu Q2 = OK)”** 写入 `CTTT!Q2 = OK` 并保存文件。
 
-![步骤 3：确认完成之后](images/e09_member_submitted.png)
-
-示例中 9 名负责人的零件数分别为：Duong 312、Ly 481、Nhung 356、Hung 87、VietE 109、Tu 210、Thai 281、Chien 307、Thuong 55（合计 2198）。
+![成员界面：确认完成并盖章 Q2 = OK](images/e09_member_submitted.png)
 
 ### 4.13 跟踪与汇总（标签页 3）
 
-标签页 3 列出每位负责人的文件状态。点击 "Quét trạng thái ngay" 刷新。
+组长端标签页 3 提供按机种筛选、`Quét trạng thái ngay`、`Đồng bộ DS Phụ trách`（同步增删人员并移走被取消成员文件至 `phutrach/old_removed/`）及 **`Tự động quét mỗi 15 giây`**（每 15 秒自动刷新）。
 
-当 9 个文件的 Q2 都为 OK 时，状态栏显示 "Hoàn tất 100% (9/9 file đạt OK). Sẵn sàng tổng hợp dữ liệu."，"TỔNG HỢP DỮ LIỆU THÀNH VIÊN" 按钮变为可点击。
+当 Leo DMT 全部 **19/19 份文件**（`T10C213NL1` 9 份 + `T10C2D3NL1` 10 份）均为 `Q2 = OK` 时，点击 **“TỔNG HỢP DỮ LIỆU THÀNH VIÊN”** 共汇总 **`1,662 行`** 实际组件（`T10C213NL1` **724 行**［Chinh 88, Hung 62, Khai 0, KhiemA 11, Nghia 45, Nguyet 182, Phan 15, Thuan 129, VietA 192］；`T10C2D3NL1` **938 行**［含 `Minh_mecha2.1` 118 行］）。
 
-![步骤 3（组长）：9/9 OK](images/e11_step3_all_ok.png)
+![步骤 3（组长）：19/19 份文件均已 OK，就绪可汇总](images/e11_step3_all_ok.png)
 
-点击 "TỔNG HỢP DỮ LIỆU THÀNH VIÊN"。示例中的结果为 2198 行。从 v1.0.7 起，只有 Q2 = OK 的文件才算已提交；刚从模板创建、尚未录入零件的文件仍显示 "Chưa hoàn thành"。"Số LK" 列是实际零件数（按零件代码统计）。
+### 4.14 步骤 4. 状态看板总览、快速检索与单台/批量生成汇总 BOM（标签页 4）
 
-### 4.14 步骤 4. 创建汇总 BOM 文件（标签页 4）
+4.1 区域呈现双列看板（**`⏳ Chưa có BOM Tổng`** / **`✅ Đã có BOM Tổng`**）、快速搜索栏、模板切换（**`Form chuẩn PE (form_ssbom.xlsm)`**［11 列 `A..K` 标准，100% 保留 VBA 与数据透视表］或 **`Form hiện đại (Python)`**）及批量创建控件。
 
-标签页 4 的 "4.1 Khởi Tạo File So Sánh BOM Tổng"，机种代码 `110C3M3AK0`。创建前状态栏显示 "Chưa tạo file BOM tổng hợp."（尚未创建汇总 BOM）。
+先生成 `T10C2D3NL1` 后再生成 `T10C213NL1`，生成 **`BOM_T10C213NL1.xlsm`**（**`1,442,242 字节`** / `1,408 KB`，7 个工作表，3 个数据透视表，完整保留 `vbaProject.bin`）与 **`BOM_T10C2D3NL1.xlsm`**（**`1,490,375 字节`**），源文件自动归档至 `capnhat\old\` 与 `phutrach\`。
 
-![步骤 4：创建之前](images/e13_step4_before.png)
+![步骤 4：双列看板（1 台已创建 + 1 台待创建）](images/e13_step4_before.png)
 
-点击 "Tạo File BOM Tổng && Refresh Pivot Tables"，状态变为 "Đã tạo xong file: BOM_110C3M3AK0.xlsm (168 KB)"。
+![步骤 4：Leo DMT 两台机种总 BOM 均已创建完成](images/e14_step4_generated.png)
 
-![步骤 4：创建之后](images/e14_step4_generated.png)
+### 4.14b 还原 BOM 源文件 (Undo — 将负责人文件与 PLM/R3 移回 BOM 根目录)
 
-文件保存在 `Virgo\110C3M3AK0\BOM_110C3M3AK0.xlsm`。"Mở File BOM Tổng" 和 "Mở Thư Mục Máy" 可打开该文件和文件夹。
+如需重新修改成员文件或 PLM/R3，可在看板选中机种后点击 **`↩ Hoàn tác file nguồn`**（或 **`📂 Chọn thư mục ngoài Undo...`** 选择外部多级目录）。在预览框中确认 `T10C213NL1`（9 份 PT、1/1 PLM/R3）与 `T10C2D3NL1`（10 份 PT、1/1 PLM/R3）无 Excel 锁定冲突后，默认将 `BOM_*.xlsm` 移入 `capnhat/old/` 并将源文件安全退回机种根目录（`BOM_*_backup_*.xlsm` 历史备份保留不动）。
 
-这个 168 KB 的文件是在关闭 Excel (COM) 连接的情况下生成的，未用 Excel 打开检查内容。4.15 的 BOM 更新使用的是完整的示例 BOM（带宏，3.2 MB），并使用真实的 Excel 运行。
+![BOM 源文件还原 (Undo) 预览确认框（Leo DMT 2 台）](images/g37_bom_undo_preview.png)
+
+### 4.14c 快速查看 CTTT / R3 / PLM 数量差异、成员追溯与 K列保存 (Ctrl+Shift+V)
+
+通过工具栏 **`Ctrl+Shift+V`**、步骤 4、看板卡片 **`🔍 Xem Nhanh`** 或成员端打开。对 `BOM_T10C213NL1.xlsm` **只读**重算后显示：**总计 `725` 项 BOM 物料**，其中 CTTT 已填 **`631` 项**（**`598 OK`**、**`33 NG`**［多录 `6`、少录 `4`、未说明 NG `22`］）以及 **`94` 项漏录 (`SL CTTT = 0`)**：
+
+![快速查看 CTTT_Total 标签页 1：按物料差异及明细定位](images/g32_cttt_quick_view_parts.png)
+
+1. **标签页 1：** 点击任意异常物料（例如 `7BB700308H`）可在下方同步追溯 `CTTT` 逐条录入与 `R3 / PLM` Level 2 单元推断归属。
+2. **标签页 2：** 按成员统计多录、少录、漏录 `=0` 及置信度档位（精确 / 按 Unit 推断 / 共用疑似），支持 **`🔎 Lọc sang Tab 1`** 与 **`📋 Chép Tin Nhắn Nhắc`**。
+3. **在线编辑保存 K列：** 双击/`F2` 修改任意选项卡的 **`Giải thích (K ✎)`** 后点击 **`💾 Lưu Cột K (N)`** 经 Excel COM 写回工作簿（亦可点击 **`📥 Xuất Excel Tóm Tắt`** 导出独立双表报告）。
+
+![快速查看 CTTT_Total 标签页 2：按负责人统计与 K 列编辑](images/g33_cttt_quick_view_members.png)
+
+### 4.14d 导入与比对设计 Rev List (DMT/PMT) vs R3 RevLev 及生成 Rev_List 工作表 (Ctrl+Shift+R)
+
+点击工具栏 **`Ctrl+Shift+R`**、步骤 4 或成员界面，导入 **`Leo_DMT_Rev_List_Rev02.xlsx`**（`Ver 02`，`2026-11-18`，自动读取 `本体` + `梱包` 并兼容旧版 *Virgo / Spica / Sirius* 格式的 `品目テキスト` / `部品名` 列）：
+
+- 启用机种过滤后自动匹配 **`T10C213NL1`** 列，提取该机型使用物料 **`677` 项**（全量 `725` 项）；可在 **`本生産 Rev`**（默认 **`★`**）与 **`先行組立 Rev`** 之间实时切换基准。界面统计：**`622 OK | 28 差异/空 (NG) | 24 R3 未录入 | 7 先行↔本生产不一致 | 48 仅在 R3 存在`**。
+
+![导入与比对设计 Rev List (Leo DMT Rev02) vs R3 RevLev](images/g35_rev_list_compare.png)
+
+- 点击 **`💾 Nạp Sheet 'Rev_List' vào BOM Này`**（或 **`📚 Nạp Hàng Loạt (2 BOM)`**）可在 `R3` 表后写入 **15 列（`A..O`）动态公式 `Rev_List` 工作表**。第 2 行 Excel 实时公式统计分为：**`Tổng mã: 677 | OK: 622 | NG Rev: 28 | Thiếu R3: 17 | Trống Rev TK: 10`**；内置 `INDEX/MATCH` 拉取 R3 RevLev（J 列）、`OK/NG` 条件格式（K 列）以及自动关联 `CTTT` 责任人的 **`L列: Người Phụ Trách (CTTT)`**（突出 `J4:L4` 绿底），同时完整保留 VBA 宏与透视表。
+
+![Excel 中的 Rev_List 15 列动态公式工作表（含 CTTT 负责人动态列）](images/g39_excel_rev_list.png)
 
 ### 4.15 把新的 PLM、R3 更新到 BOM 文件
 
-当有新的 PLM 或 R3 文件，需要在保留说明列的同时更新到已有的 BOM 文件时使用。有两处可以点击：
+点击工具栏 **`Ctrl+U`** 或步骤 4 三枚专项更新按钮，自动继承 O/P/Q 三列说明与负责人并刷新全部数据透视表。使用 **`13/11 → 19/11/2026`** 的真实 PLM 与 `R3_T10C213NL1_19_11_2026.xls`（725 项物料）实测：
 
-- 工具栏的 "Cập nhật BOM mới (PLM & R3)"：打开专用对话框（见下文）。
-- 标签页 4 中 "Cập nhật BOM mới" 一栏的三个按钮 "Cập nhật PLM vào BOM"、"Cập nhật R3 vào BOM"、"Cập nhật cả PLM & R3"：与对话框使用相同的处理程序。编写本文时没有单独点击这三个按钮。
+1. 扫描机种目录后勾选将旧文件移入 `'capnhat\old\'`，点击 **`Cập nhật cả PLM & R3`**。
+2. 经由真实 Excel COM 执行约 **`47.6 秒`** 完成 **`725` 项 R3 更新**、透视表重建与源文件归档。
 
-**对话框 "Cập Nhật Dữ Liệu BOM Mới (PLM & SAP R3)" 的步骤：**
+![BOM 更新对话框：扫描 T10C213NL1 目录之后](images/g08_update_dialog_scanned.png)
 
-1. 选择 "Thư mục máy"（机种文件夹）（"Duyệt thư mục..."）。软件会在文件夹中查找：比较用的 BOM 文件、新的 `PLM*` 文件和新的 `R3*` 文件。刚添加文件后点击 "Quét lại"。也可用 "Chọn file..." 单独指定文件。
-2. 如需保存原始文件，保持勾选 "Tự động chuyển file PLM/R3 cũ vào thư mục 'capnhat\old\'"。
-3. 点击 "7. Cập nhật PLM mới"、"8. Cập nhật R3 mới" 或 "Cập nhật cả PLM & R3"。
+![BOM 更新对话框：完成 19/11 数据更新（耗时 47.6 秒）](images/g09_update_dialog_done.png)
 
-![BOM 更新对话框：扫描文件夹之后](images/g08_update_dialog_scanned.png)
+![更新完成提示弹窗](images/g10_msg_update_done.png)
 
-对话框中说明：此功能对应以前 VBA 版本的按钮 7 和按钮 8，并自动继承 3 列：O 列（Giải thích＝说明）、P 列（Người phụ trách＝负责人）、Q 列（Quản lý check＝管理者确认），同时重新同步数据透视表。
-
-在示例文件上的实际运行（使用真实的 Excel，同时更新 PLM 和 R3）耗时约 52 到 65 秒：
-
-![BOM 更新对话框：运行完成之后](images/g09_update_dialog_done.png)
-
-软件提示的结果：
-
-![更新完成提示](images/g10_msg_update_done.png)
-
-运行后检查的内容：
-
-| 项目 | 更新前 | 更新后 |
+| 检查项 | 更新前 (`13/11`) | 更新后 (`19/11`) |
 |---|---|---|
-| BOM 文件大小 | 3,245,301 字节 | 3,974,239 字节 |
-| 工作表数量 | 9 | 11（新增 `PLM_old_2` 和 `R3_old`，是更新前数据的备份） |
+| BOM 文件体积 | `1,442,242 字节` | `2,024,012 字节` |
+| 工作表数量 | `7` 个表（`Tongket`, `List JIG`, `MSI_7980_7990`, `CTTT`, `PLM`, `R3`, `CTTT_Total`） | `9` 个表（自动备份 **`PLM_old`** 与 **`R3_old`**） |
+| 数据透视表数量 | `3` 个 | `5` 个（已刷新并重建缓存） |
 | VBA 宏 (`vbaProject.bin`) | 有 | 有 |
-
-- `capnhat\old\` 中有 2 份 BOM 备份（`BOM_110C3M3AK0_backup_<日期时间>.xlsm`），以及被移入的原始 PLM、R3 文件。
-- 更新后（以及 4.16 过滤后）的 BOM 文件已用真实的 Excel 重新打开检查：可以打开，11 个工作表，含 VBA 工程。
-- "48 linh kiện kế thừa giải trình"（继承说明的零件 48 个）是本次运行中软件显示的数字。
-
-关于示例的说明：CTTT 工作表中的 R3 比较列，在最初的示例 BOM 和更新后都显示 `#N/A`。这里使用的 R3 文件不是直接从 SAP 导出的，因此无法对这一列下结论。未使用 SAP 实际导出的 R3 文件做过测试。
 
 ### 4.16 筛选不一致数据（NG / #N/A）
 
-更新后，点击标签页 4 中的 "Lọc Bất Đồng Bộ (NG/#N/A)"，只保留 NG 或 #N/A 的行，隐藏 OK 的行。该按钮对当前所选机种的 BOM 文件起作用。
+更新后点击步骤 4 的 **“Lọc Bất Đồng Bộ (NG/#N/A)”** 隐藏 `OK` 行，仅保留差异与缺失项。`BOM_T10C213NL1.xlsm`（嵌入 `Rev_List` 并完成筛选后总大小 **`2,104,822 字节`**、**10 个工作表**）实测结果：
 
-示例中的结果（4.15 更新之后）：
+- **Sheet `CTTT`：** **`70` 项 `NG/#N/A`**
+- **Sheet `PLM`：** **`54` 项缺 CTTT (`#N/A`)**
+- **Sheet `CTTT_Total`：** **`33` 项总数差异（R3 / PLM）**
 
-![不一致筛选提示](images/g11_msg_filter_done.png)
+![不一致数据筛选结果弹窗（CTTT 70 / PLM 54 / CTTT_Total 33）](images/g11_msg_filter_done.png)
 
-过滤后的 BOM 文件大小：3,398,897 字节。
+使用真实 Microsoft Excel（只读）打开查看筛选效果：
 
-更新并过滤后的 BOM 文件的各工作表（用真实的 Excel 以只读方式打开后截取）：
+![Excel 视图：已筛选 CTTT 工作表](images/g12_excel_cttt.png)
 
-CTTT 工作表（"Compare" 列显示与 PLM 比较的结果 OK 或 NG；R3 和 REV 列如 4.15 所述显示 `#N/A`/`#REF!`）：
+![Excel 视图：已筛选 PLM 工作表（显示前 22 行 #N/A 缺项）](images/g13_excel_plm.png)
 
-![CTTT 工作表](images/g12_excel_cttt.png)
+![Excel 视图：已筛选 CTTT_Total 工作表（33 项差异）](images/g14_excel_cttt_total.png)
 
-PLM 工作表（更新后的 PLM BOM，"Giải thích"（说明）和 "Phụ trách"（负责人）列被保留）：
+### 4.17 向管理者发送 BOM 确认邮件 & 二级 Outlook 邮件系统
 
-![PLM 工作表](images/g13_excel_plm.png)
+点击步骤 4 的 **“Gửi Mail Nhờ Quản Lý Check BOM...”** 或展开 **“4.3 二级 Outlook 邮件发送系统”**，可在 **流程 1（向成员提醒 18 项检查）** 与 **流程 2（向管理层汇报对账报告并自动附带 `BOM_*.xlsm`）** 之间切换。配备 Word/Outlook 级富文本工具栏（字体、字号、**B/I/U**、字色、高亮、对齐、列表、插表、**恢复模板**、**展开/收起**、**大窗口全屏**），并支持“在 Microsoft Outlook 中打开”或“直接发送”。
 
-CTTT_Total 工作表（按零件代码统计的数量合计）：
+![步骤 4 二级邮件系统及富文本编辑器工具栏](images/g40_step4_email_2tier.png)
 
-![CTTT_Total 工作表](images/g14_excel_cttt_total.png)
+![发给管理层的 BOM 检查确认邮件预览（测试模式开启）](images/g19_mail_manager.png)
 
-### 4.17 向管理者发送 BOM 确认邮件
-
-点击标签页 4 中的 "Gửi Mail Nhờ Quản Lý Check BOM..."。软件打开发给管理者的邮件预览，汇总 BOM 作为附件，带有 "Mở trong Microsoft Outlook" 和 "Gửi trực tiếp qua Outlook" 按钮。"Xem trước Email" 按钮可查看 "4.3 Hệ Thống Gửi Email Outlook 2 Tầng"（两级 Outlook 邮件）中两条流程的内容（流程 1：向成员提醒 18 项检查；流程 2：向管理者报告确认）。
-
-![发给管理者的邮件](images/g19_mail_manager.png)
-
-图中测试模式已开启。编写本文时未发送真实邮件。
+*(截图均在测试模式下完成，未发送真实生产邮件。)*
 
 ### 4.18 JIG 与 4M 评估（4.2 栏）
 
-标签页 4 的 "4.2 Quản lý Danh Mục Master List JIG & Đánh Giá 4M (KTSX)" 有：选择 JIG 机种、"Nạp JIG từ Master" 按钮、"Có phát sinh thay đổi 4M (Man, Machine, Material, Method)" 复选框、4M 评估（Đạt OK／Không đạt NG／Chờ xác nhận）、KTSX 确认工程师栏和评估日期（见 4.14 的图）。编写本文时未执行此功能。
+步骤 4 的 “4.2 Quản lý Danh Mục Master List JIG & Đánh Giá 4M (KTSX)” 支持选择 JIG 机种、从 Master List 载入、勾选 4M 变更状态、记录评审结论与 KTSX 确认人及日期（本次示例未执行真实 4M 数据录入）。
 
 ## 5. 编写本文时已执行与未执行的项目
 
-| 功能 | 状态 |
+| 功能模块 | 验证状态（基于 Leo DMT 隔离沙盒） |
 |---|---|
-| 建立项目、创建文件夹、分工（步骤 1） | 已实际执行 |
-| 读取磁盘文件、BOM Level 1..6 过滤（步骤 2） | 已实际执行 |
-| 成员录入、Self-Check、确认 Q2 = OK（步骤 3） | 已用 9 个账号实际执行 |
-| 汇总成员数据（步骤 3） | 已实际执行（2198 行） |
-| 创建汇总 BOM 文件（步骤 4） | 已执行（关闭 Excel COM）；未打开文件检查 |
-| 把 PLM、R3 更新到 BOM（真实 Excel） | 已实际执行，并用 Excel 重新打开检查 |
-| 筛选不一致数据（NG/#N/A） | 已实际执行 |
-| 对已有文件应用过滤器 | 已在副本上实际执行 |
-| 过滤器设置、可视化过滤器、机种代码扫描、Model/人员管理、系统设置、切换主题 | 仅打开并截图；未改动数据 |
-| 从 Teamcenter 和 SAP 自动下载 | 未执行（需要账号和网络） |
-| 用真实计划文件扫描 PCD | 未执行 |
-| 通过 Outlook 发送真实邮件 | 未执行 |
-| 4.2 栏 JIG／4M | 未执行 |
-| 软件自动更新（下载与安装） | 未重新执行；对话框是为截图而构建 |
+| 建立多衍生项目 `T10C213NL1` + `T10C2D3NL1`、分工 9/10 名成员（步骤 1） | 基于 `LEO\DMT_BOM` 副本实测通过 |
+| 磁盘导入 PLM/R3 并按 `Leo` 49 条 `BolocBom` 规则过滤（步骤 2） | 实测通过（`2,217→939`、`3,121→1,207`） |
+| 成员录入（`Nguyet_mecha1.1` 182 行）、MSI/Label 页签、Self-Check 及 19/19 汇总（步骤 3） | 实测通过（累计汇总 `1,662` 行） |
+| 生成总 BOM（`form_ssbom.xlsm` + 透视表）（步骤 4） | 实测通过（`BOM_T10C213NL1.xlsm` 1.44 MB、`BOM_T10C2D3NL1.xlsm` 1.49 MB） |
+| 导入 `Leo_DMT_Rev_List_Rev02.xlsx` 对比及 Excel COM 写入 15 列 `Rev_List` | 实测通过（677 项：`622 OK / 28 NG / 17 Thiếu R3 / 10 Trống Rev TK`） |
+| `13/11 → 19/11` BOM 增量更新与 `NG/#N/A` 筛选（真实 Excel 打开核验） | 实测通过（`CTTT: 70`、`PLM: 54`、`CTTT_Total: 33`） |
+| `CTTT_Total` 快速查看、Undo 还原、BOM 树编辑、系统设置与三语/明暗主题切换 | 已实机运行、拍摄 `v1.2.5` 画面并通过 `pytest` 单元测试 |
+| 实时登录 Teamcenter TC24 / SAP R3 在线下载 | 未执行（演练期间仅检查设置界面与下载弹窗状态，不连外库） |
+| 真实月度计划表 PCD 扫描 & 4.2 栏 JIG/4M 实际评审 | 未执行 |
+| 通过 Outlook 发送真实邮件 & `.mpdelta` 实机自动更新安装 | 未执行（全程启用测试模式／软件更新窗口按 v1.2.5 参数构建） |
 
 ## 6. 备注
 
-- 成员界面：Self-Check 之后，即使 PLM 与 R3 数量一致的行，"Kết Quả So Sánh" 列也可能显示 NG。原因尚未确认；遇到时请联系软件负责人。
-- 暗色主题：v1.0.8 已改善各向导步骤和对话框的文字对比度与清晰度（之前截取的示例图中，组长界面未选中的步骤标签页显示为浅色背景、灰色文字）。
-- 测试模式开启时，发出的邮件会转发给测试人员。正式使用前请在 "Cấu hình hệ thống" → "Email Mẫu Form" 标签页中检查。
+- **关于成员界面 `Self-Check` 显示 `NG` 的原因：** 成员工作区的预核对函数（`run_preliminary_self_check`）直接以**单名成员各自的 CTTT 明细数量**去对比**整台机种 `PLM` 与 `R3` 的总需求量**。因此，若某一零件（如多工位共用螺丝 `7BB...`）由多名工程师分摊在不同 Sub-Unit 中各自录入，或当 `Rev PLM ≠ Rev R3` 时，即使全组汇总后的 `CTTT_Total` 为 **`OK`**，单人视角下仍可能显示 **`NG`**（数量少于整机总数或 Rev 差异）。总装对账请以步骤 4 汇总后及 **`CTTT_Total` 差异快速查看 (`Ctrl+Shift+V`)** 为准。
+- **原始数据隔离与测试模式：** 本手册所有验证及截图均在独立复制的本地沙盒中完成，未对局域网 `LEO\DMT_BOM` 写入任何字节。团队正式启用时，请在 **系统设置 → 邮件与模板 (`Ctrl+,`)** 中确认关闭“测试模式”。

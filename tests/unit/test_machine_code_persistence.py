@@ -617,11 +617,87 @@ class TestMachineCodePersistence:
         assert view.step1_widget.model_combo.currentText() == "LEO"
         assert "DMT" in view.step1_widget.stage_combo.currentText()
 
-        # Verify base_dir was updated to the project parent path (LEO)
-        assert Path(view.step1_widget.edit_base_dir.text()).resolve() == (tmp_path / "LEO").resolve()
+        # Verify base_dir preserves the resumed container path (LEO/DMT_BOM) matching pasted path convention (P1.4)
+        assert Path(view.step1_widget.edit_base_dir.text()).resolve() == proj_root.resolve()
 
         # Verify Step 2 sourcing table has all 3 machines
         assert view.step2_widget.sourcing_table.rowCount() == 3
+
+    def test_unified_leo_project_manages_prt_and_mfp_variants_together(
+        self, qapp, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Leo PRT and Leo MFP machines are managed under a single unified Leo project folder while distributing packages to their respective engineers."""
+        from PyQt6.QtWidgets import QCheckBox, QComboBox, QMessageBox, QTableWidgetItem
+        from src.gui.leader_view import LeaderWorkspaceView
+
+        monkeypatch.setattr(QMessageBox, "information", lambda *a, **k: None)
+
+        view = LeaderWorkspaceView(base_dir=tmp_path)
+        step1 = view.step1_widget
+
+        # Clear table and add 1 Leo PRT machine (T10C183NL1) and 1 Leo MFP machine (T10C172US1)
+        step1.machine_table.setRowCount(0)
+        step1._add_machine_row(code="T10C183NL1")
+        step1._add_machine_row(code="T10C172US1")
+        step1._sync_models_and_staff_from_machine_table(sync_model_combo=True)
+
+        assert step1.machine_table.item(0, 2).text() == "LeoPRT"
+        assert step1.machine_table.item(1, 2).text() == "LeoMFP"
+        assert step1.model_combo.currentText() in ("Leo", "LEO")
+
+        # Assign Engineer 0 to Leo PRT and Engineer 1 to Leo MFP
+        step1._set_all_staff_checked(False)
+        eng_prt = view.state.staff_roster[0].engineer_name
+        eng_mfp = view.state.staff_roster[1].engineer_name
+
+        chk0 = step1.staff_table.cellWidget(0, 0).findChild(QCheckBox)
+        chk0.setChecked(True)
+        combo0 = step1.staff_table.cellWidget(0, 3)
+        if isinstance(combo0, QComboBox):
+            combo0.setEditText("Leo PRT")
+        step1.staff_table.setItem(0, 3, QTableWidgetItem("Leo PRT"))
+        view.state.staff_roster[0].machine_code = "Leo PRT"
+        view.state.staff_roster[0].allowed_models = "Leo PRT"
+
+        chk1 = step1.staff_table.cellWidget(1, 0).findChild(QCheckBox)
+        chk1.setChecked(True)
+        combo1 = step1.staff_table.cellWidget(1, 3)
+        if isinstance(combo1, QComboBox):
+            combo1.setEditText("Leo MFP")
+        step1.staff_table.setItem(1, 3, QTableWidgetItem("Leo MFP"))
+        view.state.staff_roster[1].machine_code = "Leo MFP"
+        view.state.staff_roster[1].allowed_models = "Leo MFP"
+
+        # Test Step 1 model filter in Table 1.3
+        assert hasattr(step1, "combo_staff_model_filter")
+        step1.combo_staff_model_filter.setCurrentText("LeoPRT")
+        step1._filter_staff_table()
+        assert not step1.staff_table.isRowHidden(0)
+        assert step1.staff_table.isRowHidden(1)
+
+        step1.combo_staff_model_filter.setCurrentIndex(0)
+        step1._filter_staff_table()
+        assert not step1.staff_table.isRowHidden(0)
+        assert not step1.staff_table.isRowHidden(1)
+
+        # Execute folder & package creation
+        step1.execute_create_folders_and_packages()
+
+        # Both machines MUST be inside the unified Leo folder, NOT split into LeoPRT/ and LeoMFP/
+        unified_dir = tmp_path / step1.model_combo.currentText()
+        prt_dir = unified_dir / "T10C183NL1"
+        mfp_dir = unified_dir / "T10C172US1"
+        assert prt_dir.is_dir()
+        assert mfp_dir.is_dir()
+        assert not (tmp_path / "LeoPRT").exists()
+        assert not (tmp_path / "LeoMFP").exists()
+
+        # Verify engineer package distribution per variant
+        assert (prt_dir / f"{eng_prt}.xlsm").exists()
+        assert not (prt_dir / f"{eng_mfp}.xlsm").exists()
+        assert (mfp_dir / f"{eng_mfp}.xlsm").exists()
+        assert not (mfp_dir / f"{eng_prt}.xlsm").exists()
+
 
 
 

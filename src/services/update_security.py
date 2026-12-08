@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import shutil
 import zipfile
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
@@ -21,10 +22,29 @@ class UpdateSecurityError(Exception):
     pass
 
 
-# Security constraints per huongdansetup_autoupdate.md
-MAX_EXTRACTED_SIZE_BYTES = 512 * 1024 * 1024  # 512 MB
+# Security constraints per huongdansetup_autoupdate.md (1 GB ceiling supports unpacked noarchive=True bundles)
+MAX_EXTRACTED_SIZE_BYTES = 1024 * 1024 * 1024  # 1 GB
 MAX_EXTRACTED_FILES = 20_000
 CHUNK_SIZE_BYTES = 65536  # 64 KB chunks for streaming hash
+
+
+def link_or_copy_file(src: Path, dst: Path) -> bool:
+    """Hardlink an immutable file on same NTFS volume with shutil.copy2 fallback.
+
+    Returns:
+        True if hardlinked via os.link, False if copied via shutil.copy2.
+    """
+    src_p = Path(src)
+    dst_p = Path(dst)
+    dst_p.parent.mkdir(parents=True, exist_ok=True)
+    if dst_p.exists() or dst_p.is_symlink():
+        dst_p.unlink()
+    try:
+        os.link(src_p, dst_p)
+        return True
+    except OSError:
+        shutil.copy2(src_p, dst_p)
+        return False
 
 
 def compute_file_sha256(file_path: Path) -> str:

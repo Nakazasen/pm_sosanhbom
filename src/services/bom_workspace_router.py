@@ -24,9 +24,37 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
+from src.core.path_utils import (
+    is_incomplete_unc_path,
+    is_unc_path,
+    resolve_accessible_unc_path,
+    safe_is_dir,
+)
+
 logger = logging.getLogger(__name__)
 
+
+def _safe_existing_dir(path: Path | str | None, *, timeout: float = 0.35) -> Optional[Path]:
+    """Return an existing directory Path, guarding incomplete/offline UNC hosts against SMB hangs."""
+    if path is None:
+        return None
+    raw = str(path).strip().strip('"').strip("'")
+    if not raw or is_incomplete_unc_path(raw):
+        return None
+    if is_unc_path(raw):
+        resolved = resolve_accessible_unc_path(raw, timeout=timeout)
+        if not resolved or not safe_is_dir(resolved):
+            return None
+        return Path(resolved)
+    cand = Path(raw)
+    return cand if safe_is_dir(cand) else None
+
 PART_CODE_EXACT_RE = re.compile(r"^(?:[0-9]{3}|[A-Z][0-9]{2})[A-Z0-9]{6,10}$", re.IGNORECASE)
+DATED_PART_CODE_PREFIX_RE = re.compile(
+    r"^((?:[0-9]{3}|[A-Z][0-9]{2})[A-Z0-9]{7})"
+    r"(?:\.(?:\s*\d{1,2}(?:\.\d{1,4}){0,2})?|\.\s*|\s+\d{1,2}\.\d{1,2}(?:\.\d{2,4})?)$",
+    re.IGNORECASE,
+)
 PART_CODE_SEARCH_RE = re.compile(
     r"(?:^|[^A-Z0-9])(?:PLM[-_]|R3[-_])?((?:[0-9]{3}|[A-Z][0-9]{2})[A-Z0-9]{6,10})(?:[^A-Z0-9]|$)",
     re.IGNORECASE,
@@ -44,6 +72,8 @@ SKIP_TRAVERSAL_DIRS = frozenset({
     "plm",
     "r3",
     "cttt",
+    "secondsource",
+    "second_source",
     "__pycache__",
     ".git",
     ".pytest_cache",
@@ -85,11 +115,25 @@ def pick_latest_file(candidates: Sequence[Path]) -> Optional[Path]:
     return valid[0][2]
 
 
+def normalize_10char_part_code(text: str) -> str:
+    """Strip operator-appended date notes (e.g. '. 13.11', '.9.11', ' 9.11') from 10-char codes."""
+    if not text:
+        return ""
+    clean = str(text).strip()
+    m_dated = DATED_PART_CODE_PREFIX_RE.match(clean)
+    if m_dated:
+        return m_dated.group(1).upper()
+    return clean.upper()
+
+
 def extract_part_code_from_text(text: str) -> Optional[str]:
     """Extract 10-character Kyocera machine/material part code from filename or folder name."""
     if not text:
         return None
     clean = text.strip()
+    m_dated = DATED_PART_CODE_PREFIX_RE.match(clean)
+    if m_dated:
+        return m_dated.group(1).upper()
     if PART_CODE_EXACT_RE.match(clean):
         return clean.upper()
     m = PART_CODE_SEARCH_RE.search(clean)
@@ -123,7 +167,8 @@ def classify_bom_source_file(
 
     stem_up = file_path.stem.upper()
     if known_codes:
-        for kc in sorted((str(c).strip().upper() for c in known_codes if str(c).strip()), key=len, reverse=True):
+        norm_known = [normalize_10char_part_code(str(c)) for c in known_codes if str(c).strip()]
+        for kc in sorted({k for k in norm_known if k}, key=len, reverse=True):
             if kc in stem_up:
                 return kc, kind
 
@@ -144,7 +189,13 @@ def _sha256_file(path: Path) -> str:
 def _is_protected_backup_path(path: Path) -> bool:
     for part in path.parts:
         low = part.lower()
-        if low.startswith("backup_before_") or low in ("backuptc14full", "capnhat", "old"):
+        if low.startswith("backup_before_") or low in (
+            "backuptc14full",
+            "capnhat",
+            "old",
+            "secondsource",
+            "second_source",
+        ):
             return True
     return False
 
@@ -349,9 +400,10 @@ class BOMWorkspaceRouter:
             if not raw_root:
                 continue
             try:
-                if not raw_root.exists() or not raw_root.is_dir():
+                safe_root = _safe_existing_dir(raw_root)
+                if safe_root is None:
                     continue
-                root = raw_root.resolve()
+                root = safe_root.resolve()
             except OSError:
                 continue
 
@@ -377,9 +429,9 @@ class BOMWorkspaceRouter:
     def _scan_single_root(self, root: Path, max_depth: int) -> Dict[str, List[Path]]:
         found: Dict[str, List[Path]] = {}
 
-        # Check if root itself is a <PartCode> machine folder
+        # Check if root itself is a <PartCode> machine folder (including dated suffix variants)
         root_code = extract_part_code_from_text(root.name)
-        if root_code and root_code == root.name.strip().upper():
+        if root_code and root.name.strip().upper().startswith(root_code):
             found.setdefault(root_code, []).append(root)
             return found
 
@@ -427,29 +479,51 @@ class BOMWorkspaceRouter:
         use_cache: bool = False,
     ) -> Optional[Path]:
         """Resolve an EXISTING <PartCode> folder for routing, or None if not created yet (Rule A2)."""
-        code_up = part_code.strip().upper()
+        code_up = normalize_10char_part_code(part_code)
         if not code_up:
             return None
 
         # 1. Explicit active session machine folder (highest priority if folder already exists)
         if known_machine_dirs:
-            norm_known = {str(k).strip().upper(): Path(v) for k, v in known_machine_dirs.items() if k and v}
+            norm_known: Dict[str, Path] = {}
+            for k, v in known_machine_dirs.items():
+                if k and v:
+                    nk = normalize_10char_part_code(str(k))
+                    if nk:
+                        norm_known[nk] = Path(v)
             explicit = norm_known.get(code_up)
             if explicit is not None:
-                try:
-                    if explicit.exists() and explicit.is_dir():
-                        return explicit
-                except OSError:
-                    pass
+                safe_explicit = _safe_existing_dir(explicit)
+                if safe_explicit is not None:
+                    return safe_explicit
 
-        # 2. Direct child fast-path: <dest_dir>/<PartCode>
+        # 2. Direct child fast-path (supports dated folders like 110C2G2US1. 13.11 and ranks duplicates)
         try:
-            if dest_dir.exists() and dest_dir.is_dir():
-                if dest_dir.name.strip().upper() == code_up:
+            safe_dest = _safe_existing_dir(dest_dir)
+            if safe_dest is not None:
+                dest_dir = safe_dest
+                dest_code = extract_part_code_from_text(dest_dir.name)
+                if dest_code == code_up and dest_dir.name.strip().upper().startswith(code_up):
                     return dest_dir
-                direct = dest_dir / code_up
-                if direct.exists() and direct.is_dir():
-                    return direct
+                direct_candidates: List[Path] = []
+                for entry in os.scandir(dest_dir):
+                    try:
+                        if not entry.is_dir(follow_symlinks=False):
+                            continue
+                    except OSError:
+                        continue
+                    dlow = entry.name.lower()
+                    if dlow in SKIP_TRAVERSAL_DIRS or dlow.startswith("backup_before_") or entry.name.startswith("."):
+                        continue
+                    d_code = extract_part_code_from_text(entry.name)
+                    if d_code == code_up and entry.name.strip().upper().startswith(code_up):
+                        direct_candidates.append(Path(entry.path))
+                if direct_candidates:
+                    return (
+                        direct_candidates[0]
+                        if len(direct_candidates) == 1
+                        else max(direct_candidates, key=_score_candidate_machine_dir)
+                    )
         except OSError:
             pass
 
@@ -497,7 +571,7 @@ class BOMWorkspaceRouter:
         src = Path(source_file)
         known_codes = list(known_machine_dirs.keys()) if known_machine_dirs else None
         det_part, det_kind = classify_bom_source_file(src, known_codes=known_codes)
-        eff_part = (explicit_part_code or part_code or det_part or "").strip().upper()
+        eff_part = normalize_10char_part_code(explicit_part_code or part_code or det_part or "")
         eff_kind = (explicit_source_type or kind or det_kind or "").strip().upper()
 
         merged_roots: List[Path] = []
@@ -631,18 +705,35 @@ class BOMWorkspaceRouter:
                     existing_bom_file=existing_bom,
                 )
 
-            # Rule A3: Archive all superseded PLM_*/R3_* files into <PartCode>/capnhat/old/ first
-            for old_f in existing_same_kind:
-                arch = self._archive_old_file(old_f, target_dir, ts)
-                if arch:
-                    archived_paths.append(arch)
-
-            # Copy new file via temporary staging name inside target_dir for atomic placement
+            # Stage new file via temporary name first so copy failures leave active files untouched,
+            # and keep same-name dest_path intact until atomic replace() succeeds.
             tmp_dest = target_dir / f".~routing_{src.name}.tmp"
-            shutil.copy2(str(src), str(tmp_dest))
-            if dest_path.exists():
-                dest_path.unlink()
-            tmp_dest.replace(dest_path)
+            try:
+                shutil.copy2(str(src), str(tmp_dest))
+                # Rule A3: Archive superseded PLM_*/R3_* files into <PartCode>/capnhat/old/.
+                # Do NOT unlink dest_path before replace() so an AV/SMB lock cannot lose the active file.
+                same_name_files: List[Path] = []
+                sibling_files: List[Path] = []
+                for old_f in existing_same_kind:
+                    if old_f.resolve() == dest_resolved:
+                        same_name_files.append(old_f)
+                    else:
+                        sibling_files.append(old_f)
+                for old_f in same_name_files:
+                    arch = self._archive_old_file(old_f, target_dir, ts, unlink_source=False)
+                    if arch:
+                        archived_paths.append(arch)
+                tmp_dest.replace(dest_path)
+                for old_f in sibling_files:
+                    arch = self._archive_old_file(old_f, target_dir, ts, unlink_source=True)
+                    if arch:
+                        archived_paths.append(arch)
+            finally:
+                if tmp_dest.exists():
+                    try:
+                        tmp_dest.unlink()
+                    except OSError:
+                        pass
 
             # Rule A1: Remove outer duplicate copy once destination file is verified non-empty
             removed_outer = False
@@ -683,8 +774,14 @@ class BOMWorkspaceRouter:
             )
 
     @staticmethod
-    def _archive_old_file(old_file: Path, machine_dir: Path, timestamp: str) -> Optional[Path]:
-        """Move superseded PLM_* or R3_* file into <machine_dir>/capnhat/old/ safely."""
+    def _archive_old_file(
+        old_file: Path,
+        machine_dir: Path,
+        timestamp: str,
+        *,
+        unlink_source: bool = True,
+    ) -> Optional[Path]:
+        """Archive superseded PLM_* or R3_* file into <machine_dir>/capnhat/old/ safely."""
         if not old_file.exists():
             return None
         archive_dir = machine_dir / "capnhat" / "old"
@@ -695,10 +792,11 @@ class BOMWorkspaceRouter:
             cand = archive_dir / f"{old_file.stem}_{timestamp}_{counter}{old_file.suffix}"
             counter += 1
         shutil.copy2(str(old_file), str(cand))
-        try:
-            old_file.unlink()
-        except OSError as exc:
-            logger.warning("Archived %s to %s but could not unlink old active file: %s", old_file, cand, exc)
+        if unlink_source:
+            try:
+                old_file.unlink()
+            except OSError as exc:
+                logger.warning("Archived %s to %s but could not unlink old active file: %s", old_file, cand, exc)
         return cand
 
     def sync_loose_files_in_directory(
@@ -708,8 +806,9 @@ class BOMWorkspaceRouter:
         known_machine_dirs: Optional[Dict[str, Path]] = None,
         remove_outer_source: bool = True,
         dict_service: Any = None,
+        include_model_subdirs: bool = False,
     ) -> BOMSyncSummary:
-        """Scan source_dir (plus optional PLM/ & R3/ subfolders) and route loose BOM files into workspace folders."""
+        """Scan source_dir (plus optional PLM/ & R3/ and 1-level model subfolders) and route loose BOM files."""
         src_path = Path(source_dir)
         roots_list = [Path(r) for r in (workspace_roots or [src_path]) if r]
         primary_root = roots_list[0] if roots_list else src_path
@@ -720,6 +819,7 @@ class BOMWorkspaceRouter:
             extra_roots=roots_list,
             remove_outer_source=remove_outer_source,
             dict_service=dict_service,
+            include_model_subdirs=include_model_subdirs,
         )
 
     def sync_source_to_workspace(
@@ -731,6 +831,7 @@ class BOMWorkspaceRouter:
         extra_roots: Optional[Sequence[Path]] = None,
         remove_outer_source: bool = True,
         dict_service: Any = None,
+        include_model_subdirs: bool = False,
     ) -> BOMSyncSummary:
         """Batch distribute loose PLM_* and R3_* files into existing <PartCode> folders."""
         self.clear_cache()
@@ -738,13 +839,45 @@ class BOMWorkspaceRouter:
         known_codes = list(known_machine_dirs.keys()) if known_machine_dirs else None
 
         if isinstance(source_files_or_dir, Path):
-            s_dir = source_files_or_dir
-            for check_d in (s_dir, s_dir / "PLM", s_dir / "R3"):
-                if not check_d.exists() or not check_d.is_dir():
+            s_dir = _safe_existing_dir(source_files_or_dir)
+            dirs_to_scan: List[Path] = []
+            if s_dir is not None:
+                dirs_to_scan.extend([s_dir, s_dir / "PLM", s_dir / "R3"])
+                if include_model_subdirs:
+                    try:
+                        with os.scandir(s_dir) as it:
+                            for entry in it:
+                                try:
+                                    if not entry.is_dir(follow_symlinks=False):
+                                        continue
+                                except OSError:
+                                    continue
+                                dname = entry.name
+                                dlow = dname.lower()
+                                if (
+                                    dname.startswith(".")
+                                    or dlow in SKIP_TRAVERSAL_DIRS
+                                    or dlow.startswith("backup_before_")
+                                    or YEAR_MONTH_RE.match(dname)
+                                ):
+                                    continue
+                                d_code = extract_part_code_from_text(dname)
+                                if d_code and dname.strip().upper().startswith(d_code):
+                                    continue
+                                sub_p = Path(entry.path)
+                                if not _is_protected_backup_path(sub_p):
+                                    dirs_to_scan.append(sub_p)
+                    except OSError:
+                        pass
+            for check_d in dirs_to_scan:
+                if not safe_is_dir(check_d):
                     continue
-                for f in check_d.iterdir():
-                    if f.is_file() and classify_bom_source_file(f, known_codes=known_codes)[0] is not None:
-                        candidates.append(f)
+                try:
+                    for f in check_d.iterdir():
+                        if f.is_file() and classify_bom_source_file(f, known_codes=known_codes)[0] is not None:
+                            candidates.append(f)
+                except OSError:
+                    continue
         else:
             for item in source_files_or_dir:
                 p = Path(item)

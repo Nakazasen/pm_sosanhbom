@@ -155,3 +155,41 @@ class TestLegacyFormSSBOMGroundTruth:
         wb.close()
 
         assert "Những nội dung cần xác nhận" in str(title_cell) or "xác nhận khi sản xuất" in str(title_cell)
+
+    def test_cttt_total_eleven_column_plm_r3_schema_and_autofilter(self, form_ssbom_path: Path):
+        """Verify Sheet CTTT_Total has 11-column A..K schema, PLM/R3 formulas, and AutoFilter up to Col K."""
+        from oletools.olevba import VBA_Parser
+
+        wb = openpyxl.load_workbook(str(form_ssbom_path), data_only=False)
+        try:
+            ws = wb["CTTT_Total"]
+            assert ws.cell(1, 4).value == "Check"
+            assert ws.cell(1, 5).value == "So Sánh SL R3"
+            assert ws.cell(1, 6).value == "KQ SS R3"
+            assert ws.cell(1, 7).value == "So sánh SL PLM"
+            assert ws.cell(1, 8).value == "KQ SS PLM"
+            assert ws.cell(1, 9).value == "Tên linh kiện"
+            assert ws.cell(1, 10).value == "Phụ trách"
+            assert ws.cell(1, 11).value == "Giải thích sai khác SL CTTT/R3/PLM"
+
+            assert ws.cell(3, 3).value == "=B3"
+            assert ws.cell(3, 4).value == '=IF(A3="","",IF(IFERROR(AND(F3="OK",H3="OK"),FALSE),"OK","NG"))'
+            assert ws.cell(3, 6).value == '=IF(C3=E3,"OK","NG")'
+            assert ws.cell(3, 7).value == '=IF(OR(A3="",COUNTIF(PLM!C:C,A3)=0),NA(),SUMIF(PLM!C:C,A3,PLM!E:E))'
+            assert ws.cell(3, 8).value == '=IF(C3=G3,"OK","NG")'
+            assert ws.cell(3, 10).value == "=VLOOKUP(A3,CTTT!C:F,4,0)"
+            assert ws.cell(3, 11).value is None
+            assert ws.auto_filter.ref == "C1:K2000"
+        finally:
+            wb.close()
+
+        vp = VBA_Parser(str(form_ssbom_path))
+        try:
+            locdl_code = next(
+                (code for (_fn, _sp, vba_fn, code) in vp.extract_macros() if vba_fn == "Locdl_focus.bas"),
+                "",
+            )
+            assert 'ws.Range("$C$1:$K$" & lrTotal).AutoFilter Field:=2, Criteria1:="=NG"' in locdl_code
+            assert "$C$1:$J$" not in locdl_code
+        finally:
+            vp.close()

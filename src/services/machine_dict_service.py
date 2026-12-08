@@ -13,7 +13,13 @@ from typing import Any, Dict, List, Optional
 
 import openpyxl
 
-from src.core.path_utils import is_unc_path_accessible, safe_exists
+from src.core.path_utils import (
+    get_app_base_dir,
+    is_unc_path,
+    is_unc_path_accessible,
+    resolve_accessible_unc_path,
+    safe_exists,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -173,18 +179,23 @@ class MachineDictService:
 
         target_path: Optional[Path] = None
         try:
-            if is_unc_path_accessible(self.excel_path.parent, timeout=0.3) and safe_exists(self.excel_path):
+            if is_unc_path(self.excel_path):
+                resolved_excel = resolve_accessible_unc_path(self.excel_path, timeout=0.3)
+                if resolved_excel and safe_exists(resolved_excel):
+                    target_path = Path(resolved_excel)
+            elif is_unc_path_accessible(self.excel_path.parent, timeout=0.3) and safe_exists(self.excel_path):
                 target_path = self.excel_path
         except Exception:
             target_path = None
 
         if not target_path:
-            # Check candidate fallback paths
+            # Check candidate fallback paths anchored to app_install_dir
+            app_dir = get_app_base_dir()
             candidates = [
-                Path("file_loaimay_nhommail.xlsx"),
-                Path("data/file_loaimay_nhommail.xlsx"),
-                Path("config/file_loaimay_nhommail.xlsx"),
-                Path("../config/file_loaimay_nhommail.xlsx"),
+                app_dir / "file_loaimay_nhommail.xlsx",
+                app_dir / "data" / "file_loaimay_nhommail.xlsx",
+                app_dir / "config" / "file_loaimay_nhommail.xlsx",
+                app_dir.parent / "config" / "file_loaimay_nhommail.xlsx",
             ]
             for cand in candidates:
                 if safe_exists(cand):
@@ -192,6 +203,7 @@ class MachineDictService:
                     break
 
         if target_path and safe_exists(target_path):
+            wb = None
             try:
                 wb = openpyxl.load_workbook(str(target_path), data_only=True)
                 sheet_name = "Master" if "Master" in wb.sheetnames else wb.sheetnames[0]
@@ -249,7 +261,6 @@ class MachineDictService:
 
                 if not self._is_custom_path:
                     self._sync_cache_from_workbook(ws)
-                wb.close()
 
                 self._machines = machines
                 self._code_to_machine = code_map
@@ -259,6 +270,12 @@ class MachineDictService:
                 return True
             except Exception as exc:
                 logger.error("Failed to load machine dictionary from %s: %s", target_path, exc)
+            finally:
+                if wb is not None:
+                    try:
+                        wb.close()
+                    except Exception:
+                        pass
 
         # Fallback to JSON cache if available
         if not self._is_custom_path and self._load_from_json():
@@ -413,29 +430,36 @@ class MachineDictService:
 
         # 3. Write-back to file_loaimay_nhommail.xlsx if exists
         target_path: Optional[Path] = None
-        if self.excel_path.exists():
+        if is_unc_path(self.excel_path):
+            resolved_wb = resolve_accessible_unc_path(self.excel_path, timeout=0.3)
+            if resolved_wb and safe_exists(resolved_wb):
+                target_path = Path(resolved_wb)
+        elif safe_exists(self.excel_path):
             target_path = self.excel_path
         else:
+            app_dir = get_app_base_dir()
             candidates = [
-                Path("file_loaimay_nhommail.xlsx"),
-                Path("data/file_loaimay_nhommail.xlsx"),
-                Path("config/file_loaimay_nhommail.xlsx"),
-                Path("../config/file_loaimay_nhommail.xlsx"),
+                app_dir / "file_loaimay_nhommail.xlsx",
+                app_dir / "data" / "file_loaimay_nhommail.xlsx",
+                app_dir / "config" / "file_loaimay_nhommail.xlsx",
+                app_dir.parent / "config" / "file_loaimay_nhommail.xlsx",
             ]
             for c in candidates:
-                if c.exists():
+                if safe_exists(c):
                     target_path = c
                     break
 
         if target_path and target_path.exists():
+            wb = None
             try:
-                backup_path = target_path.with_suffix(".xlsx.bak")
+                backup_path = target_path.with_suffix(f"{target_path.suffix}.bak")
                 try:
                     shutil.copy2(str(target_path), str(backup_path))
                 except Exception:
                     pass
 
-                wb = openpyxl.load_workbook(str(target_path))
+                is_vba = target_path.suffix.lower() in (".xlsm", ".xltm")
+                wb = openpyxl.load_workbook(str(target_path), keep_vba=is_vba)
                 sheet_name = "Master" if "Master" in wb.sheetnames else wb.sheetnames[0]
                 ws = wb[sheet_name]
 
@@ -450,10 +474,15 @@ class MachineDictService:
                     ws.cell(row=r_idx, column=7).value = info.email_string
 
                 wb.save(str(target_path))
-                wb.close()
                 logger.info("Wrote %d email groups to %s", len(new_groups), target_path)
             except Exception as e:
                 logger.error("Failed writing email groups to %s: %s", target_path, e)
+            finally:
+                if wb is not None:
+                    try:
+                        wb.close()
+                    except Exception:
+                        pass
 
         # 4. Also update loaimay_cache.json if present
         cache_paths = [Path("config/loaimay_cache.json"), Path("../config/loaimay_cache.json")]
@@ -516,7 +545,7 @@ class MachineDictService:
                 cleaned = re.sub(r"\s+", "", m.machine_name.strip())
                 if cleaned:
                     names.add(cleaned)
-        legacy_defaults = ["Virgo", "Libra2", "Iris2024", "Sirius2", "Mebius", "Polaris"]
+        legacy_defaults = ["Virgo", "Libra2", "Iris2024", "Sirius2", "Mebius", "Polaris", "Leo"]
         for leg in legacy_defaults:
             names.add(re.sub(r"\s+", "", leg))
 
@@ -608,22 +637,32 @@ class MachineDictService:
 
         # 2. Try to sync to Master Excel if accessible
         if self.excel_path.exists():
+            wb = None
+            synced = False
             try:
                 if not self._is_loaded:
                     self.load()
                 exists_in_excel = any(m.machine_name.lower() == cleaned.lower() for m in self._machines)
                 if not exists_in_excel:
-                    wb = openpyxl.load_workbook(str(self.excel_path))
+                    is_vba = self.excel_path.suffix.lower() in (".xlsm", ".xltm")
+                    wb = openpyxl.load_workbook(str(self.excel_path), keep_vba=is_vba)
                     sheet_name = "Master" if "Master" in wb.sheetnames else wb.sheetnames[0]
                     ws = wb[sheet_name]
                     target_row = ws.max_row + 1
                     ws.cell(row=target_row, column=1, value=cleaned)
                     wb.save(str(self.excel_path))
-                    wb.close()
+                    synced = True
                     logger.info("Synced new model '%s' to master Excel %s", cleaned, self.excel_path)
-                    self.load(force_reload=True)
             except Exception as e:
                 logger.warning("Could not sync model to master Excel %s: %s", self.excel_path, e)
+            finally:
+                if wb is not None:
+                    try:
+                        wb.close()
+                    except Exception:
+                        pass
+            if synced:
+                self.load(force_reload=True)
 
         return True
 
@@ -718,15 +757,18 @@ class MachineDictService:
 
         # 2. Try 2-way write-back to file_loaimay_nhommail.xlsx if accessible
         if self.excel_path.exists():
+            wb = None
+            synced = False
             try:
                 # Backup before writing
-                backup_path = self.excel_path.with_suffix(".xlsx.bak")
+                backup_path = self.excel_path.with_suffix(f"{self.excel_path.suffix}.bak")
                 try:
                     shutil.copy2(str(self.excel_path), str(backup_path))
                 except Exception as e:
                     logger.warning("Could not create backup of dictionary: %s", e)
 
-                wb = openpyxl.load_workbook(str(self.excel_path))
+                is_vba = self.excel_path.suffix.lower() in (".xlsm", ".xltm")
+                wb = openpyxl.load_workbook(str(self.excel_path), keep_vba=is_vba)
                 sheet_name = "Master" if "Master" in wb.sheetnames else wb.sheetnames[0]
                 ws = wb[sheet_name]
 
@@ -765,13 +807,19 @@ class MachineDictService:
                     ws.cell(row=target_row, column=5, value=specs.strip())
 
                 wb.save(str(self.excel_path))
-                wb.close()
+                synced = True
                 logger.info("Successfully updated machine code %s for machine %s in %s", cleaned_code, clean_m, self.excel_path)
-
-                # Reload internal cache
-                self.load(force_reload=True)
             except Exception as exc:
                 logger.error("Failed to write machine code to %s: %s", self.excel_path, exc)
+            finally:
+                if wb is not None:
+                    try:
+                        wb.close()
+                    except Exception:
+                        pass
+            if synced:
+                # Reload internal cache after closing handle
+                self.load(force_reload=True)
         else:
             logger.debug("Dictionary file does not exist, skipping Excel sync: %s", self.excel_path)
 

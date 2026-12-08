@@ -17,6 +17,7 @@ hidden_imports = [
     "openpyxl.utils",
     "win32com",
     "win32com.client",
+    "pythoncom",
     "pandas",
     "selenium",
     "selenium.webdriver",
@@ -25,15 +26,25 @@ hidden_imports = [
     "psutil",
     "src",
     "src.core",
+    "src.core.cttt_total_analyzer",
+    "src.core.rev_list_comparator",
+    "src.core.tc24_roundtrip",
     "src.automation",
     "src.automation.sap",
     "src.automation.tc14",
     "src.automation.tc2412",
+    "src.automation.tc2412.second_source",
     "src.ui",
     "src.gui",
+    "src.gui.async_scan",
+    "src.gui.bom_undo_dialog",
+    "src.gui.cttt_total_quick_view_dialog",
+    "src.gui.rev_list_compare_dialog",
     "src.services",
+    "src.services.bom_source_undo",
     "src.services.bom_workspace_router",
     "src.reporting",
+    "src.reporting.form_ssbom_builder",
     "sqlite3",
 ]
 
@@ -45,6 +56,9 @@ datas = [
     ("assets", "assets"),
     ("release.json", "."),
     ("config", "config"),
+    ("docs/HUONG_DAN_SU_DUNG.html", "docs"),
+    ("form_ssbom.xlsm", "."),
+    ("formnguoidung.xlsm", "."),
 ]
 
 a = Analysis(
@@ -60,7 +74,7 @@ a = Analysis(
     win_no_prefer_redirects=False,
     win_private_assemblies=False,
     cipher=block_cipher,
-    noarchive=False,
+    noarchive=True,
 )
 
 pyz = PYZ(a.pure, a.zipped_data, cipher=block_cipher)
@@ -74,7 +88,7 @@ exe = EXE(
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
-    upx=True,
+    upx=False,
     console=False,
     icon="assets/icon.ico",
     disable_windowed_traceback=False,
@@ -90,7 +104,7 @@ coll = COLLECT(
     a.zipfiles,
     a.datas,
     strip=False,
-    upx=True,
+    upx=False,
     upx_exclude=[],
     name="SSBOM_Portable",
 )

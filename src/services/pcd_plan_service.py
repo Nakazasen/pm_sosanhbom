@@ -18,6 +18,7 @@ from typing import Any, List, Optional
 
 import openpyxl
 
+from src.core.path_utils import safe_is_dir
 from src.services.machine_dict_service import MachineDictService, MachineInfo, get_machine_dict_service
 
 logger = logging.getLogger(__name__)
@@ -226,13 +227,13 @@ class PCDPlanService:
             user_home / "KYOCERA Document Solutions" / "Theo tháng (月別)" / year_str / month_str,
         ])
 
-        # 4. Check LAN directories
+        # 4. Check LAN directories (FQDN for cross-factory access; guard offline UNC)
         lan_roots = [
-            Path(r"\\fstvn01\Data\10_Production Engineering Department(製造技術部)\02.製造技術課\PE Dept\4A. QUAN LY BOM-TDTK-BOM管理-設計変更\SO SANH PLM-CTTT-R3"),
-            Path(r"\\fstvn01\Data\10_Production Engineering Department(製造技術部)\02.製造技術課\PE Dept\4A. QUAN LY BOM-TDTK-BOM管理-設計変更"),
+            Path(r"\\fstvn01.kdtvn.local\Data\10_Production Engineering Department(製造技術部)\02.製造技術課\PE Dept\4A. QUAN LY BOM-TDTK-BOM管理-設計変更\SO SANH PLM-CTTT-R3"),
+            Path(r"\\fstvn01.kdtvn.local\Data\10_Production Engineering Department(製造技術部)\02.製造技術課\PE Dept\4A. QUAN LY BOM-TDTK-BOM管理-設計変更"),
         ]
         for lr in lan_roots:
-            if lr.exists():
+            if safe_is_dir(lr):
                 candidate_paths.append(lr / "PCD" / year_str / month_str)
                 candidate_paths.append(lr / year_str / month_str)
 
@@ -374,6 +375,7 @@ class PCDPlanService:
         load_success = False
         exc_openpyxl_err = ""
 
+        wb = None
         try:
             wb = openpyxl.load_workbook(str(path), read_only=True, data_only=True)
             for sname in wb.sheetnames:
@@ -387,11 +389,16 @@ class PCDPlanService:
             ws = wb[target_sheet_name]
             for row in ws.iter_rows(values_only=True):
                 rows_data.append(list(row))
-            wb.close()
             load_success = True
         except Exception as exc_openpyxl:
             exc_openpyxl_err = str(exc_openpyxl)
             logger.warning("openpyxl failed to load %s (%s). Attempting Excel COM fallback...", path.name, exc_openpyxl)
+        finally:
+            if wb is not None:
+                try:
+                    wb.close()
+                except Exception:
+                    pass
 
         # 3. Fallback to win32com (Excel COM) if openpyxl failed (supports AIP/RMS protected files, .xls, .xlsb)
         if not load_success:

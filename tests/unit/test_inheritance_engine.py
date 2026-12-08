@@ -413,3 +413,132 @@ class TestInheritanceEngine:
         )
         assert summary.success is True
         assert summary.total_new_parts == 3
+
+    def test_plm_inheritance_resyncs_cttt_total_against_active_plm_and_filters_to_col_k(
+        self, tmp_path: Path
+    ) -> None:
+        """Verify PLM update refreshes CTTT_Total against active PLM (never PLM_old) and filters up to Col K."""
+        from src.core.inheritance_engine import filter_discrepancies_in_workbook
+        from src.reporting.excel_generator import ExcelReportGenerator
+
+        bom_path = tmp_path / "BOM_1102Z33LV0.xlsm"
+        cttt = [
+            {"SUB": "LSU", "MÃ LINH KIỆN": "302FP02010", "TÊN LINH KIỆN": "BRACKET", "SỐ LƯỢNG": 2.0, "PHỤ TRÁCH": "Hai"},
+            {"SUB": "FUSER", "MÃ LINH KIỆN": "302FP02020", "TÊN LINH KIỆN": "SCREW", "SỐ LƯỢNG": 4.0, "PHỤ TRÁCH": "Son"},
+            {"SUB": "ISU", "MÃ LINH KIỆN": "302FP09999", "TÊN LINH KIỆN": "CLIP", "SỐ LƯỢNG": 1.0, "PHỤ TRÁCH": "Nam"},
+        ]
+        # Initial PLM: 302FP02010=1.0 (NG), 302FP02020=4.0 (OK), 302FP09999=1.0 (OK)
+        plm_v1 = [
+            {"level": 1, "item_id": "302FP02010", "quantity": 1.0, "revision": "A"},
+            {"level": 1, "item_id": "302FP02020", "quantity": 4.0, "revision": "A"},
+            {"level": 1, "item_id": "302FP09999", "quantity": 1.0, "revision": "A"},
+        ]
+        r3_v1 = [
+            {"part_code": "302FP02010", "quantity": 2.0, "revision": "A"},
+            {"part_code": "302FP02020", "quantity": 4.0, "revision": "A"},
+            {"part_code": "302FP09999", "quantity": 1.0, "revision": "A"},
+        ]
+        ExcelReportGenerator().generate_report(
+            output_path=bom_path,
+            cttt_data=cttt,
+            plm_data=plm_v1,
+            r3_data=r3_v1,
+            model_name="Virgo",
+        )
+
+        # Update PLM v2 (creates PLM_old):
+        # - 302FP02010 becomes 2.0 -> now OK in both R3 and active PLM!
+        # - 302FP02020 becomes 3.0 -> now NG in active PLM (even though PLM_old had 4.0 and R3 has 4.0)!
+        # - 302FP09999 removed from PLM -> now #N/A in active PLM!
+        plm_v2 = pd.DataFrame([
+            {"level": 1, "item_type": "Part", "item_id": "302FP02010", "has_children": "False", "quantity": 2.0, "revision": "B"},
+            {"level": 1, "item_type": "Part", "item_id": "302FP02020", "has_children": "False", "quantity": 3.0, "revision": "B"},
+        ])
+        update_workbook_with_inheritance(bom_path, plm_v2)
+
+        counts = filter_discrepancies_in_workbook(bom_path)
+        assert counts["CTTT_Total"] == 2  # 302FP02020 (PLM NG) + 302FP09999 (PLM #N/A)
+
+        wb = openpyxl.load_workbook(bom_path, keep_vba=True)
+        try:
+            assert "PLM_old" in wb.sheetnames
+            ws_tot = wb["CTTT_Total"]
+            assert ws_tot.auto_filter.ref == "C1:K4"
+            row_state = {
+                ws_tot.cell(row=r, column=1).value: (
+                    ws_tot.cell(row=r, column=4).value,
+                    ws_tot.cell(row=r, column=7).value,
+                    ws_tot.cell(row=r, column=8).value,
+                    bool(ws_tot.row_dimensions[r].hidden),
+                )
+                for r in range(2, 5)
+            }
+            assert row_state["302FP02010"] == ("OK", 2.0, "OK", True)
+            assert row_state["302FP02020"] == ("NG", 3.0, "NG", False)
+            assert row_state["302FP09999"] == ("NG", "#N/A", "#N/A", False)
+        finally:
+            wb.close()
+
+    def test_excel_com_plm_autofilter_uses_exact_na_error_criteria_without_wildcard(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        """PLM COM AutoFilter must use exact '=#N/A' (never '=#N/A*' / '#N/A*') to match #N/A error cells."""
+        from src.core.inheritance_engine import _excel_com_filter_discrepancies
+
+        monkeypatch.delenv("SSBOM_DISABLE_EXCEL_COM", raising=False)
+        wb_path = tmp_path / "BOM_TEST.xlsm"
+        wb_path.write_bytes(b"placeholder")
+
+        for hdr_text, expected_c1, expected_c2 in (
+            ("So sánh ngược", "=#N/A", "=*NG*"),
+            ("Reverse Check", "=*NG*", "=#N/A"),
+        ):
+            ws_plm = MagicMock()
+            ws_plm.Name = "PLM"
+            ws_plm.FilterMode = False
+            ws_plm.AutoFilterMode = False
+            ws_plm.Rows.Count = 1048576
+            ws_plm.Columns.Count = 16384
+
+            last_row_cell = MagicMock()
+            last_row_cell.Row = 10
+            last_col_cell = MagicMock()
+            last_col_cell.Column = 16
+            hdr_cell = MagicMock()
+            hdr_cell.Text = hdr_text
+
+            def _cells(r, c, _lr=last_row_cell, _lc=last_col_cell, _hc=hdr_cell):
+                if r == 1 and c == 14:
+                    return _hc
+                if c == 3:
+                    m = MagicMock()
+                    m.End.return_value = _lr
+                    return m
+                if r == 1:
+                    m = MagicMock()
+                    m.End.return_value = _lc
+                    return m
+                return MagicMock(Text="")
+
+            ws_plm.Cells.side_effect = _cells
+            filter_rng = MagicMock()
+            data_rng = MagicMock()
+            data_rng.Value = (("P1", "", "", "", "", "", "", "", "", "", "", -2146826246),)
+            ws_plm.Range.side_effect = lambda addr, _fr=filter_rng, _dr=data_rng: _fr if addr.startswith("$A$1") else _dr
+
+            wb_com = MagicMock()
+            wb_com.ReadOnly = False
+            wb_com.Worksheets.Count = 1
+            wb_com.Worksheets.side_effect = lambda key, _ws=ws_plm: _ws
+
+            excel_com = MagicMock()
+            excel_com.Workbooks.Open.return_value = wb_com
+
+            with patch("win32com.client.DispatchEx", return_value=excel_com), patch("pythoncom.CoInitialize"):
+                counts = _excel_com_filter_discrepancies(wb_path)
+
+            assert counts is not None
+            assert counts["PLM"] == 1
+            filter_rng.AutoFilter.assert_called_once_with(
+                Field=14, Criteria1=expected_c1, Operator=2, Criteria2=expected_c2
+            )

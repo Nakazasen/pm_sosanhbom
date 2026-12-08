@@ -27,7 +27,10 @@ import openpyxl
 
 from src.core.path_utils import (
     get_app_base_dir,
+    is_unc_path,
     is_unc_path_accessible,
+    normalize_cross_factory_unc_path,
+    resolve_accessible_unc_path,
     safe_exists,
     safe_is_file,
 )
@@ -94,7 +97,12 @@ class MemberDatabaseManager:
         remote_db_path: Path | str | None = None,
         excel_path: Path | str | None = None,
     ) -> None:
-        self.base_dir = Path(base_dir) if base_dir else get_app_base_dir()
+        if base_dir and not is_unc_path(base_dir):
+            self.base_dir = Path(base_dir)
+        else:
+            if base_dir and is_unc_path(base_dir):
+                logger.debug("Ignoring UNC base_dir %s for local SQLite cache; using app_install_dir", base_dir)
+            self.base_dir = get_app_base_dir()
         self._remote_check_cache: bool | None = None
         self._remote_check_time: float = 0.0
 
@@ -110,11 +118,11 @@ class MemberDatabaseManager:
             except Exception:
                 pass
 
-        is_test_dir = any(t in str(self.base_dir).lower() for t in ("pytest", "temp", "tmp"))
+        is_test_dir = bool(os.environ.get("PYTEST_CURRENT_TEST"))
         if remote_db_path:
-            self.remote_db_path = Path(remote_db_path)
+            self.remote_db_path = Path(normalize_cross_factory_unc_path(remote_db_path))
         elif cfg_shared:
-            self.remote_db_path = Path(cfg_shared)
+            self.remote_db_path = Path(normalize_cross_factory_unc_path(cfg_shared))
         else:
             local_master = self.base_dir / "ssbom_master.db"
             if is_test_dir or safe_exists(local_master):
@@ -123,9 +131,9 @@ class MemberDatabaseManager:
                 self.remote_db_path = Path(DEFAULT_SHARED_DB_PATH)
 
         if excel_path:
-            self.excel_path = Path(excel_path)
+            self.excel_path = Path(normalize_cross_factory_unc_path(excel_path))
         elif cfg_excel:
-            self.excel_path = Path(cfg_excel)
+            self.excel_path = Path(normalize_cross_factory_unc_path(cfg_excel))
         else:
             local_xlsx = self.base_dir / "Danhsachthanhvien.xlsx"
             local_xlsm = self.base_dir / "Danhsachthanhvien.xlsm"
@@ -157,7 +165,13 @@ class MemberDatabaseManager:
         is_avail = False
         try:
             parent_dir = self.remote_db_path.parent
-            if is_unc_path_accessible(parent_dir, timeout=0.5):
+            if is_unc_path(parent_dir):
+                resolved_parent = resolve_accessible_unc_path(parent_dir, timeout=0.5)
+                if resolved_parent:
+                    if str(resolved_parent).lower() != str(parent_dir).lower():
+                        self.remote_db_path = Path(resolved_parent) / self.remote_db_path.name
+                    is_avail = safe_exists(resolved_parent)
+            elif is_unc_path_accessible(parent_dir, timeout=0.5):
                 is_avail = safe_exists(parent_dir)
         except Exception:
             is_avail = False
@@ -169,7 +183,7 @@ class MemberDatabaseManager:
     def _ensure_cache_fresh(self, force: bool = False) -> None:
         """Ensure local cache is up-to-date with remote DB using throttled mtime check."""
         now = time.time()
-        throttle = 0.0 if self.is_test_dir else 5.0
+        throttle = 0.0 if (self.is_test_dir and not is_unc_path(self.remote_db_path)) else 5.0
         if not force and (now - self._last_cache_sync_time < throttle):
             return
         self._last_cache_sync_time = now
@@ -970,43 +984,43 @@ class MemberDatabaseManager:
             logger.error("Failed to load Excel %s: %s", target_path, err)
             return 0, 0, f"Lỗi đọc file Excel {target_path.name}: {err}"
 
-        sheet_name = "DS KDTVN" if "DS KDTVN" in wb.sheetnames else wb.sheetnames[0]
-        ws = wb[sheet_name]
-
-        # 1. Identify header row and column indices
-        col_acc = 3      # Default Col C: Mã thành viên
-        col_name = 4     # Default Col D: Họ và tên
-        col_dept = 5     # Default Col E: Phòng ban
-        col_subunit = 6  # Default Col F: Công đoạn mặc định
-        col_machine = 7  # Default Col G: Dòng máy phụ trách
-        col_empid = 2    # Col B: Mã nhân viên
-
-        header_row = 4
-        for r in range(1, min(15, ws.max_row + 1)):
-            for c in range(1, min(12, ws.max_column + 1)):
-                val = str(ws.cell(row=r, column=c).value or "").strip().lower()
-                if "mã thành viên" in val or "ma thanh vien" in val:
-                    header_row = r
-                    col_acc = c
-                elif "họ và tên" in val or "ho va ten" in val or "氏名" in val:
-                    col_name = c
-                elif "phòng ban" in val or "phong ban" in val or "課" in val:
-                    col_dept = c
-                elif "công đoạn" in val or "cong doan" in val:
-                    col_subunit = c
-                elif "dòng máy" in val or "dong may" in val or "tên máy" in val:
-                    col_machine = c
-                elif "mã \nnhân viên" in val or "nhân viên" in val or "社員番号" in val:
-                    col_empid = c
-
         added_count = 0
         updated_count = 0
-        db_path, is_remote = self.get_active_db_path()
-
-        now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        imported_account_ids: set[str] = set()
-
         try:
+            sheet_name = "DS KDTVN" if "DS KDTVN" in wb.sheetnames else wb.sheetnames[0]
+            ws = wb[sheet_name]
+
+            # 1. Identify header row and column indices
+            col_acc = 3      # Default Col C: Mã thành viên
+            col_name = 4     # Default Col D: Họ và tên
+            col_dept = 5     # Default Col E: Phòng ban
+            col_subunit = 6  # Default Col F: Công đoạn mặc định
+            col_machine = 7  # Default Col G: Dòng máy phụ trách
+            col_empid = 2    # Col B: Mã nhân viên
+
+            header_row = 4
+            for r in range(1, min(15, ws.max_row + 1)):
+                for c in range(1, min(12, ws.max_column + 1)):
+                    val = str(ws.cell(row=r, column=c).value or "").strip().lower()
+                    if "mã thành viên" in val or "ma thanh vien" in val:
+                        header_row = r
+                        col_acc = c
+                    elif "họ và tên" in val or "ho va ten" in val or "氏名" in val:
+                        col_name = c
+                    elif "phòng ban" in val or "phong ban" in val or "課" in val:
+                        col_dept = c
+                    elif "công đoạn" in val or "cong doan" in val:
+                        col_subunit = c
+                    elif "dòng máy" in val or "dong may" in val or "tên máy" in val:
+                        col_machine = c
+                    elif "mã \nnhân viên" in val or "nhân viên" in val or "社員番号" in val:
+                        col_empid = c
+
+            db_path, is_remote = self.get_active_db_path()
+
+            now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            imported_account_ids: set[str] = set()
+
             with self._write_transaction(db_path) as conn:
                 cursor = conn.cursor()
 
@@ -1086,7 +1100,6 @@ class MemberDatabaseManager:
                         if lacc.lower() not in imported_account_ids:
                             cursor.execute("DELETE FROM members WHERE id = ?;", (lid,))
 
-            wb.close()
             self._sync_active_with_alternate(db_path, is_remote)
             msg = f"Đã nạp thành công {added_count + updated_count} thành viên ({added_count} mới, {updated_count} cập nhật) từ file Excel {target_path.name}."
             logger.info(msg)
@@ -1094,6 +1107,11 @@ class MemberDatabaseManager:
         except Exception as exc:
             logger.error("Error during import_from_excel: %s", exc)
             return added_count + updated_count, updated_count, f"Lỗi nạp dữ liệu từ Excel: {exc}"
+        finally:
+            try:
+                wb.close()
+            except Exception:
+                pass
 
     def export_to_excel(self, excel_path: Path | str | None = None) -> tuple[bool, str]:
         """Export/write back current members from database to Danhsachthanhvien.xlsx / .xlsm.
@@ -1120,100 +1138,98 @@ class MemberDatabaseManager:
             logger.error("Failed to load workbook %s for export: %s", target_path, err)
             return False, f"Không thể mở file Excel để ghi (file có thể đang bị khóa): {err}"
 
-        sheet_name = "DS KDTVN" if "DS KDTVN" in wb.sheetnames else wb.sheetnames[0]
-        ws = wb[sheet_name]
-
-        # 3. Identify header columns
-        col_acc = 3      # Col C
-        col_name = 4     # Col D
-        col_dept = 5     # Col E
-        col_subunit = 6  # Col F
-        col_machine = 7  # Col G
-
-        header_row = 4
-        for r in range(1, min(15, ws.max_row + 1)):
-            for c in range(1, min(12, ws.max_column + 1)):
-                val = str(ws.cell(row=r, column=c).value or "").strip().lower()
-                if "mã thành viên" in val or "ma thanh vien" in val:
-                    header_row = r
-                    col_acc = c
-                elif "họ và tên" in val or "ho va ten" in val or "氏名" in val:
-                    col_name = c
-                elif "phòng ban" in val or "phong ban" in val or "課" in val:
-                    col_dept = c
-                elif "công đoạn" in val or "cong doan" in val:
-                    col_subunit = c
-                elif "dòng máy" in val or "dong may" in val or "tên máy" in val:
-                    col_machine = c
-
-        # 4. Map existing rows in Excel by account_id and full_name
-        existing_by_acc: dict[str, int] = {}
-        existing_by_name: dict[str, int] = {}
-        last_non_empty_row = header_row
-
-        for r in range(header_row + 1, ws.max_row + 1):
-            acc_val = ws.cell(row=r, column=col_acc).value
-            name_val = ws.cell(row=r, column=col_name).value
-            if acc_val or name_val:
-                last_non_empty_row = max(last_non_empty_row, r)
-            if acc_val:
-                existing_by_acc[str(acc_val).strip().lower()] = r
-            if name_val:
-                existing_by_name[str(name_val).strip().lower()] = r
-
-        # 5. Fetch members from SQLite
-        members = self.get_members(active_only=False)
-        updated_rows = 0
-        added_rows = 0
-
-        next_append_row = last_non_empty_row + 1
-        contiguous_last = header_row
-        for r in range(header_row + 1, min(last_non_empty_row + 1, 100)):
-            if ws.cell(row=r, column=col_acc).value or ws.cell(row=r, column=col_name).value:
-                contiguous_last = r
-        if contiguous_last > 0 and (last_non_empty_row - contiguous_last > 100):
-            next_append_row = contiguous_last + 1
-
-        for m in members:
-            acc_key = m.account_id.strip().lower()
-            name_key = m.full_name.strip().lower() if m.full_name else acc_key
-
-            row_target: int | None = existing_by_acc.get(acc_key)
-            if row_target is None and name_key in existing_by_name:
-                row_target = existing_by_name[name_key]
-
-            if row_target is not None:
-                # Update existing row
-                ws.cell(row=row_target, column=col_acc).value = m.account_id
-                ws.cell(row=row_target, column=col_name).value = m.full_name
-                ws.cell(row=row_target, column=col_dept).value = m.department
-                if m.default_sub_unit:
-                    ws.cell(row=row_target, column=col_subunit).value = m.default_sub_unit
-                if m.machine_names:
-                    ws.cell(row=row_target, column=col_machine).value = m.machine_names
-                updated_rows += 1
-            else:
-                # Append new row
-                r = next_append_row
-                next_append_row += 1
-                ws.cell(row=r, column=1).value = r - header_row
-                ws.cell(row=r, column=col_acc).value = m.account_id
-                ws.cell(row=r, column=col_name).value = m.full_name
-                ws.cell(row=r, column=col_dept).value = m.department
-                ws.cell(row=r, column=col_subunit).value = m.default_sub_unit or None
-                ws.cell(row=r, column=col_machine).value = m.machine_names or None
-                ws.cell(row=r, column=8).value = "Bộ phận kỹ thuật chế tạo"
-                existing_by_acc[acc_key] = r
-                added_rows += 1
-
         try:
+            sheet_name = "DS KDTVN" if "DS KDTVN" in wb.sheetnames else wb.sheetnames[0]
+            ws = wb[sheet_name]
+
+            # 3. Identify header columns
+            col_acc = 3      # Col C
+            col_name = 4     # Col D
+            col_dept = 5     # Col E
+            col_subunit = 6  # Col F
+            col_machine = 7  # Col G
+
+            header_row = 4
+            for r in range(1, min(15, ws.max_row + 1)):
+                for c in range(1, min(12, ws.max_column + 1)):
+                    val = str(ws.cell(row=r, column=c).value or "").strip().lower()
+                    if "mã thành viên" in val or "ma thanh vien" in val:
+                        header_row = r
+                        col_acc = c
+                    elif "họ và tên" in val or "ho va ten" in val or "氏名" in val:
+                        col_name = c
+                    elif "phòng ban" in val or "phong ban" in val or "課" in val:
+                        col_dept = c
+                    elif "công đoạn" in val or "cong doan" in val:
+                        col_subunit = c
+                    elif "dòng máy" in val or "dong may" in val or "tên máy" in val:
+                        col_machine = c
+
+            # 4. Map existing rows in Excel by account_id and full_name
+            existing_by_acc: dict[str, int] = {}
+            existing_by_name: dict[str, int] = {}
+            last_non_empty_row = header_row
+
+            for r in range(header_row + 1, ws.max_row + 1):
+                acc_val = ws.cell(row=r, column=col_acc).value
+                name_val = ws.cell(row=r, column=col_name).value
+                if acc_val or name_val:
+                    last_non_empty_row = max(last_non_empty_row, r)
+                if acc_val:
+                    existing_by_acc[str(acc_val).strip().lower()] = r
+                if name_val:
+                    existing_by_name[str(name_val).strip().lower()] = r
+
+            # 5. Fetch members from SQLite
+            members = self.get_members(active_only=False)
+            updated_rows = 0
+            added_rows = 0
+
+            next_append_row = last_non_empty_row + 1
+            contiguous_last = header_row
+            for r in range(header_row + 1, min(last_non_empty_row + 1, 100)):
+                if ws.cell(row=r, column=col_acc).value or ws.cell(row=r, column=col_name).value:
+                    contiguous_last = r
+            if contiguous_last > 0 and (last_non_empty_row - contiguous_last > 100):
+                next_append_row = contiguous_last + 1
+
+            for m in members:
+                acc_key = m.account_id.strip().lower()
+                name_key = m.full_name.strip().lower() if m.full_name else acc_key
+
+                row_target: int | None = existing_by_acc.get(acc_key)
+                if row_target is None and name_key in existing_by_name:
+                    row_target = existing_by_name[name_key]
+
+                if row_target is not None:
+                    # Update existing row
+                    ws.cell(row=row_target, column=col_acc).value = m.account_id
+                    ws.cell(row=row_target, column=col_name).value = m.full_name
+                    ws.cell(row=row_target, column=col_dept).value = m.department
+                    if m.default_sub_unit:
+                        ws.cell(row=row_target, column=col_subunit).value = m.default_sub_unit
+                    if m.machine_names:
+                        ws.cell(row=row_target, column=col_machine).value = m.machine_names
+                    updated_rows += 1
+                else:
+                    # Append new row
+                    r = next_append_row
+                    next_append_row += 1
+                    ws.cell(row=r, column=1).value = r - header_row
+                    ws.cell(row=r, column=col_acc).value = m.account_id
+                    ws.cell(row=r, column=col_name).value = m.full_name
+                    ws.cell(row=r, column=col_dept).value = m.department
+                    ws.cell(row=r, column=col_subunit).value = m.default_sub_unit or None
+                    ws.cell(row=r, column=col_machine).value = m.machine_names or None
+                    ws.cell(row=r, column=8).value = "Bộ phận kỹ thuật chế tạo"
+                    existing_by_acc[acc_key] = r
+                    added_rows += 1
+
             wb.save(str(target_path))
-            wb.close()
             msg = f"Đã ghi 2 chiều thành công sang file Excel {target_path.name} ({updated_rows} cập nhật, {added_rows} thêm mới)."
             logger.info(msg)
             return True, msg
         except PermissionError:
-            wb.close()
             err_msg = (
                 f"Không thể ghi vào file '{target_path.name}'.\n"
                 "File đang được mở bởi người khác hoặc đang ở chế độ chỉ đọc (Read-only).\n"
@@ -1222,10 +1238,14 @@ class MemberDatabaseManager:
             logger.warning(err_msg)
             return False, err_msg
         except Exception as save_err:
-            wb.close()
             err_msg = f"Lỗi lưu file Excel {target_path.name}: {save_err}"
             logger.error(err_msg)
             return False, err_msg
+        finally:
+            try:
+                wb.close()
+            except Exception:
+                pass
 
     def _sync_active_with_alternate(self, active_path: Path, is_remote: bool) -> None:
         """Mirror updated DB between remote and local cache."""
@@ -1280,8 +1300,12 @@ def get_member_database_manager(
     remote_db_path: Path | str | None = None,
     excel_path: Path | str | None = None,
 ) -> MemberDatabaseManager:
-    """Return a cached or new MemberDatabaseManager instance."""
-    key = f"{base_dir}_{remote_db_path}_{excel_path}"
+    """Return a cached or new MemberDatabaseManager instance.
+
+    Never accepts a UNC path as ``base_dir`` so local SQLite caches stay under ``app_install_dir``.
+    """
+    eff_base = get_app_base_dir() if (not base_dir or is_unc_path(base_dir)) else Path(base_dir)
+    key = f"{eff_base}_{remote_db_path}_{excel_path}"
     if key not in _member_db_instances:
-        _member_db_instances[key] = MemberDatabaseManager(base_dir, remote_db_path, excel_path)
+        _member_db_instances[key] = MemberDatabaseManager(eff_base, remote_db_path, excel_path)
     return _member_db_instances[key]

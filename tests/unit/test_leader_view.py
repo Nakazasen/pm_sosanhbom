@@ -758,7 +758,7 @@ class TestLeaderWizardStep4:
         assert hasattr(step4, "btn_update_both")
         assert "PLM" in step4.btn_update_plm.text()
         assert "R3" in step4.btn_update_r3.text()
-        assert "PLM & R3" in step4.btn_update_both.text()
+        assert "PLM && R3" in step4.btn_update_both.text()
 
     @patch("src.core.inheritance_engine.refresh_workbook_pivots", return_value=True)
     def test_update_plm_and_r3_actions_execute(
