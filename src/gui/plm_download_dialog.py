@@ -1547,7 +1547,12 @@ class UnifiedBOMDownloadWorker(QObject):
                     )
                 )
             else:
-                if self.bypass_backup_cache or not is_valid_raw_plm_excel(raw_unit_bak):
+                expected_unit_codes = tuple(c for c in (u.sub_part_code, u.mbc_id) if c) or None
+                if self.bypass_backup_cache or not is_valid_raw_plm_excel(
+                    raw_unit_bak,
+                    expected_part_codes=expected_unit_codes,
+                    require_root_level_zero=True,
+                ):
                     if self.bypass_backup_cache and raw_unit_bak.is_file():
                         self.log_message.emit(
                             t(
@@ -1685,9 +1690,18 @@ class UnifiedBOMDownloadWorker(QObject):
                         name=f"{cached_file.parent.name}/{cached_file.name}",
                     )
                 )
-            elif is_valid_raw_plm_excel(cached_file):
+            elif is_valid_raw_plm_excel(
+                cached_file,
+                expected_part_codes=(part,),
+                require_root_level_zero=True,
+            ):
                 raw_file = cached_file
             else:
+                logger.warning(
+                    "Rejected cached backup PLM for %s (%s)",
+                    part,
+                    inspect_raw_plm_excel_diagnostics(cached_file),
+                )
                 self.log_message.emit(
                     t("plm_download.worker_log_tc_invalid_backup", name=cached_file.name)
                 )
@@ -1724,6 +1738,8 @@ class UnifiedBOMDownloadWorker(QObject):
                     prune_electrical=self.tc_auto_standardize,
                     validate_item_names=True,
                     on_cm0_filtered=_emit_cm0_filter_log,
+                    expected_part_codes=(part,),
+                    require_root_level_zero=True,
                 )
                 self.log_message.emit(
                     t(
@@ -1849,6 +1865,7 @@ class UnifiedBOMDownloadWorker(QObject):
                     expand_wait_sec=15.0,
                     max_attempts=3,
                     on_clicked=lambda: self.log_message.emit(t("plm_download.worker_log_tc_expanding")),
+                    expected_part_codes=(part,),
                 )
                 if not expanded:
                     self.log_message.emit(
@@ -2042,8 +2059,13 @@ class UnifiedBOMDownloadWorker(QObject):
                 else:
                     raw_source = downloaded_path
 
-                # Validate exported Excel has mandatory KTCT_Trong / Parts Text columns BEFORE saving to backup cache
-                if not is_valid_raw_plm_excel(raw_source):
+                # Validate exported Excel has mandatory KTCT_Trong / Parts Text columns AND Level-0 root
+                # matching `part` BEFORE saving to backup cache (prevents sub-assembly export poisoning).
+                if not is_valid_raw_plm_excel(
+                    raw_source,
+                    expected_part_codes=(part,),
+                    require_root_level_zero=True,
+                ):
                     diag_info = inspect_raw_plm_excel_diagnostics(raw_source)
                     logger.warning("Rejected raw TC24 export for %s (%s)", part, diag_info)
                     raise InvalidPLMExportColumnsError(
@@ -2051,7 +2073,7 @@ class UnifiedBOMDownloadWorker(QObject):
                     )
 
                 # Validate & standardize into scratch first so full-file checks
-                # (all rows + post-Cm0RemovedLine) pass before touching existing backup/output.
+                # (all rows + post-Cm0RemovedLine + Level-0 root) pass before touching existing backup/output.
                 staged_dest = part_scratch / f"PLM_{part}.std.xlsx"
                 orig_c, final_c = standardize_plm_file(
                     raw_source,
@@ -2059,6 +2081,8 @@ class UnifiedBOMDownloadWorker(QObject):
                     prune_electrical=self.tc_auto_standardize,
                     validate_item_names=True,
                     on_cm0_filtered=_emit_cm0_filter_log,
+                    expected_part_codes=(part,),
+                    require_root_level_zero=True,
                 )
                 if final_c < 2:
                     logger.warning(

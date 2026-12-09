@@ -663,24 +663,19 @@ class TC2412AutomationClient:
         driver = self.driver
         wait = WebDriverWait(driver, 20)
 
-        # 1. Locate and click root row
+        # 1. Scroll Active Workspace virtual table back to top and click root row strictly (data-indexnumber='0')
         by_tree, val_tree = TC2412Selectors.OCC_TREE_TABLE
         by_root, val_root = TC2412Selectors.ROOT_ROW
 
         try:
             wait.until(EC.presence_of_element_located((by_tree, val_tree)))
+            _scroll_occ_tree_to_top(driver, pause_sec=0.35)
             root_elem = wait.until(EC.element_to_be_clickable((by_root, val_root)))
             root_elem.click()
-        except TimeoutException:
-            try:
-                root_cell = wait.until(
-                    EC.element_to_be_clickable(
-                        (By.CSS_SELECTOR, "div.aw-splm-tableRow div.aw-splm-tableCellText, div.aw-splm-tableRow")
-                    )
-                )
-                root_cell.click()
-            except Exception as exc:
-                raise RootNodeSelectionError("Could not find or click root BOM line.") from exc
+        except Exception as exc:
+            raise RootNodeSelectionError(
+                "Could not find or click root BOM line (data-indexnumber='0')."
+            ) from exc
 
         # 2. Click Expand toolbar dropdown
         by_exp_btn, val_exp_btn = TC2412Selectors.EXPAND_TOOLBAR_BTN
@@ -1168,31 +1163,142 @@ _EXPAND_BELOW_POPUP_LEAF_CSS = (
 )
 
 
-def _select_occ_tree_root_row(driver: Any) -> bool:
-    """Best-effort selection of the root BOM row in Active Workspace `occTreeTable`."""
-    selectors = (
-        TC2412Selectors.ROOT_ROW[1],
-        "div.aw-splm-tableRow div.aw-splm-tableCellText, div.aw-splm-tableRow",
-    )
-    for css in selectors:
-        try:
-            rows = driver.find_elements(By.CSS_SELECTOR, css)
-        except Exception:
+_SCROLL_OCC_TREE_TOP_JS = r"""
+var scrolled = false;
+var selectors = '.aw-splm-tableViewport, .ui-grid-viewport, #occTreeTable div, .aw-splm-table div';
+var nodes = document.querySelectorAll(selectors);
+for (var i = 0; i < nodes.length; i++) {
+    var el = nodes[i];
+    if (el && el.scrollTop && el.scrollTop > 0) {
+        el.scrollTop = 0;
+        scrolled = true;
+    }
+}
+return scrolled;
+"""
+
+_TC24_LEADING_SEQ_PREFIX_RE = re.compile(r"^\d+-")
+_TC24_PART_CODE_TOKEN_RE = re.compile(r"\b(?:110|120|T10|T20|3[0A-Z]|TV|MBC_|CBC_)[A-Z0-9_]{4,}\b")
+
+
+def _normalize_expected_part_tokens(
+    expected_part_codes: Optional[Any],
+) -> Tuple[str, ...]:
+    if not expected_part_codes:
+        return ()
+    raw_items = [expected_part_codes] if isinstance(expected_part_codes, str) else list(expected_part_codes)
+    tokens: List[str] = []
+    seen: set[str] = set()
+    for item in raw_items:
+        txt = str(item or "").strip().upper()
+        if not txt:
             continue
+        for cand in (txt, _TC24_LEADING_SEQ_PREFIX_RE.sub("", txt).strip()):
+            if cand and cand not in seen:
+                seen.add(cand)
+                tokens.append(cand)
+    return tuple(tokens)
+
+
+def _scroll_occ_tree_to_top(driver: Any, pause_sec: float = 0.4) -> bool:
+    """Reset Active Workspace virtual table viewport scrollTop to 0 so row index 0 mounts in DOM."""
+    try:
+        did_scroll = bool(driver.execute_script(_SCROLL_OCC_TREE_TOP_JS))
+        if did_scroll and pause_sec > 0:
+            time.sleep(pause_sec)
+        return did_scroll
+    except Exception:
+        return False
+
+
+def _select_occ_tree_root_row(
+    driver: Any,
+    expected_part_codes: Optional[Any] = None,
+) -> bool:
+    """Select the true Level-0 root BOM row in Active Workspace `occTreeTable` (fail-closed).
+
+    Resets virtual-table scrollTop to 0 first so `data-indexnumber='0'` is mounted, never falls
+    back to `:first-child` or an unindexed `div.aw-splm-tableRow` (which points to a recycled
+    sub-assembly row when scrolled down), and verifies `expected_part_codes` when provided.
+    """
+    expected_tokens = _normalize_expected_part_tokens(expected_part_codes)
+    strict_root_css = TC2412Selectors.ROOT_ROW[1]
+
+    for retry in range(2):
+        _scroll_occ_tree_to_top(driver, pause_sec=0.45 if retry == 0 else 0.6)
+        try:
+            rows = driver.find_elements(By.CSS_SELECTOR, strict_root_css)
+        except Exception:
+            rows = []
+
+        visible_root_rows: List[Tuple[Any, str]] = []
         for row_el in rows:
             try:
                 if not row_el.is_displayed():
                     continue
-                try:
-                    row_el.click()
-                except Exception:
-                    driver.execute_script("arguments[0].click();", row_el)
-                time.sleep(0.3)
-                return True
+                raw_idx = row_el.get_attribute("data-indexnumber")
+                if raw_idx is not None:
+                    idx_str = str(raw_idx).strip()
+                    if idx_str and idx_str != "0":
+                        continue
+                txt = (row_el.text or "").strip()
+                visible_root_rows.append((row_el, txt))
             except StaleElementReferenceException:
                 continue
             except Exception:
                 continue
+
+        if not visible_root_rows:
+            if retry == 0:
+                time.sleep(0.4)
+            continue
+
+        chosen_el: Any | None = None
+        if expected_tokens:
+            # Active Workspace splm-table may render paired pinned + scrollable row elements for index 0.
+            for row_el, txt in visible_root_rows:
+                txt_up = txt.upper()
+                if any(tok in txt_up for tok in expected_tokens):
+                    chosen_el = row_el
+                    break
+            if chosen_el is None:
+                combined_up = " ".join(txt.upper() for _, txt in visible_root_rows if txt)
+                if any(tok in combined_up for tok in expected_tokens):
+                    chosen_el = visible_root_rows[0][0]
+                elif combined_up and _TC24_PART_CODE_TOKEN_RE.search(combined_up):
+                    logger.warning(
+                        "Refusing to click occTreeTable row[data-indexnumber='0']: text %r does not match expected %s",
+                        combined_up[:120],
+                        expected_tokens,
+                    )
+                    if retry == 0:
+                        time.sleep(0.4)
+                        continue
+                    return False
+                else:
+                    # Pinned column displays only level/icon (no part code yet) while index 0 is verified.
+                    chosen_el = visible_root_rows[0][0]
+        else:
+            chosen_el = visible_root_rows[0][0]
+
+        try:
+            try:
+                chosen_el.click()
+            except Exception:
+                driver.execute_script("arguments[0].click();", chosen_el)
+            time.sleep(0.3)
+            return True
+        except StaleElementReferenceException:
+            if retry == 0:
+                time.sleep(0.3)
+            continue
+        except Exception:
+            continue
+
+    logger.warning(
+        "Could not locate verified root row (data-indexnumber='0') in occTreeTable (expected=%s); keeping existing selection.",
+        expected_tokens or "any",
+    )
     return False
 
 
@@ -1271,12 +1377,14 @@ def click_tc24_expand_below(
     poll_retries: int = 6,
     poll_interval_sec: float = 0.5,
     on_clicked: Optional[Callable[[], None]] = None,
+    expected_part_codes: Optional[Any] = None,
 ) -> bool:
     """Select the root BOM row and reliably trigger `Awb0Expand` -> `Awb0ExpandBelow`.
 
     Avoids broad container selectors (`div.sw-popup div`, `div.aw-widgets-cellListItem`),
-    enforces `is_displayed()` + `is_enabled()`, and retries opening the dropdown when the
-    Active Workspace popup renders asynchronously.
+    resets virtual-table scroll position before selecting `data-indexnumber='0'` (never clicking
+    an unverified `:first-child` sub-assembly row), enforces `is_displayed()` + `is_enabled()`,
+    and retries opening the dropdown when the Active Workspace popup renders asynchronously.
 
     Returns:
         True if `Expand Below` was successfully clicked, False otherwise.
@@ -1285,7 +1393,7 @@ def click_tc24_expand_below(
     expand_btn_css = TC2412Selectors.EXPAND_TOOLBAR_BTN[1]
 
     for attempt in range(1, attempts + 1):
-        _select_occ_tree_root_row(driver)
+        _select_occ_tree_root_row(driver, expected_part_codes=expected_part_codes)
 
         try:
             exp_btn = wait.until(

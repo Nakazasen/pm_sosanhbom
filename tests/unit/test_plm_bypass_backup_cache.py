@@ -525,16 +525,17 @@ def _write_27col_cm0_only_valid_names(path: Path, part_code: str = "T10C183NL1")
     return _attach_roundtrip_xml(path, specs)
 
 
-def _write_27col_late_cbc_export(path: Path) -> Path:
+def _write_27col_late_cbc_export(path: Path, part_code: str = "T10C183NL1") -> Path:
     """Create a 27-col export with valid names in rows 2..200 and CBC_ codes in rows 201..400."""
     headers = ["Level", "Name", "Revision", "Revision Name", "Description"] + [f"C{i}" for i in range(6, 28)]
     headers[7] = "Quantity"
     wb = openpyxl.Workbook()
     ws = wb.active
     ws.append(headers)
-    for i in range(1, 200):
+    ws.append([0, "CBC_000000", "01", part_code, "LEO PRT MACHINE", None, None, None] + [None] * 19)
+    for i in range(1, 199):
         ws.append([1, f"CBC_{i:06d}", "01", f"302XC{i:05d}", f"BRACKET PART {i}", None, None, "1.000"] + [None] * 19)
-    for i in range(200, 400):
+    for i in range(199, 400):
         ws.append([1, f"CBC_{i:06d}", "01", f"302XC{i:05d}", f"CBC_{i:06d} INTERNAL", None, None, "1.000"] + [None] * 19)
     path.parent.mkdir(parents=True, exist_ok=True)
     wb.save(path)
@@ -801,16 +802,17 @@ class TestBypassBackupCacheFailSafeAndEdgeCases:
         assert t("plm_download.worker_log_tc_bypass_cache_enabled") in logs
 
 
-def test_release_version_1_2_7_parity() -> None:
+def test_release_version_parity() -> None:
     root = Path(__file__).resolve().parents[2]
     rel = json.loads((root / "release.json").read_text(encoding="utf-8"))
-    assert rel["version"] == "1.2.7"
-    assert "v1.2.7" in rel["notes"]
+    ver = rel["version"]
+    assert ver == "1.2.8"
+    assert f"v{ver}" in rel["notes"]
 
     pkg_txt = (root / "scripts" / "package_app.py").read_text(encoding="utf-8")
     m_pkg = re.search(r'^APP_VERSION\s*=\s*"([^"]+)"', pkg_txt, re.MULTILINE)
-    assert m_pkg and m_pkg.group(1) == "1.2.7"
+    assert m_pkg and m_pkg.group(1) == ver
 
     iss_txt = (root / "installer" / "SSBOM_Manager.iss").read_text(encoding="utf-8")
     m_iss = re.search(r'#define\s+AppVersion\s+"([^"]+)"', iss_txt)
-    assert m_iss and m_iss.group(1) == "1.2.7"
+    assert m_iss and m_iss.group(1) == ver

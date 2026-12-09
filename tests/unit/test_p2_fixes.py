@@ -807,7 +807,7 @@ class TestP27ToP29StylesLocalesAndRelease:
             assert str(const).lower().startswith(r"\\fstvn01.kdtvn.local\data"), f"Expected FQDN UNC, got {const}"
 
         rel = json.loads((REPO_ROOT / "release.json").read_text(encoding="utf-8"))
-        assert rel["version"] == "1.2.7"
+        assert rel["version"] == "1.2.8"
         assert 100 < len(rel["notes"]) <= 1950
         assert len(rel["notes"]) <= 2000
         assert "Cm0RemovedLine" in rel["notes"]

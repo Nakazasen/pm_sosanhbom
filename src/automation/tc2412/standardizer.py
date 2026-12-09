@@ -44,6 +44,7 @@ from src.core.tc24_roundtrip import (
 logger = logging.getLogger(__name__)
 
 _TC_INTERNAL_CODE_RE = re.compile(r"^(?:CBC|CBA|MBC|MBA)_\d+(?:\s|$)", re.IGNORECASE)
+_LEADING_SEQ_PREFIX_RE = re.compile(r"^\d+-")
 _PID_HEADER_CANDIDATES: Tuple[str, ...] = (
     "item id",
     "part number",
@@ -52,6 +53,57 @@ _PID_HEADER_CANDIDATES: Tuple[str, ...] = (
     "name",
     "id",
 )
+
+
+def _part_code_match_variants(raw: Any) -> set[str]:
+    """Return normalized exact tokens (and strip optional TC `1-` sequence prefix)."""
+    txt = str(raw or "").strip().upper()
+    if not txt:
+        return set()
+    variants = {txt}
+    stripped = _LEADING_SEQ_PREFIX_RE.sub("", txt).strip()
+    if stripped:
+        variants.add(stripped)
+    return variants
+
+
+def validate_raw_plm_root_row(
+    data_rows_14: Sequence[Sequence[Any]],
+    *,
+    expected_part_codes: Optional[Sequence[str] | str] = None,
+    require_root_level_zero: bool = True,
+) -> Tuple[bool, str]:
+    """Verify row 1 of standardized 14-column PLM rows represents the true Level-0 root part."""
+    if not data_rows_14:
+        return False, "empty_data_rows"
+    root_row = data_rows_14[0]
+    root_lvl = root_row[1] if len(root_row) > 1 else None
+    root_id = str(root_row[3] if len(root_row) > 3 and root_row[3] is not None else "").strip()
+
+    if require_root_level_zero:
+        parsed_lvl = parse_tc24_level_int(root_lvl)
+        if parsed_lvl != 0:
+            return False, f"root_level={root_lvl!r} (expected 0), root_id={root_id!r}"
+
+    if expected_part_codes:
+        exp_seq = (
+            [expected_part_codes]
+            if isinstance(expected_part_codes, str)
+            else list(expected_part_codes)
+        )
+        expected_variants: set[str] = set()
+        clean_expected: List[str] = []
+        for item in exp_seq:
+            txt = str(item or "").strip()
+            if txt:
+                clean_expected.append(txt)
+                expected_variants.update(_part_code_match_variants(txt))
+        if expected_variants:
+            actual_variants = _part_code_match_variants(root_id)
+            if not (actual_variants & expected_variants):
+                return False, f"root_id={root_id!r} != expected={tuple(clean_expected)!r}"
+
+    return True, ""
 
 
 class InvalidPLMExportColumnsError(ValueError):
@@ -203,15 +255,36 @@ def inspect_raw_plm_excel_diagnostics(file_path: Path) -> str:
         is_zip = zipfile.is_zipfile(p)
         if not is_zip:
             return f"size={size}, is_zip=False"
+        sheet_title = ""
+        wb_meta = openpyxl.load_workbook(str(p), read_only=True, data_only=True)
+        try:
+            ws_meta = wb_meta.active or (wb_meta.worksheets[0] if wb_meta.worksheets else None)
+            sheet_title = ws_meta.title if ws_meta is not None else ""
+        finally:
+            wb_meta.close()
         rows = _read_raw_plm_sample_rows(p, max_sample_rows=10)
         headers = [str(c).strip() for c in (rows[0] if rows else []) if c is not None][:12]
-        return f"size={size}, sampled_rows={len(rows)}, cols={len(rows[0]) if rows else 0}, headers={headers}"
+        root_summary = ""
+        if len(rows) >= 2:
+            rows_14 = transform_24_to_14_columns(rows, prune_electrical=False)
+            if len(rows_14) >= 2:
+                root_summary = f", root_level={rows_14[1][1]!r}, root_id={rows_14[1][3]!r}"
+        return (
+            f"size={size}, sheet={sheet_title!r}, sampled_rows={len(rows)}, "
+            f"cols={len(rows[0]) if rows else 0}{root_summary}, headers={headers}"
+        )
     except Exception as exc:
         return f"diag_err={exc}"
 
 
-def is_valid_raw_plm_excel(file_path: Path) -> bool:
-    """Verify a cached or freshly exported TC24 Excel file is structurally intact AND has Parts Text/Item Name.
+def is_valid_raw_plm_excel(
+    file_path: Path,
+    *,
+    expected_part_codes: Optional[Sequence[str] | str] = None,
+    require_root_level_zero: bool = True,
+) -> bool:
+    """Verify a cached or freshly exported TC24 Excel file is structurally intact, starts at the
+    expected Level-0 root part, AND has Parts Text/Item Name.
 
     Important: Siemens Teamcenter 2412 writes `<dimension ref="A1"/>` in worksheet XML even on
     6,000-row exports, so `ws.reset_dimensions()` is mandatory before streaming rows in `read_only` mode.
@@ -252,6 +325,15 @@ def is_valid_raw_plm_excel(file_path: Path) -> bool:
             for r in data_rows
         )
         if not has_any_item_id:
+            return False
+
+        root_ok, root_reason = validate_raw_plm_root_row(
+            data_rows,
+            expected_part_codes=expected_part_codes,
+            require_root_level_zero=require_root_level_zero,
+        )
+        if not root_ok:
+            logger.warning("Rejected raw PLM file %s: %s", p.name, root_reason)
             return False
 
         return _has_valid_item_names(headers, data_rows)
@@ -521,6 +603,8 @@ def standardize_plm_file(
     prune_electrical: bool = True,
     validate_item_names: bool = True,
     on_cm0_filtered: Optional[Callable[[TC24RemovedRowsResult], None]] = None,
+    expected_part_codes: Optional[Sequence[str] | str] = None,
+    require_root_level_zero: bool = False,
 ) -> Tuple[int, int]:
     """Standardize a single raw 24-column PLM BOM Excel file into 14-column format.
 
@@ -588,6 +672,16 @@ def standardize_plm_file(
                 )
 
         rows_14 = transform_24_to_14_columns(raw_rows, prune_electrical=prune_electrical)
+        if (expected_part_codes or require_root_level_zero) and len(rows_14) >= 2:
+            root_ok, root_reason = validate_raw_plm_root_row(
+                rows_14[1:],
+                expected_part_codes=expected_part_codes,
+                require_root_level_zero=require_root_level_zero,
+            )
+            if not root_ok:
+                raise InvalidPLMExportColumnsError(
+                    f"Tệp PLM gốc '{src_file.name}' sai dòng gốc ({root_reason})."
+                )
         if validate_item_names and len(rows_14) >= 2:
             data_rows = rows_14[1:]
             if not _has_valid_item_names(raw_rows[0], data_rows):

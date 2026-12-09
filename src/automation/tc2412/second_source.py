@@ -634,6 +634,8 @@ def pre_capture_level2_substitutes_before_full_expand(driver: Any) -> None:
     _close_right_command_panel(driver)
     if _try_expand_to_level_2(driver):
         _scroll_all_table_viewports(driver, fractions=(0.0, 0.35, 0.7, 1.0), pause_sec=1.0)
+        # Always scroll back to top so Active Workspace remounts root row (data-indexnumber='0').
+        _scroll_all_table_viewports(driver, fractions=(0.0,), pause_sec=0.5)
 
 
 def ensure_all_level2_substitutes_captured(
@@ -661,6 +663,7 @@ def ensure_all_level2_substitutes_captured(
 
     if _try_expand_to_level_2(driver):
         _scroll_all_table_viewports(driver, fractions=(0.0, 0.35, 0.7, 1.0), pause_sec=1.0)
+        _scroll_all_table_viewports(driver, fractions=(0.0,), pause_sec=0.4)
         sub_map, seen_thids = get_captured_substitute_map(driver)
         missing = [c for c in tracked if c.thid_tail not in seen_thids]
 
@@ -668,6 +671,7 @@ def ensure_all_level2_substitutes_captured(
         return sub_map
 
     _scroll_all_table_viewports(driver, fractions=(0.0, 0.2, 0.4, 0.6, 0.8, 1.0), pause_sec=1.0)
+    _scroll_all_table_viewports(driver, fractions=(0.0,), pause_sec=0.4)
     sub_map, _ = get_captured_substitute_map(driver)
     return sub_map
 
@@ -758,7 +762,12 @@ def load_second_source_manifest(
         return None
 
 
-def _open_content_tab_and_expand(driver: Any, wait: Any, expand_wait_sec: float = 10.0) -> None:
+def _open_content_tab_and_expand(
+    driver: Any,
+    wait: Any,
+    expand_wait_sec: float = 10.0,
+    expected_part_codes: Optional[Sequence[str]] = None,
+) -> None:
     from selenium.common.exceptions import StaleElementReferenceException
     from selenium.webdriver.common.by import By
     from selenium.webdriver.support import expected_conditions as EC
@@ -799,6 +808,7 @@ def _open_content_tab_and_expand(driver: Any, wait: Any, expand_wait_sec: float 
         wait,
         expand_wait_sec=expand_wait_sec,
         max_attempts=3,
+        expected_part_codes=expected_part_codes,
     )
     if not expanded:
         logger.warning("Second-source BOM expansion (Awb0ExpandBelow) was skipped after retries.")
@@ -892,7 +902,13 @@ def download_unit_raw_from_tc(
         tc_client.search_item(unit.mbc_id, part_rev=unit.revision or None, timeout=45)
         time.sleep(2.0)
 
-        _open_content_tab_and_expand(driver, wait, expand_wait_sec=8.0)
+        expected_codes = tuple(c for c in (unit.sub_part_code, unit.mbc_id) if c)
+        _open_content_tab_and_expand(
+            driver,
+            wait,
+            expand_wait_sec=8.0,
+            expected_part_codes=expected_codes or None,
+        )
 
         exp_imp_btn = wait.until(
             EC.element_to_be_clickable(
@@ -1053,7 +1069,12 @@ def download_unit_raw_from_tc(
         else:
             raw_source = downloaded_path
 
-        if not is_valid_raw_plm_excel(raw_source):
+        expected_codes = tuple(c for c in (unit.sub_part_code, unit.mbc_id) if c)
+        if not is_valid_raw_plm_excel(
+            raw_source,
+            expected_part_codes=expected_codes or None,
+            require_root_level_zero=True,
+        ):
             diag = inspect_raw_plm_excel_diagnostics(raw_source)
             raise InvalidPLMExportColumnsError(
                 f"Invalid KTCT_Trong export for Second Source {unit.mbc_id}: {diag}"
@@ -1080,11 +1101,14 @@ def prepare_second_source_standalone_rows(
     """Standardize raw unit export to 14 columns, normalize root ID, and apply unit BolocBom rules."""
     with tempfile.TemporaryDirectory() as tmp_dir_str:
         std_path = Path(tmp_dir_str) / f"PLM_{unit.sub_part_code}.xlsx"
+        expected_codes = tuple(c for c in (unit.sub_part_code, unit.mbc_id) if c)
         _, std_final_c = standardize_plm_file(
             raw_unit_file,
             std_path,
             prune_electrical=prune_electrical,
             validate_item_names=True,
+            expected_part_codes=expected_codes or None,
+            require_root_level_zero=True,
         )
         if std_final_c < 2:
             raise InvalidPLMExportColumnsError(

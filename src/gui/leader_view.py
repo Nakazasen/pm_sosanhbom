@@ -1575,10 +1575,265 @@ def _is_strict_canonical_plm_header(raw_row: Sequence[Any]) -> bool:
     return "item rev status" in non_empty
 
 
+_YEAR_MONTH_DIR_RE = re.compile(r"^(?:\d{4}[.\-_]\d{1,2}|\d{1,2}[.\-_]\d{4})$")
+_STAGE_DIR_NAMES: frozenset[str] = frozenset({"MP", "PP", "DMT", "PMT"})
+_MACHINE_CODE_DIR_RE = re.compile(r"^(?:110|120|T10|T20)[A-Z0-9]{4,}")
+_NON_MEMBER_EXCEL_TOKENS: tuple[str, ...] = ("TONGHOP", "BOM_", "PLM", "R3")
+
+
+def _is_non_model_container_name(name: str) -> bool:
+    """Return True if a directory/token name is a date, stage, or structural container rather than a machine model."""
+    clean = str(name or "").strip()
+    if not clean or clean == "(Chưa định nghĩa)":
+        return True
+    up = clean.upper()
+    low = clean.lower()
+    if up == "SO SANH PLM-CTTT-R3" or up in _STAGE_DIR_NAMES or up.endswith("_BOM"):
+        return True
+    if _YEAR_MONTH_DIR_RE.match(clean):
+        return True
+    if low.startswith("backup_before_") or low in _REPO_AND_SYSTEM_SKIP_DIRS or low in _MACHINE_DIR_SKIP_NAMES:
+        return True
+    return False
+
+
+def _resolve_stage_code(
+    raw_stage: str | None,
+    *,
+    folder_path: Path | None = None,
+    machine_codes: Sequence[str] = (),
+) -> str:
+    """Resolve persisted stage tokens (e.g. ``ma1``, ``maT``, ``MP``, localized labels) to canonical MP/PP/DMT/PMT."""
+    clean = str(raw_stage or "").strip()
+    up = clean.upper()
+    prefix = up.split(" (", 1)[0].strip()
+
+    # Collect nearby ancestor stage directory hints (closest ancestor first, up to 4 levels)
+    dir_stage_hint = ""
+    if folder_path is not None:
+        try:
+            parts = list(folder_path.parts)
+            for seg in reversed(parts[-4:]):
+                seg_up = str(seg or "").strip().upper()
+                if seg_up in _STAGE_DIR_NAMES:
+                    dir_stage_hint = seg_up
+                    break
+                if seg_up.endswith("_BOM"):
+                    stem = seg_up[:-4].strip("_ -")
+                    if stem in _STAGE_DIR_NAMES:
+                        dir_stage_hint = stem
+                        break
+        except Exception:
+            pass
+
+    # Explicit stage name or localized combo prefix ("MP (ma1 - ...)", "PMT (maT - ...)")
+    for cand in ("PMT", "DMT", "PP", "MP"):
+        if prefix == cand:
+            return cand
+    for cand in ("PMT", "DMT", "PP", "MP"):
+        if re.search(rf"(?<![A-Z0-9]){cand}(?![A-Z0-9])", up):
+            return cand
+
+    # Internal persisted ProjectStage enum codes: ma1 (MP/PP) and maT (DMT/PMT)
+    if up in ("MA1", "MA_1", "PROJECTSTAGE.MA_1"):
+        return dir_stage_hint if dir_stage_hint in ("MP", "PP") else "MP"
+    if up in ("MAT", "MA_T", "PROJECTSTAGE.MA_T"):
+        return dir_stage_hint if dir_stage_hint in ("DMT", "PMT") else "DMT"
+
+    if dir_stage_hint:
+        return dir_stage_hint
+
+    if any(str(c or "").strip().upper().startswith(("T10", "T20")) for c in machine_codes):
+        return "DMT"
+    return "MP"
+
+
+def _extract_member_stem(raw_name: str) -> str:
+    """Return normalized engineer workbook stem or empty string for non-member/temp filenames."""
+    clean = str(raw_name or "").strip()
+    if not clean:
+        return ""
+    base = Path(clean).name
+    if base.startswith(("~$", ".~")):
+        return ""
+    up = base.upper()
+    if any(tok in up for tok in _NON_MEMBER_EXCEL_TOKENS):
+        return ""
+    if Path(base).suffix.lower() in (".xlsx", ".xlsm", ".xls", ".xlsb"):
+        return Path(base).stem.strip()
+    return base
+
+
+def _collect_assigned_engineers_from_meta_and_files(
+    meta: dict[str, Any],
+    active_member_files: Sequence[Path],
+    archived_member_files: Sequence[Path],
+) -> list[str]:
+    """Extract ordered, deduplicated assigned engineer names with backward-compatible fallbacks."""
+    result: list[str] = []
+    seen: set[str] = set()
+
+    def _add(raw_val: Any) -> None:
+        stem = _extract_member_stem(str(raw_val or ""))
+        if not stem:
+            return
+        key = stem.lower()
+        if key not in seen:
+            seen.add(key)
+            result.append(stem)
+
+    saved_list = meta.get("assigned_engineers") if isinstance(meta, dict) else None
+    if isinstance(saved_list, list) and saved_list:
+        for entry in saved_list:
+            _add(entry)
+        if result:
+            return result
+
+    for f in sorted(active_member_files, key=lambda p: p.name.lower()):
+        _add(f.name)
+    if result:
+        return result
+
+    for f in sorted(archived_member_files, key=lambda p: p.name.lower()):
+        _add(f.name)
+    if result:
+        return result
+
+    last_arch = meta.get("last_archived_files") if isinstance(meta, dict) else None
+    if isinstance(last_arch, dict):
+        arch_members = last_arch.get("member_files")
+        if isinstance(arch_members, list):
+            for fname in arch_members:
+                _add(fname)
+    return result
+
+
+def _infer_container_model_name(
+    target_path: Path | None,
+    machine_infos: Sequence[dict[str, Any]],
+) -> str:
+    """Infer container model prioritizing `.ssbom_project.json`, skipping date/stage folders like `2026.12`."""
+    # 1. Explicit model_name stored inside .ssbom_project.json of child machines
+    meta_models: list[str] = []
+    for m in machine_infos:
+        meta = m.get("meta")
+        if isinstance(meta, dict):
+            mm = str(meta.get("model_name") or "").strip()
+            if mm and not _is_non_model_container_name(mm):
+                meta_models.append(mm)
+    if meta_models:
+        counts: dict[str, int] = {}
+        first_seen: dict[str, str] = {}
+        for mm in meta_models:
+            k = mm.lower()
+            counts[k] = counts.get(k, 0) + 1
+            first_seen.setdefault(k, mm)
+        best_key = max(counts, key=lambda k: counts[k])
+        return first_seen[best_key]
+
+    # 2. Inspected child model_name
+    for m in machine_infos:
+        m_mod = str(m.get("model_name") or "").strip()
+        if m_mod and not _is_non_model_container_name(m_mod):
+            return m_mod
+
+    # 3. Machine dictionary lookup from first child code
+    if machine_infos:
+        try:
+            first_code = str(machine_infos[0].get("machine_code", "")).strip()
+            if first_code:
+                dict_mod = get_machine_dict_service().get_model_for_machine_code(first_code, "")
+                if dict_mod and not _is_non_model_container_name(dict_mod):
+                    return dict_mod
+        except Exception:
+            pass
+
+    # 4. Walk up target_path ancestors (up to 4 levels), skipping YYYY.MM / MP / PP / DMT / PMT / *_BOM
+    cur = target_path
+    for _ in range(4):
+        if cur is None:
+            break
+        cand = cur.name.strip()
+        if cand and not _is_non_model_container_name(cand):
+            return cand
+        nxt = cur.parent
+        if nxt == cur:
+            break
+        cur = nxt
+    return ""
+
+
+def _build_container_project_info(
+    container_path: Path,
+    machine_infos: Sequence[dict[str, Any]],
+    *,
+    is_multi_selection: bool = False,
+) -> dict[str, Any]:
+    """Assemble a normalized multi-machine container info dict for resume/inheritance workflows."""
+    items = [m for m in machine_infos if isinstance(m, dict) and m.get("machine_code")]
+    inferred_model = _infer_container_model_name(container_path, items)
+    all_codes = [str(m.get("machine_code", "")).strip() for m in items]
+    raw_stage = ""
+    for m in items:
+        meta = m.get("meta")
+        st_val = str((meta.get("stage") if isinstance(meta, dict) else "") or m.get("stage") or "").strip()
+        if st_val:
+            raw_stage = st_val
+            break
+    stage_ref_path = container_path
+    if items and items[0].get("folder_path"):
+        stage_ref_path = Path(str(items[0]["folder_path"])).parent
+    inferred_stage = _resolve_stage_code(raw_stage, folder_path=stage_ref_path, machine_codes=all_codes)
+
+    rec_step = max((int(m.get("recommended_step", 2)) for m in items), default=2)
+    total_ok = sum(int(m.get("cttt_ok", 0) or 0) for m in items)
+    total_cttt = sum(int(m.get("cttt_total", 0) or 0) for m in items)
+    all_step2 = bool(items) and all(m.get("step2_done", False) for m in items)
+    any_step3 = any(m.get("step3_done", False) for m in items)
+    any_step4 = any(m.get("step4_done", False) for m in items)
+
+    try:
+        default_mtime = container_path.stat().st_mtime if safe_is_dir(container_path) else 0.0
+    except OSError:
+        default_mtime = 0.0
+
+    # Aggregate unique assigned engineers across machines in deterministic order
+    agg_engineers: list[str] = []
+    seen_eng: set[str] = set()
+    for m in items:
+        for eng in (m.get("assigned_engineers") or ()):
+            stem = _extract_member_stem(str(eng))
+            if stem and stem.lower() not in seen_eng:
+                seen_eng.add(stem.lower())
+                agg_engineers.append(stem)
+
+    return {
+        "is_container": True,
+        "is_multi_selection": is_multi_selection,
+        "machine_code": f"{len(items)} mã máy",
+        "model_name": inferred_model,
+        "stage": inferred_stage,
+        "folder_path": container_path,
+        "has_artifacts": bool(items),
+        "machines": list(items),
+        "assigned_engineers": agg_engineers,
+        "cttt_ok": total_ok,
+        "cttt_total": total_cttt,
+        "step1_done": bool(items),
+        "step2_done": all_step2,
+        "step3_done": any_step3,
+        "step4_done": any_step4,
+        "recommended_step": rec_step,
+        "last_modified_ts": max((float(m.get("last_modified_ts", 0.0)) for m in items), default=default_mtime),
+    }
+
+
 def inspect_machine_project_dir(
     m_dir: Path,
     machine_code: str | None = None,
     base_dir: Path | None = None,
+    *,
+    check_q2: bool = True,
 ) -> dict[str, Any]:
     """Inspect a machine folder on disk and return its real-time BOM & CTTT progress."""
     meta = load_machine_project_state(m_dir)
@@ -1591,13 +1846,13 @@ def inspect_machine_project_dir(
         parts = m_dir.parts
         if len(parts) >= 2:
             parent_name = m_dir.parent.name
-            if re.match(r"^\d{4}\.\d{2}$", parent_name) and len(parts) >= 4:
-                if m_dir.parent.parent.name.upper() in ("MP", "PP", "DMT", "PMT"):
+            if _YEAR_MONTH_DIR_RE.match(parent_name) and len(parts) >= 4:
+                if m_dir.parent.parent.name.upper() in _STAGE_DIR_NAMES:
                     if not inferred_stage:
                         inferred_stage = m_dir.parent.parent.name.upper()
                     if not inferred_model:
                         inferred_model = m_dir.parent.parent.parent.name
-            elif parent_name.upper() in ("MP", "PP", "DMT", "PMT") and len(parts) >= 3:
+            elif parent_name.upper() in _STAGE_DIR_NAMES and len(parts) >= 3:
                 if not inferred_stage:
                     inferred_stage = parent_name.upper()
                 if not inferred_model:
@@ -1605,30 +1860,29 @@ def inspect_machine_project_dir(
             elif not inferred_model and base_dir is not None:
                 try:
                     rel = m_dir.resolve().relative_to(base_dir.resolve())
-                    if len(rel.parts) >= 2:
+                    if len(rel.parts) >= 2 and not _is_non_model_container_name(rel.parts[0]):
                         inferred_model = rel.parts[0]
                 except Exception:
-                    if m_dir.parent != base_dir:
+                    if m_dir.parent != base_dir and not _is_non_model_container_name(parent_name):
                         inferred_model = parent_name
-            elif not inferred_model:
+            elif not inferred_model and not _is_non_model_container_name(parent_name):
                 inferred_model = parent_name
     except Exception:
         pass
 
-    if (
-        not inferred_model
-        or inferred_model in ("(Chưa định nghĩa)", "")
-        or re.match(r"^\d{4}\.\d{2}$", inferred_model)
-    ):
+    if not inferred_model or _is_non_model_container_name(inferred_model):
         try:
             dict_model = get_machine_dict_service().get_model_for_machine_code(code, "")
-            if dict_model:
+            if dict_model and not _is_non_model_container_name(dict_model):
                 inferred_model = dict_model
         except Exception:
             pass
 
-    if not inferred_stage:
-        inferred_stage = "DMT" if code.startswith("T10") else "MP"
+    inferred_stage = _resolve_stage_code(
+        inferred_stage,
+        folder_path=m_dir.parent,
+        machine_codes=(code,),
+    )
 
     plm_files: list[Path] = []
     r3_files: list[Path] = []
@@ -1700,13 +1954,20 @@ def inspect_machine_project_dir(
 
     if active_member_files:
         total_cttt = len(active_member_files)
-        ok_cttt = sum(1 for f in active_member_files if _quick_check_member_q2_ok(f))
+        if check_q2:
+            ok_cttt = sum(1 for f in active_member_files if _quick_check_member_q2_ok(f))
+        else:
+            ok_cttt = min(total_cttt, max(0, int(meta.get("cttt_ok", 0) or 0)))
     elif archived_member_files:
         total_cttt = len(archived_member_files)
         ok_cttt = total_cttt
     else:
         total_cttt = int(meta.get("cttt_total", 0) or 0)
         ok_cttt = int(meta.get("cttt_ok", 0) or 0)
+
+    assigned_engineers = _collect_assigned_engineers_from_meta_and_files(
+        meta, active_member_files, archived_member_files
+    )
 
     has_plm = bool(plm_files)
     has_r3 = bool(r3_files)
@@ -1762,6 +2023,7 @@ def inspect_machine_project_dir(
         "step4_done": step4_done,
         "recommended_step": recommended_step,
         "last_modified_ts": last_mtime,
+        "assigned_engineers": assigned_engineers,
         "meta": meta,
     }
 
@@ -1792,8 +2054,8 @@ def detect_machine_subdirectories(dir_path: Path, max_depth: int = 5) -> list[Pa
         if low_name.endswith("_bom") or low_name in ("bom", "plm", "r3", "cttt", "phutrach", "capnhat"):
             return False
 
-        # Match standard 10-char machine code (T10... for DMT/PMT, 110... for MP/PP)
-        if re.match(r"^(110|T10)[A-Z0-9]{4,}", p.name.upper()):
+        # Match standard 10-char machine/option code (T10/T20 for DMT/PMT, 110/120 for MP/PP)
+        if _MACHINE_CODE_DIR_RE.match(p.name.upper()):
             return True
         # Check if contains .ssbom_project.json with a valid machine code
         state_file = p / PROJECT_STATE_FILENAME
@@ -1849,65 +2111,7 @@ def inspect_project_path(target_path: Path, base_dir: Path | None = None) -> dic
             info = inspect_machine_project_dir(s_dir, base_dir=target_path)
             if info.get("has_artifacts"):
                 machine_infos.append(info)
-
-        # Infer model from parent folder or machine infos
-        inferred_model = ""
-        parent_name = target_path.parent.name
-        t_name = target_path.name
-        if target_path.parent and not t_name.upper().endswith("_BOM") and parent_name not in ("SO SANH PLM-CTTT-R3", ""):
-            inferred_model = t_name
-        elif parent_name and parent_name not in ("SO SANH PLM-CTTT-R3", ""):
-            inferred_model = parent_name
-
-        if not inferred_model or inferred_model in ("(Chưa định nghĩa)", ""):
-            for m in machine_infos:
-                m_mod = str(m.get("model_name") or "")
-                if m_mod and m_mod not in ("(Chưa định nghĩa)", ""):
-                    inferred_model = m_mod
-                    break
-
-        if not inferred_model and machine_infos:
-            try:
-                first_code = str(machine_infos[0].get("machine_code", ""))
-                inferred_model = get_machine_dict_service().get_model_for_machine_code(first_code, "")
-            except Exception:
-                inferred_model = ""
-
-        # Infer stage
-        t_name_up = t_name.upper()
-        if "DMT" in t_name_up or "PMT" in t_name_up:
-            inferred_stage = "DMT"
-        elif "PP" in t_name_up:
-            inferred_stage = "PP"
-        elif any(str(m.get("machine_code", "")).startswith("T10") for m in machine_infos):
-            inferred_stage = "DMT"
-        else:
-            inferred_stage = "MP"
-
-        rec_step = max((int(m.get("recommended_step", 2)) for m in machine_infos), default=2)
-        total_ok = sum(int(m.get("cttt_ok", 0) or 0) for m in machine_infos)
-        total_cttt = sum(int(m.get("cttt_total", 0) or 0) for m in machine_infos)
-        all_step2 = all(m.get("step2_done", False) for m in machine_infos)
-        any_step3 = any(m.get("step3_done", False) for m in machine_infos)
-        any_step4 = any(m.get("step4_done", False) for m in machine_infos)
-
-        return {
-            "is_container": True,
-            "machine_code": f"{len(machine_infos)} mã máy",
-            "model_name": inferred_model,
-            "stage": inferred_stage,
-            "folder_path": target_path,
-            "has_artifacts": bool(machine_infos),
-            "machines": machine_infos,
-            "cttt_ok": total_ok,
-            "cttt_total": total_cttt,
-            "step1_done": bool(machine_infos),
-            "step2_done": all_step2,
-            "step3_done": any_step3,
-            "step4_done": any_step4,
-            "recommended_step": rec_step,
-            "last_modified_ts": max((float(m.get("last_modified_ts", 0.0)) for m in machine_infos), default=target_path.stat().st_mtime),
-        }
+        return _build_container_project_info(target_path, machine_infos)
 
     # Not a container: inspect as a single machine directory
     single_info = inspect_machine_project_dir(target_path, base_dir=base_dir)
@@ -2678,15 +2882,58 @@ class ResumeProjectDialog(QDialog):
         self.accept()
 
     def _on_open_selected_clicked(self) -> None:
-        rows = self._get_selected_project_rows()
-        if not rows or rows[0] >= len(self._visible_projects):
+        valid_rows = [
+            r for r in self._get_selected_project_rows()
+            if 0 <= r < len(self._visible_projects)
+        ]
+        if not valid_rows:
             QMessageBox.information(
                 self,
                 t("common.info"),
                 t("leader.resume_dlg.msg_no_selection"),
             )
             return
-        info = self._visible_projects[rows[0]]
+
+        if len(valid_rows) == 1:
+            info = self._visible_projects[valid_rows[0]]
+        else:
+            flattened: list[dict[str, Any]] = []
+            seen_keys: set[str] = set()
+            for r in valid_rows:
+                entry = self._visible_projects[r]
+                sub_items = entry.get("machines") if entry.get("is_container") else [entry]
+                for sub in (sub_items or ()):
+                    if not isinstance(sub, dict):
+                        continue
+                    fp_raw = str(sub.get("folder_path", "")).strip()
+                    code_up = str(sub.get("machine_code", "")).strip().upper()
+                    key = fp_raw.lower() if fp_raw else code_up
+                    if not key or key in seen_keys:
+                        continue
+                    seen_keys.add(key)
+                    flattened.append(sub)
+            if len(flattened) == 1:
+                info = flattened[0]
+            else:
+                parent_strs = [
+                    str(Path(str(m["folder_path"])).parent)
+                    for m in flattened
+                    if m.get("folder_path")
+                ]
+                common_base = self.base_dir
+                if parent_strs:
+                    try:
+                        cp = Path(os.path.commonpath(parent_strs))
+                        if str(cp).strip() and not is_incomplete_unc_path(cp):
+                            common_base = cp
+                    except ValueError:
+                        common_base = self.base_dir
+                info = _build_container_project_info(
+                    common_base,
+                    flattened,
+                    is_multi_selection=True,
+                )
+
         self.selected_project_info = info
         self.selected_target_step = self._resolve_chosen_step(info)
         self.accept()
@@ -3592,6 +3839,40 @@ class Step1ProjectSetupWidget(QWidget):
         self.resume_banner_frame.setVisible(False)
         config_layout.addWidget(self.resume_banner_frame)
 
+        # Row 4b: Inheritable Existing Projects Suggestion Banner (never overwrites Table 1.2 until clicked)
+        self.inherit_banner_frame = QFrame(self.config_group)
+        self.inherit_banner_frame.setStyleSheet(
+            "QFrame { background-color: #EFF6FF; border: 1px solid #3B82F6; border-radius: 5px; padding: 2px 6px; }"
+        )
+        inherit_layout = QHBoxLayout(self.inherit_banner_frame)
+        inherit_layout.setContentsMargins(6, 3, 6, 3)
+        inherit_layout.setSpacing(8)
+
+        self.lbl_inherit_banner = QLabel(self.inherit_banner_frame)
+        self.lbl_inherit_banner.setStyleSheet(
+            "color: #1E3A8A; font-weight: bold; font-size: 11px; border: none;"
+        )
+        self.lbl_inherit_banner.setWordWrap(True)
+        inherit_layout.addWidget(self.lbl_inherit_banner, stretch=1)
+
+        self.btn_inherit_load = QPushButton(
+            t("leader.step1.btn_inherit_load", count=0),
+            self.inherit_banner_frame,
+        )
+        self.btn_inherit_load.setToolTip(t("leader.step1.tip_inherit_load"))
+        self.btn_inherit_load.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_inherit_load.setStyleSheet(
+            "QPushButton { background-color: #2563EB; color: white; font-weight: bold; font-size: 11px; border-radius: 4px; padding: 4px 12px; border: none; }"
+            "QPushButton:hover { background-color: #1D4ED8; }"
+        )
+        self.btn_inherit_load.clicked.connect(self._on_inherit_load_clicked)
+        inherit_layout.addWidget(self.btn_inherit_load)
+
+        self.inherit_banner_frame.setVisible(False)
+        self._last_inheritable_container: dict[str, Any] | None = None
+        self._last_inherit_summary: dict[str, Any] | None = None
+        config_layout.addWidget(self.inherit_banner_frame)
+
         layout.addWidget(self.config_group)
 
         # 2. Split tables: Machine targets and Staffing
@@ -3864,22 +4145,36 @@ class Step1ProjectSetupWidget(QWidget):
         self._retranslate_resume_banner_cached()
 
     def _retranslate_resume_banner_cached(self) -> None:
-        """Update resume banner text purely from cached summary (ZERO disk/SMB I/O)."""
+        """Update resume & inherit suggestion banners purely from cached summary (ZERO disk/SMB I/O)."""
         summary = getattr(self, "_last_banner_summary", None)
-        if not summary or not hasattr(self, "resume_banner_frame"):
-            return
-        step_short = ResumeProjectDialog._step_label_for_index(int(summary["rec_step"]))
-        self.lbl_resume_banner.setText(
-            t(
-                "leader.step1.banner_resume_text",
-                codes=summary["codes_str"],
-                model=summary["model_str"],
-                step_name=step_short,
-                ok=summary["total_ok"],
-                total=summary["total_cttt"],
+        if summary and hasattr(self, "resume_banner_frame"):
+            step_short = ResumeProjectDialog._step_label_for_index(int(summary["rec_step"]))
+            self.lbl_resume_banner.setText(
+                t(
+                    "leader.step1.banner_resume_text",
+                    codes=summary["codes_str"],
+                    model=summary["model_str"],
+                    step_name=step_short,
+                    ok=summary["total_ok"],
+                    total=summary["total_cttt"],
+                )
             )
-        )
-        self.btn_jump_resume.setText(t("leader.step1.btn_jump_resume", step_short=step_short))
+            self.btn_jump_resume.setText(t("leader.step1.btn_jump_resume", step_short=step_short))
+
+        inherit_summary = getattr(self, "_last_inherit_summary", None)
+        if inherit_summary and hasattr(self, "inherit_banner_frame"):
+            self.lbl_inherit_banner.setText(
+                t(
+                    "leader.step1.banner_inherit_text",
+                    count=inherit_summary["count"],
+                    codes=inherit_summary["codes_str"],
+                    model=inherit_summary["model_str"],
+                )
+            )
+            self.btn_inherit_load.setText(
+                t("leader.step1.btn_inherit_load", count=inherit_summary["count"])
+            )
+            self.btn_inherit_load.setToolTip(t("leader.step1.tip_inherit_load"))
 
     def _consume_last_detected_infos(self) -> list[dict[str, Any]]:
         """Return the latest detected project info list produced by refresh_resume_banner."""
@@ -3908,6 +4203,13 @@ class Step1ProjectSetupWidget(QWidget):
         """Jump immediately to the detected in-progress step for the current project."""
         self.jump_to_step_requested.emit(int(getattr(self, "_detected_resume_step", 2)))
 
+    def _on_inherit_load_clicked(self) -> None:
+        """Load all discovered existing machine projects from base_dir into Step 1 on explicit user click."""
+        container = getattr(self, "_last_inheritable_container", None)
+        if not container or not container.get("machines"):
+            return
+        self.resume_project_requested.emit(container, 0)
+
     def _collect_resume_banner_rows(self) -> list[tuple[str, str, Path | None]]:
         rows: list[tuple[str, str, Path | None]] = []
         for r in range(self.machine_table.rowCount()):
@@ -3931,17 +4233,105 @@ class Step1ProjectSetupWidget(QWidget):
         return rows
 
     @staticmethod
+    def _is_direct_project_candidate_dir(cand_dir: Path) -> bool:
+        """Lightweight single-level check whether ``cand_dir`` holds a machine project (zero workbook opens)."""
+        name = cand_dir.name
+        low = name.lower()
+        if (
+            not name
+            or name.startswith(".")
+            or low.startswith("backup_before_")
+            or low in _REPO_AND_SYSTEM_SKIP_DIRS
+            or low in _MACHINE_DIR_SKIP_NAMES
+            or any(k in low for k in ("backup", "archive", "_old", "old_"))
+            or low.endswith("_bom")
+        ):
+            return False
+        if _MACHINE_CODE_DIR_RE.match(name.upper()):
+            return True
+        try:
+            if (cand_dir / PROJECT_STATE_FILENAME).is_file():
+                return True
+            with os.scandir(cand_dir) as it:
+                for entry in it:
+                    ename = entry.name
+                    if ename.startswith(("~$", ".~", ".")):
+                        continue
+                    eup = ename.upper()
+                    try:
+                        if entry.is_file(follow_symlinks=False):
+                            if Path(ename).suffix.lower() in (".xlsx", ".xlsm", ".xls", ".xlsb"):
+                                if (
+                                    eup.startswith(("BOM_", "PLM_", "R3_"))
+                                    or "_MECHA" in eup
+                                    or "_PTHTCT" in eup
+                                ):
+                                    return True
+                    except OSError:
+                        continue
+        except OSError:
+            return False
+        return False
+
+    @classmethod
+    def _discover_direct_child_projects(
+        cls,
+        eff_base: Path,
+        dir_index: MachineDirIndex,
+        existing_by_path: dict[str, dict[str, Any]],
+        max_dirs: int = 120,
+    ) -> list[dict[str, Any]]:
+        """Discover existing machine project folders directly under ``eff_base`` without opening workbooks."""
+        if not dir_index.accessible or is_canonical_so_sanh_root(eff_base):
+            return []
+        try:
+            if (eff_base / "src").is_dir() and (eff_base / "locales").is_dir():
+                return []
+        except OSError:
+            return []
+
+        dir_index._ensure_root_scanned()
+        found: list[dict[str, Any]] = []
+        seen_codes: set[str] = set()
+        for count, (_low, (cand_dir, _mt)) in enumerate(
+            sorted(dir_index._top_dirs.items(), key=lambda kv: kv[0])
+        ):
+            if count >= max_dirs:
+                break
+            if not cls._is_direct_project_candidate_dir(cand_dir):
+                continue
+            path_key = str(cand_dir).lower()
+            info = existing_by_path.get(path_key)
+            if info is None:
+                info = inspect_machine_project_dir(cand_dir, base_dir=eff_base, check_q2=False)
+            if not info.get("has_artifacts"):
+                continue
+            if _is_junk_project_entry(cand_dir, info):
+                continue
+            c_up = str(info.get("machine_code") or cand_dir.name).strip().upper()
+            if not c_up or c_up in seen_codes:
+                continue
+            seen_codes.add(c_up)
+            found.append(info)
+        found.sort(key=lambda it: str(it.get("machine_code", "")))
+        return found
+
+    @classmethod
     def _scan_resume_banner_worker(
+        cls,
         base_dir: Path,
         rows: list[tuple[str, str, Path | None]],
-    ) -> tuple[list[dict[str, Any]], MachineDirIndex | None]:
-        """Pure filesystem worker for resume banner inspection sharing one MachineDirIndex."""
+    ) -> tuple[list[dict[str, Any]], MachineDirIndex | None, dict[str, Any] | None]:
+        """Pure filesystem worker for resume & inherit banners sharing one MachineDirIndex."""
         detected_infos: list[dict[str, Any]] = []
-        if not rows or is_incomplete_unc_path(base_dir):
-            return detected_infos, None
+        if is_incomplete_unc_path(base_dir):
+            return detected_infos, None, None
         dir_index = MachineDirIndex(base_dir)
         eff_base = dir_index.base_dir or base_dir
+        existing_by_path: dict[str, dict[str, Any]] = {}
+        active_codes: set[str] = set()
         for code, row_model, custom_dir in rows:
+            active_codes.add(code.strip().upper())
             if not dir_index.accessible and custom_dir is None:
                 continue
             existing_dir = resolve_existing_machine_dir(
@@ -3951,18 +4341,66 @@ class Step1ProjectSetupWidget(QWidget):
                 info = inspect_machine_project_dir(existing_dir, machine_code=code, base_dir=eff_base)
                 if info.get("has_artifacts"):
                     detected_infos.append(info)
-        return detected_infos, dir_index
+                    existing_by_path[str(existing_dir).lower()] = info
+
+        inheritable_container: dict[str, Any] | None = None
+        if dir_index.accessible:
+            child_infos = cls._discover_direct_child_projects(eff_base, dir_index, existing_by_path)
+            child_codes = {
+                str(it.get("machine_code", "")).strip().upper()
+                for it in child_infos
+                if it.get("machine_code")
+            }
+            if child_infos and (not active_codes or not child_codes.issubset(active_codes)):
+                inheritable_container = _build_container_project_info(eff_base, child_infos)
+
+        return detected_infos, dir_index, inheritable_container
+
+    def _clear_inherit_banner(self) -> None:
+        self._last_inheritable_container = None
+        self._last_inherit_summary = None
+        if hasattr(self, "inherit_banner_frame"):
+            self.inherit_banner_frame.setVisible(False)
 
     def _apply_resume_banner_result(
         self,
-        payload: tuple[list[dict[str, Any]], MachineDirIndex | None] | list[dict[str, Any]],
+        payload: (
+            tuple[list[dict[str, Any]], MachineDirIndex | None, dict[str, Any] | None]
+            | tuple[list[dict[str, Any]], MachineDirIndex | None]
+            | list[dict[str, Any]]
+        ),
     ) -> list[dict[str, Any]]:
+        inheritable_container: dict[str, Any] | None = None
         if isinstance(payload, tuple):
-            detected_infos, dir_index = payload
+            if len(payload) >= 3:
+                detected_infos, dir_index, inheritable_container = payload[0], payload[1], payload[2]
+            else:
+                detected_infos, dir_index = payload[0], payload[1]
         else:
             detected_infos, dir_index = payload, None
+
         self._last_detected_infos = list(detected_infos)
         self._last_dir_index = dir_index
+
+        # Update inheritable existing-projects banner independently (never mutates Table 1.2)
+        if inheritable_container and inheritable_container.get("machines"):
+            child_list = inheritable_container["machines"]
+            c_codes = ", ".join(str(i.get("machine_code", "")) for i in child_list[:4])
+            if len(child_list) > 4:
+                c_codes += f" (+{len(child_list) - 4})"
+            c_model = str(inheritable_container.get("model_name") or "").strip() or "-"
+            self._last_inheritable_container = inheritable_container
+            self._last_inherit_summary = {
+                "count": len(child_list),
+                "codes_str": c_codes,
+                "model_str": c_model,
+            }
+            self._retranslate_resume_banner_cached()
+            if hasattr(self, "inherit_banner_frame"):
+                self.inherit_banner_frame.setVisible(True)
+        else:
+            self._clear_inherit_banner()
+
         if not detected_infos:
             self._last_banner_summary = None
             if hasattr(self, "resume_banner_frame"):
@@ -3991,7 +4429,7 @@ class Step1ProjectSetupWidget(QWidget):
         return detected_infos
 
     def refresh_resume_banner(self, *, async_scan: bool | None = None) -> list[dict[str, Any]]:
-        """Inspect active machine rows on disk and update the in-progress resume banner."""
+        """Inspect active machine rows and direct child projects under base_dir, updating Step 1 banners."""
         if getattr(self._resume_scan_ctrl, "_disposed", False):
             return []
         base_dir_str = self.edit_base_dir.text().strip().strip('"').strip("'") if hasattr(self, "edit_base_dir") else ""
@@ -4002,6 +4440,7 @@ class Step1ProjectSetupWidget(QWidget):
             self._last_banner_summary = None
             if hasattr(self, "resume_banner_frame"):
                 self.resume_banner_frame.setVisible(False)
+            self._clear_inherit_banner()
             return []
         base_dir = Path(base_dir_str) if base_dir_str else getattr(self.state, "base_dir", None)
         if not base_dir or is_incomplete_unc_path(base_dir):
@@ -4011,12 +4450,13 @@ class Step1ProjectSetupWidget(QWidget):
             self._last_banner_summary = None
             if hasattr(self, "resume_banner_frame"):
                 self.resume_banner_frame.setVisible(False)
+            self._clear_inherit_banner()
             return []
 
         rows = self._collect_resume_banner_rows()
-        if not rows:
+        if not rows and is_canonical_so_sanh_root(base_dir):
             self._resume_scan_ctrl.cancel()
-            return self._apply_resume_banner_result(([], None))
+            return self._apply_resume_banner_result(([], None, None))
 
         if should_run_async(async_scan):
             self._resume_scan_ctrl.submit(
@@ -4166,6 +4606,66 @@ class Step1ProjectSetupWidget(QWidget):
         finally:
             self.staff_table.blockSignals(False)
             self.staff_table.setUpdatesEnabled(True)
+
+    def _apply_inherited_staff_assignments(
+        self,
+        engineer_names: Sequence[str],
+        fallback_model: str = "",
+    ) -> int:
+        """Restore Table 1.3 checked engineers from an inherited project (no-op if none match local roster)."""
+        wanted = {
+            stem.lower()
+            for raw in (engineer_names or ())
+            if (stem := _extract_member_stem(str(raw)))
+        }
+        if not wanted or not self.state.staff_roster or self.staff_table.rowCount() == 0:
+            return 0
+
+        matched_rows = [
+            r
+            for r in range(min(self.staff_table.rowCount(), len(self.state.staff_roster)))
+            if str(self.state.staff_roster[r].engineer_name or "").strip().lower() in wanted
+        ]
+        if not matched_rows:
+            return 0
+
+        matched_set = set(matched_rows)
+        default_mach = (fallback_model or self.model_combo.currentText().strip() or "(Tất cả)").strip()
+
+        self.staff_table.setUpdatesEnabled(False)
+        self.staff_table.blockSignals(True)
+        try:
+            for r in range(min(self.staff_table.rowCount(), len(self.state.staff_roster))):
+                assignment = self.state.staff_roster[r]
+                is_app = r in matched_set
+                assignment.is_applied = is_app
+                if is_app and (not assignment.machine_code or assignment.machine_code == "(Không áp dụng)"):
+                    assignment.machine_code = default_mach
+                    combo = self.staff_table.cellWidget(r, 3)
+                    if isinstance(combo, QComboBox):
+                        combo.blockSignals(True)
+                        if combo.findText(default_mach) == -1:
+                            combo.addItem(default_mach)
+                        combo.setCurrentText(default_mach)
+                        combo.blockSignals(False)
+                    item_mach = self.staff_table.item(r, 3)
+                    if item_mach:
+                        item_mach.setText(default_mach)
+                    else:
+                        self.staff_table.setItem(r, 3, QTableWidgetItem(default_mach))
+
+                chk_w = self.staff_table.cellWidget(r, 0)
+                if chk_w:
+                    chk = chk_w.findChild(QCheckBox)
+                    if chk:
+                        chk.blockSignals(True)
+                        chk.setChecked(is_app)
+                        chk.blockSignals(False)
+            self._filter_staff_table()
+        finally:
+            self.staff_table.blockSignals(False)
+            self.staff_table.setUpdatesEnabled(True)
+        return len(matched_rows)
 
     def _resolve_unified_project_model(self, active_models: list[str] | None = None) -> str:
         """Resolve a unified project model name when variants of the same family (e.g. LeoPRT + LeoMFP) coexist."""
@@ -6002,6 +6502,9 @@ class Step1ProjectSetupWidget(QWidget):
                         "last_active_step": 1,
                         "cttt_total": len(assigned_engineers),
                         "cttt_ok": 0,
+                        "assigned_engineers": [
+                            eng.engineer_name for eng in assigned_engineers if eng.engineer_name
+                        ],
                     },
                 )
 
@@ -11152,21 +11655,41 @@ class LeaderWorkspaceView(QWidget):
         finally:
             self.step1_widget.model_combo.blockSignals(False)
 
-        if stage:
-            self.step1_widget.stage_combo.blockSignals(True)
-            try:
-                idx = self.step1_widget.stage_combo.findText(stage)
-                if idx < 0:
-                    stage_prefix = stage.split(" (")[0].strip()
-                    for i in range(self.step1_widget.stage_combo.count()):
-                        item_text = self.step1_widget.stage_combo.itemText(i)
-                        if item_text == stage or item_text.startswith(f"{stage_prefix} ("):
-                            idx = i
-                            break
-                if idx >= 0:
-                    self.step1_widget.stage_combo.setCurrentIndex(idx)
-            finally:
-                self.step1_widget.stage_combo.blockSignals(False)
+        all_resume_codes: list[str] = []
+        if is_container and machines_list:
+            all_resume_codes = [str(m.get("machine_code", "")).strip() for m in machines_list if m.get("machine_code")]
+        elif machine_code:
+            all_resume_codes = [machine_code]
+
+        stage_ref_dir = folder_path if is_container else folder_path.parent
+        if is_container and machines_list and machines_list[0].get("folder_path"):
+            stage_ref_dir = Path(str(machines_list[0]["folder_path"])).parent
+        resolved_stage = _resolve_stage_code(
+            stage,
+            folder_path=stage_ref_dir if str(stage_ref_dir).strip() else None,
+            machine_codes=all_resume_codes,
+        )
+        stage_index_map = {"MP": 0, "PP": 1, "DMT": 2, "PMT": 3}
+        self.step1_widget.stage_combo.blockSignals(True)
+        try:
+            idx = self.step1_widget.stage_combo.findText(stage) if stage else -1
+            if idx < 0:
+                for i in range(self.step1_widget.stage_combo.count()):
+                    item_up = self.step1_widget.stage_combo.itemText(i).strip().upper()
+                    if item_up == resolved_stage or item_up.startswith(f"{resolved_stage} ("):
+                        idx = i
+                        break
+            if idx < 0:
+                fallback_idx = stage_index_map.get(resolved_stage, 0)
+                if 0 <= fallback_idx < self.step1_widget.stage_combo.count():
+                    idx = fallback_idx
+            if idx >= 0:
+                self.step1_widget.stage_combo.setCurrentIndex(idx)
+            self.state.stage = (
+                ProjectStage.MA_T if resolved_stage in ("DMT", "PMT") else ProjectStage.MA_1
+            )
+        finally:
+            self.step1_widget.stage_combo.blockSignals(False)
 
         was_updating = self.step1_widget._is_updating_machine_table
         self.step1_widget._is_updating_machine_table = True
@@ -11204,6 +11727,38 @@ class LeaderWorkspaceView(QWidget):
             self.step1_widget._is_updating_machine_table = was_updating
 
         self.step1_widget._sync_models_and_staff_from_machine_table(sync_model_combo=False)
+
+        # Restore Table 1.3 assigned engineers if present in .ssbom_project.json or fallback member files
+        inherited_engineers: list[str] = []
+        seen_eng_keys: set[str] = set()
+        source_entries: list[dict[str, Any]] = (
+            list(machines_list)
+            if (is_container and machines_list)
+            else ([info] + list(info.get("sister_machines") or []))
+        )
+        for raw_eng in (info.get("assigned_engineers") or ()):
+            stem = _extract_member_stem(str(raw_eng))
+            if stem and stem.lower() not in seen_eng_keys:
+                seen_eng_keys.add(stem.lower())
+                inherited_engineers.append(stem)
+        for entry in source_entries:
+            if not isinstance(entry, dict):
+                continue
+            cand_list = entry.get("assigned_engineers")
+            if not cand_list:
+                e_meta = entry.get("meta") if isinstance(entry.get("meta"), dict) else {}
+                cand_list = _collect_assigned_engineers_from_meta_and_files(e_meta, (), ())
+            for raw_eng in (cand_list or ()):
+                stem = _extract_member_stem(str(raw_eng))
+                if stem and stem.lower() not in seen_eng_keys:
+                    seen_eng_keys.add(stem.lower())
+                    inherited_engineers.append(stem)
+        if inherited_engineers:
+            self.step1_widget._apply_inherited_staff_assignments(
+                inherited_engineers,
+                fallback_model=model_name,
+            )
+
         self.step1_widget._save_project_config()
         detected = self.step1_widget.refresh_resume_banner(async_scan=False)
         if not detected:
@@ -11237,16 +11792,25 @@ class LeaderWorkspaceView(QWidget):
                             folder_mod = self.step1_widget._resolve_project_folder_model(
                                 m.model_name or self.state.model_name
                             )
-                            save_machine_project_state(
-                                m.folder_path,
-                                {
-                                    "model_name": folder_mod or self.state.model_name,
-                                    "variant_model": m.model_name or self.state.model_name,
-                                    "machine_code": m.machine_code,
-                                    "stage": self.state.stage,
-                                    "last_active_step": step_idx,
-                                },
-                            )
+                            step_payload: dict[str, Any] = {
+                                "model_name": folder_mod or self.state.model_name,
+                                "variant_model": m.model_name or self.state.model_name,
+                                "machine_code": m.machine_code,
+                                "stage": self.state.stage,
+                                "last_active_step": step_idx,
+                            }
+                            active_engs = [
+                                eng.engineer_name
+                                for eng in self.state.staff_roster
+                                if eng.is_applied
+                                and eng.engineer_name
+                                and self.step1_widget._engineer_matches_machine(
+                                    eng, m, folder_mod or self.state.model_name
+                                )
+                            ]
+                            if active_engs:
+                                step_payload["assigned_engineers"] = active_engs
+                            save_machine_project_state(m.folder_path, step_payload)
             self.step_stack.setCurrentIndex(step_idx)
             self.nav_header.set_active_step(step_idx)
             self.btn_prev.setEnabled(step_idx > 0)

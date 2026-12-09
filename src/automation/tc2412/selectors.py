@@ -162,7 +162,7 @@ class TC2412Selectors:
     )
     ROOT_ROW: Tuple[str, str] = (
         By.CSS_SELECTOR,
-        "div.aw-splm-tableRow[data-indexnumber='0'], div.aw-splm-tableRow:first-child",
+        "div.aw-splm-tableRow[data-indexnumber='0']",
     )
     ROOT_CELL_LINK: Tuple[str, str] = (
         By.CSS_SELECTOR,

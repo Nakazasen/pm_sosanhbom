@@ -1,6 +1,6 @@
 {
-  "active_version": "1.2.7",
-  "entrypoint": "apps/1.2.7/SSBOM_Portable.exe",
-  "manifest_sha256": "7f51dc741bfe7d8f59e0d216ee239d6fca7dad4db785b4eaa449f6ac0f56da3e",
-  "updated_at": "2026-12-08T11:42:56.639069+00:00Z"
+  "active_version": "1.2.8",
+  "entrypoint": "apps/1.2.8/SSBOM_Portable.exe",
+  "manifest_sha256": "e0d264d0b696412857ebc9ba326a22086c6adaed868c0d5c64862dfde381d237",
+  "updated_at": "2026-12-09T05:06:58.890316+00:00Z"
 }
