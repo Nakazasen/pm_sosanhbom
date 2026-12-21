@@ -8,6 +8,7 @@ Designed specifically for non-tech manufacturing engineers and team leads:
 
 from __future__ import annotations
 
+import errno
 import html
 import json
 import logging
@@ -22,6 +23,7 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from src.core.model_pruner import auto_detect_model_from_path
 from src.core.path_utils import (
     get_app_base_dir,
     get_canonical_default_workspace_dir,
@@ -677,6 +679,27 @@ def _is_ktct_trong_active_in_panel(panel: Any) -> bool:
     return False
 
 
+def _find_visible_tc_export_panel(driver: Any) -> Any:
+    """Return the first visible Teamcenter Export command panel form.
+
+    Deliberately excludes generic `, form` so CSS document order never binds to
+    an unrelated header/search <form> ahead of the right-hand Export command panel.
+    """
+    from selenium.webdriver.common.by import By
+
+    try:
+        forms = driver.find_elements(
+            By.CSS_SELECTOR,
+            "form.sw-command-panel, div.sw-right-dialog form",
+        )
+    except Exception:
+        return None
+    for frm in forms:
+        if _is_ktct_element_visible(frm):
+            return frm
+    return None
+
+
 def _verify_ktct_trong_active(driver: Any, panel: Any) -> bool:
     """Check `panel` and refreshed right-hand command panel forms for active KTCT_Trong."""
     from selenium.webdriver.common.by import By
@@ -708,6 +731,7 @@ def ensure_ktct_trong_arrangement(driver, panel, wait) -> bool:
         from selenium.webdriver.common.keys import Keys
 
         # 1. Step 10: Ensure Template is 'Custom'
+        template_val = "<not_found>"
         try:
             tmpl_inputs = panel.find_elements(
                 By.CSS_SELECTOR,
@@ -727,6 +751,7 @@ def ensure_ktct_trong_arrangement(driver, panel, wait) -> bool:
             if tmpl_inputs:
                 tmpl_input = tmpl_inputs[0]
                 curr_val = (tmpl_input.get_attribute("value") or "").strip()
+                template_val = curr_val or "<empty>"
                 if "Custom" not in curr_val:
                     driver.execute_script("arguments[0].scrollIntoView(true);", tmpl_input)
                     tmpl_input.click()
@@ -751,6 +776,12 @@ def ensure_ktct_trong_arrangement(driver, panel, wait) -> bool:
                     else:
                         tmpl_input.send_keys(Keys.ENTER)
                     time.sleep(2)
+                    try:
+                        updated_val = (tmpl_input.get_attribute("value") or "").strip()
+                        if updated_val:
+                            template_val = updated_val
+                    except Exception:
+                        pass
         except Exception as t_err:
             logger.debug("Template selection error: %s", t_err)
 
@@ -792,6 +823,8 @@ def ensure_ktct_trong_arrangement(driver, panel, wait) -> bool:
             )
             exact_match = None
             partial_leaf_match = None
+            chosen_text = ""
+            visible_menu_texts: list[str] = []
             for m in menu_items:
                 try:
                     if not _is_ktct_element_visible(m):
@@ -800,8 +833,11 @@ def ensure_ktct_trong_arrangement(driver, panel, wait) -> bool:
                     if not raw_txt:
                         continue
                     norm_txt = " ".join(raw_txt.split())
+                    if len(visible_menu_texts) < 15 and norm_txt[:60] not in visible_menu_texts:
+                        visible_menu_texts.append(norm_txt[:60])
                     if norm_txt.lower() == "ktct_trong":
                         exact_match = m
+                        chosen_text = norm_txt
                         break
                     tag = (getattr(m, "tag_name", "") or "").strip().lower()
                     role = (m.get_attribute("role") or "").strip().lower()
@@ -813,6 +849,7 @@ def ensure_ktct_trong_arrangement(driver, panel, wait) -> bool:
                         and "ktct_trong" in norm_txt.lower()
                     ):
                         partial_leaf_match = m
+                        chosen_text = norm_txt
                 except Exception:
                     continue
 
@@ -826,7 +863,26 @@ def ensure_ktct_trong_arrangement(driver, panel, wait) -> bool:
                     time.sleep(0.5)
                     if _verify_ktct_trong_active(driver, panel):
                         return True
-                logger.warning("Clicked KTCT_Trong menu item, but active confirmation failed.")
+                logger.warning(
+                    "KTCT_Trong diagnostic: clicked arrangement option %r, but active confirmation failed "
+                    "(template_value=%r, arr_btn_found=True, visible_menu_items=%r).",
+                    chosen_text,
+                    template_val,
+                    visible_menu_texts,
+                )
+            else:
+                logger.warning(
+                    "KTCT_Trong diagnostic: 'KTCT_Trong' option not found in arrangement menu "
+                    "(template_value=%r, arr_btn_found=True, visible_menu_items=%r).",
+                    template_val,
+                    visible_menu_texts,
+                )
+        else:
+            logger.warning(
+                "KTCT_Trong diagnostic: arrangement button not found "
+                "(template_value=%r, arr_btn_found=False).",
+                template_val,
+            )
         return False
     except Exception as exc:
         logger.warning("Failed selecting KTCT_Trong arrangement: %s", exc)
@@ -1200,7 +1256,7 @@ class UnifiedBOMDownloadWorker(QObject):
         sap_default_date: date,
         custom_dates_map: Dict[str, date],  # Part -> specific date if enabled
         dest_dir: Path,
-        model_name: str = "Virgo",
+        model_name: str = "",
         sap_auto_logout: bool = True,
         part_model_map: Optional[Dict[str, str]] = None,
         apply_bolocbom: bool = True,
@@ -1209,6 +1265,7 @@ class UnifiedBOMDownloadWorker(QObject):
         auto_route_workspace: bool = True,
         download_iris_second_source: bool = True,
         bypass_backup_cache: bool = False,
+        explicit_model_selected: bool = False,
     ) -> None:
         super().__init__()
         self.items = items
@@ -1221,7 +1278,8 @@ class UnifiedBOMDownloadWorker(QObject):
         self.sap_default_date = sap_default_date
         self.custom_dates_map = custom_dates_map
         self.dest_dir = dest_dir
-        self.model_name = model_name
+        self.model_name = (model_name or "").strip()
+        self.explicit_model_selected = bool(explicit_model_selected)
         self.sap_auto_logout = sap_auto_logout
         self.part_model_map = part_model_map or {}
         self.apply_bolocbom = apply_bolocbom
@@ -1236,6 +1294,7 @@ class UnifiedBOMDownloadWorker(QObject):
         self._second_source_mem_cache: Dict[Tuple[str, str], List[List[Any]]] = {}
         self._detected_model_cache: Dict[str, str] = {}
         self._multi_model_batch_flag: Optional[bool] = None
+        self._has_any_dict_model_flag: Optional[bool] = None
 
     @pyqtSlot()
     def run(self) -> None:
@@ -1298,7 +1357,7 @@ class UnifiedBOMDownloadWorker(QObject):
         result = sanitize_model_folder_name(mapped)
         if not result:
             try:
-                info = self._machine_dict.extract_and_lookup_material(part)
+                info = self._machine_dict.extract_and_lookup_material(part, hint_path=self.dest_dir)
                 if info and info.machine_name:
                     result = sanitize_model_folder_name(info.machine_name)
             except Exception:
@@ -1312,6 +1371,15 @@ class UnifiedBOMDownloadWorker(QObject):
             models = [self._resolve_detected_part_model(it.part_number) for it in self.items]
             self._multi_model_batch_flag = is_multi_model_batch(models)
         return self._multi_model_batch_flag
+
+    def _has_any_dict_or_mapped_model(self) -> bool:
+        """True iff at least one item in the batch resolved a model via part_model_map or MachineDictService."""
+        if self._has_any_dict_model_flag is None:
+            self._has_any_dict_model_flag = any(
+                bool(self._resolve_detected_part_model(it.part_number))
+                for it in self.items
+            )
+        return self._has_any_dict_model_flag
 
     def _move_unmatched_to_model_subdir(self, file_path: Path, target_dir: Path) -> Tuple[Optional[Path], bool]:
         """Atomically stage an unmatched multi-model file into ``<dest_root>/<Model>/``."""
@@ -1431,6 +1499,23 @@ class UnifiedBOMDownloadWorker(QObject):
                 t("plm_download.worker_log_route_error", part=part, error=action.message)
             )
         return action
+
+    @staticmethod
+    def _is_file_lock_or_permission_error(exc: BaseException) -> bool:
+        """Return True for non-transient local file lock / permission errors (e.g. open in Excel)."""
+        curr: Optional[BaseException] = exc
+        visited: set[int] = set()
+        while curr is not None and id(curr) not in visited:
+            visited.add(id(curr))
+            if isinstance(curr, PermissionError):
+                return True
+            if isinstance(curr, OSError):
+                if getattr(curr, "errno", None) == errno.EACCES:
+                    return True
+                if getattr(curr, "winerror", None) in (5, 32, 33):
+                    return True
+            curr = getattr(curr, "__cause__", None) or getattr(curr, "__context__", None)
+        return False
 
     @staticmethod
     def _is_browser_session_dead(exc: Exception) -> bool:
@@ -1652,13 +1737,23 @@ class UnifiedBOMDownloadWorker(QObject):
 
         from src.automation.tc2412.client import safe_trigger_export_to_excel
 
-        part_model = self.part_model_map.get(part)
+        part_model = (self.part_model_map.get(part) or "").strip()
         if not part_model:
-            info = self._machine_dict.extract_and_lookup_material(part)
+            info = self._machine_dict.extract_and_lookup_material(part, hint_path=self.dest_dir)
             if info and info.machine_name:
-                part_model = info.machine_name
-            else:
-                part_model = self.model_name or "raw"
+                part_model = info.machine_name.strip()
+        if not part_model and not self._has_any_dict_or_mapped_model() and self.dest_dir:
+            try:
+                known_models = list(self._machine_dict.get_model_names())
+            except Exception:
+                known_models = None
+            path_model = auto_detect_model_from_path(self.dest_dir, known_models=known_models)
+            if path_model:
+                part_model = path_model.strip()
+        if not part_model and self.explicit_model_selected and self.model_name:
+            part_model = self.model_name.strip()
+        if part_model.lower() == "raw":
+            part_model = ""
 
         model_slug = re.sub(r"[^\w]+", "_", part_model.strip().lower()).strip("_") or "raw"
         bak_dir_name = f"backup_before_{model_slug}_filter"
@@ -1732,15 +1827,25 @@ class UnifiedBOMDownloadWorker(QObject):
                 self.log_message.emit(
                     t("plm_download.worker_log_tc_found_backup", name=raw_file.name)
                 )
-                orig_c, final_c = standardize_plm_file(
-                    raw_file,
-                    target_dest,
-                    prune_electrical=self.tc_auto_standardize,
-                    validate_item_names=True,
-                    on_cm0_filtered=_emit_cm0_filter_log,
-                    expected_part_codes=(part,),
-                    require_root_level_zero=True,
-                )
+                target_dest.parent.mkdir(parents=True, exist_ok=True)
+                tmp_target = target_dest.with_suffix(".tmp.xlsx")
+                try:
+                    orig_c, final_c = standardize_plm_file(
+                        raw_file,
+                        tmp_target,
+                        prune_electrical=self.tc_auto_standardize,
+                        validate_item_names=True,
+                        on_cm0_filtered=_emit_cm0_filter_log,
+                        expected_part_codes=(part,),
+                        require_root_level_zero=True,
+                    )
+                    tmp_target.replace(target_dest)
+                finally:
+                    if tmp_target.exists():
+                        try:
+                            tmp_target.unlink()
+                        except OSError:
+                            pass
                 self.log_message.emit(
                     t(
                         "plm_download.worker_log_tc_standardized_backup",
@@ -1924,11 +2029,7 @@ class UnifiedBOMDownloadWorker(QObject):
                 panel = None
                 has_ktct = False
                 for ktct_try in range(1, 4):
-                    panel = wait.until(
-                        EC.presence_of_element_located(
-                            (By.CSS_SELECTOR, "form.sw-command-panel, div.sw-right-dialog form, form")
-                        )
-                    )
+                    panel = wait.until(_find_visible_tc_export_panel)
                     has_ktct = ensure_ktct_trong_arrangement(driver, panel, wait)
                     if has_ktct:
                         break
@@ -2171,47 +2272,56 @@ class UnifiedBOMDownloadWorker(QObject):
                         sub_manifest_path, resolved_second_sources, complete=is_complete
                     )
 
-            # Apply BolocBom model filtering if requested (honest reporting when 0 rules exist)
+            # Apply BolocBom model filtering if requested (strictly fail-closed when model unknown)
             if self.apply_bolocbom and target_dest.exists() and self.tc_auto_standardize:
-                try:
-                    from src.core.model_pruner import ModelPruner
+                if not part_model or part_model.strip().lower() == "raw":
+                    logger.warning(
+                        "Skipped BolocBom filtering for %s: machine model could not be identified (fail-closed raw mode).",
+                        part,
+                    )
+                    self.log_message.emit(
+                        t("plm_download.worker_log_bolocbom_skipped_unknown", part=part)
+                    )
+                else:
+                    try:
+                        from src.core.model_pruner import ModelPruner
 
-                    self.log_message.emit(
-                        t("plm_download.worker_log_bolocbom_start", model=part_model)
-                    )
-                    pruner = ModelPruner()
-                    prune_res = pruner.prune_file(
-                        input_path=target_dest,
-                        output_path=target_dest,
-                        model_name=part_model,
-                        create_backup=False,
-                    )
-                    rules_applied = int(prune_res.get("rules_count", 0) or 0)
-                    pruned_rows = int(prune_res.get("final_rows", 0) or 0)
-                    if rules_applied > 0:
+                        self.log_message.emit(
+                            t("plm_download.worker_log_bolocbom_start", model=part_model)
+                        )
+                        pruner = ModelPruner()
+                        prune_res = pruner.prune_file(
+                            input_path=target_dest,
+                            output_path=target_dest,
+                            model_name=part_model,
+                            create_backup=False,
+                        )
+                        rules_applied = int(prune_res.get("rules_count", 0) or 0)
+                        pruned_rows = int(prune_res.get("final_rows", 0) or 0)
+                        if rules_applied > 0:
+                            self.log_message.emit(
+                                t(
+                                    "plm_download.worker_log_bolocbom_ok",
+                                    model=part_model,
+                                    rows=f"{pruned_rows:,}",
+                                )
+                            )
+                        else:
+                            self.log_message.emit(
+                                t(
+                                    "plm_download.worker_log_bolocbom_no_rules",
+                                    model=part_model,
+                                    rows=f"{pruned_rows:,}",
+                                )
+                            )
+                    except Exception as prune_err:
                         self.log_message.emit(
                             t(
-                                "plm_download.worker_log_bolocbom_ok",
+                                "plm_download.worker_log_bolocbom_warn",
                                 model=part_model,
-                                rows=f"{pruned_rows:,}",
+                                error=prune_err,
                             )
                         )
-                    else:
-                        self.log_message.emit(
-                            t(
-                                "plm_download.worker_log_bolocbom_no_rules",
-                                model=part_model,
-                                rows=f"{pruned_rows:,}",
-                            )
-                        )
-                except Exception as prune_err:
-                    self.log_message.emit(
-                        t(
-                            "plm_download.worker_log_bolocbom_warn",
-                            model=part_model,
-                            error=prune_err,
-                        )
-                    )
 
             # Iris* Second Source (Substitutes): download/cache unit BOMs, BolocBom-prune, and merge
             if need_second_source and resolved_second_sources and target_dest.exists():
@@ -2325,6 +2435,7 @@ class UnifiedBOMDownloadWorker(QObject):
         self._second_source_mem_cache.clear()
         self._detected_model_cache.clear()
         self._multi_model_batch_flag = None
+        self._has_any_dict_model_flag = None
         workspace_router = BOMWorkspaceRouter(max_depth=4)
 
         plm_success = 0
@@ -2419,6 +2530,7 @@ class UnifiedBOMDownloadWorker(QObject):
                         tc_client = tc_client if tc_client is not None else self._active_tc_client
                         logger.warning("TC24 Pass 1 error for %s: %s\n%s", part, exc, traceback.format_exc())
                         is_login_err = "teamcenter login failed" in str(exc).lower()
+                        is_perm_err = self._is_file_lock_or_permission_error(exc)
                         if is_login_err:
                             consecutive_login_failures += 1
                             self._close_tc_client_safely(tc_client)
@@ -2427,7 +2539,17 @@ class UnifiedBOMDownloadWorker(QObject):
                             self._close_tc_client_safely(tc_client)
                             tc_client = None
 
-                        if consecutive_login_failures >= 2:
+                        if is_perm_err:
+                            safe_perm_err = sanitize_error_for_user(exc)
+                            error_messages.append(f"TC24 ({part}): {safe_perm_err}")
+                            self.log_message.emit(
+                                t(
+                                    "plm_download.worker_log_tc_file_locked",
+                                    part=part,
+                                    error=safe_perm_err,
+                                )
+                            )
+                        elif consecutive_login_failures >= 2:
                             error_messages.append(f"TC24 ({part}): {sanitize_error_for_user(exc)}")
                             self.log_message.emit(
                                 t("plm_download.worker_log_tc_item_error", part=part, error=exc)
@@ -3404,6 +3526,11 @@ class PLMDownloadDialog(QDialog):
         self.current_items: List[BOMDownloadItem] = []
         self._detected_model_name: str | None = None
         self._detected_models_map: Dict[str, str] = {}
+        self._detected_from_path: bool = False
+        try:
+            self._known_model_names: List[str] = list(self._machine_dict.get_model_names())
+        except Exception:
+            self._known_model_names = []
 
         self.setWindowTitle(t("plm_download.title"))
         self._is_compact = False
@@ -4243,6 +4370,7 @@ class PLMDownloadDialog(QDialog):
             self.lbl_count.setText(t("plm_download.lbl_count_zero"))
         else:
             self.lbl_count.setText(t("plm_download.lbl_count_valid", count=count))
+        self._refresh_detected_model_state()
         self._render_cached_smart_suggestion()
         self._update_backup_preview()
         self._render_cached_backup_notice()
@@ -4301,11 +4429,45 @@ class PLMDownloadDialog(QDialog):
         qdate = self.date_sap_valid.date()
         return date(qdate.year(), qdate.month(), qdate.day())
 
-    def get_current_model_name(self) -> str:
+    def get_selected_or_detected_model_name(self) -> str:
+        """Return explicit user-selected model or genuinely auto-detected model (strictly fail-closed: '' if unknown)."""
         txt = self.combo_model.currentText().strip()
-        if not txt or txt.startswith("--") or self.combo_model.currentIndex() == 0:
-            return self._detected_model_name or self._initial_model or "Virgo"
-        return txt
+        if txt and not txt.startswith("--") and self.combo_model.currentIndex() > 0:
+            return txt
+        if self._detected_model_name:
+            return self._detected_model_name
+        distinct_detected = list(
+            dict.fromkeys(v for v in (getattr(self, "_detected_models_map", None) or {}).values() if v)
+        )
+        if not distinct_detected and self.dest_dir:
+            path_model = auto_detect_model_from_path(
+                self.dest_dir,
+                known_models=self._known_model_names,
+            )
+            if path_model:
+                return path_model
+        return ""
+
+    def get_persisted_dir_model_key(self) -> str:
+        """Return model key used solely for reading/saving last_download_dirs_by_model.
+
+        Never fabricates 'Virgo' and never overwrites an unrelated model key when BOM codes are unrecognized.
+        """
+        resolved = self.get_selected_or_detected_model_name()
+        if resolved:
+            return resolved
+        if not self.current_items and self._initial_model:
+            return self._initial_model.strip()
+        return ""
+
+    def get_current_model_name(self) -> str:
+        """Return active model name (strictly fail-closed once BOM codes are entered; never defaults to 'Virgo')."""
+        resolved = self.get_selected_or_detected_model_name()
+        if resolved:
+            return resolved
+        if not self.current_items and self._initial_model:
+            return self._initial_model.strip()
+        return ""
 
     def _is_custom_dest_mode(self) -> bool:
         """Return True when the standalone/custom destination radio button is active."""
@@ -4327,7 +4489,7 @@ class PLMDownloadDialog(QDialog):
                 self.dest_dir = self._custom_dest_dir
             else:
                 self.dest_dir = get_persisted_download_dir(
-                    model_name=self.get_current_model_name(),
+                    model_name=self.get_persisted_dir_model_key(),
                     fallback_dir=self._project_workspace_dir,
                     config_path=self._config_path,
                 )
@@ -4357,6 +4519,7 @@ class PLMDownloadDialog(QDialog):
             self.edit_dest.setText(str(self.dest_dir))
             self.edit_dest.blockSignals(False)
         self._sync_dest_edit_lock_state(busy=False)
+        self._refresh_detected_model_state()
         self._update_backup_preview()
         self._update_smart_suggestion()
         self._schedule_destination_preview(immediate=True)
@@ -4367,35 +4530,60 @@ class PLMDownloadDialog(QDialog):
 
         dest_base = Path(self.dest_dir) if self.dest_dir else get_canonical_default_workspace_dir()
 
-        # If on Auto mode and multiple distinct models detected, show full path breakdown
-        if (
-            self.combo_model.currentIndex() == 0
-            and hasattr(self, "_detected_models_map")
-            and self._detected_models_map
-        ):
-            distinct_models = list(dict.fromkeys(self._detected_models_map.values()))
-            if len(distinct_models) > 1:
+        # 1. Explicit model selected in combobox
+        if self.combo_model.currentIndex() > 0:
+            model_name = self.combo_model.currentText().strip()
+            model_slug = re.sub(r"[^\w]+", "_", model_name.strip().lower()).strip("_") or "raw"
+            bak_full_path = html.escape(str(dest_base / f"backup_before_{model_slug}_filter"))
+            self.lbl_backup_preview.setText(
+                t("plm_download.backup_preview_single_html", name=bak_full_path)
+            )
+            return
+
+        # 2. Auto mode with active BOM items: reflect exact per-part model/raw resolution
+        if self.current_items:
+            part_map = self._build_current_part_model_map()
+            distinct_slugs: List[str] = []
+            for item in self.current_items:
+                m = (part_map.get(item.part_number) or "").strip()
+                slug = re.sub(r"[^\w]+", "_", m.lower()).strip("_") or "raw"
+                if slug not in distinct_slugs:
+                    distinct_slugs.append(slug)
+
+            if len(distinct_slugs) > 1:
                 full_tags = [
-                    html.escape(
-                        str(
-                            dest_base
-                            / f"backup_before_{re.sub(r'[^\w]+', '_', m.strip().lower()).strip('_') or 'raw'}_filter"
-                        )
-                    )
-                    for m in distinct_models
+                    html.escape(str(dest_base / f"backup_before_{slug}_filter"))
+                    for slug in distinct_slugs
                 ]
-                preview_list = ", ".join(full_tags)
                 self.lbl_backup_preview.setText(
-                    t("plm_download.backup_preview_multi_html", list=preview_list)
+                    t("plm_download.backup_preview_multi_html", list=", ".join(full_tags))
                 )
                 return
 
-        model_name = self.get_current_model_name()
-        model_slug = re.sub(r"[^\w]+", "_", model_name.strip().lower()).strip("_") or "raw"
+            single_slug = distinct_slugs[0] if distinct_slugs else "raw"
+            bak_full_path = html.escape(str(dest_base / f"backup_before_{single_slug}_filter"))
+            if single_slug == "raw":
+                self.lbl_backup_preview.setText(
+                    t("plm_download.backup_preview_raw_html", name=bak_full_path)
+                )
+            else:
+                self.lbl_backup_preview.setText(
+                    t("plm_download.backup_preview_single_html", name=bak_full_path)
+                )
+            return
+
+        # 3. Auto mode before any BOM items are entered
+        hint_model = self.get_selected_or_detected_model_name() or (self._initial_model or "").strip()
+        model_slug = re.sub(r"[^\w]+", "_", hint_model.lower()).strip("_") or "raw"
         bak_full_path = html.escape(str(dest_base / f"backup_before_{model_slug}_filter"))
-        self.lbl_backup_preview.setText(
-            t("plm_download.backup_preview_single_html", name=bak_full_path)
-        )
+        if model_slug == "raw":
+            self.lbl_backup_preview.setText(
+                t("plm_download.backup_preview_raw_html", name=bak_full_path)
+            )
+        else:
+            self.lbl_backup_preview.setText(
+                t("plm_download.backup_preview_single_html", name=bak_full_path)
+            )
 
     def _render_cached_backup_notice(self) -> None:
         """Show subtle amber notice when bypass_backup_cache=False and raw backup caches exist (ZERO I/O)."""
@@ -4419,16 +4607,23 @@ class PLMDownloadDialog(QDialog):
         self.lbl_backup_cache_notice.setVisible(True)
 
     def _build_current_part_model_map(self) -> Dict[str, str]:
-        """Collect part -> model mapping matching _trigger_download() identically."""
+        """Collect part -> model mapping matching _trigger_download() identically (fail-closed)."""
         if self.combo_model.currentIndex() > 0:
             selected_model = self.combo_model.currentText().strip()
             return {item.part_number: selected_model for item in self.current_items}
-        mapping = dict(getattr(self, "_detected_models_map", {}) or {})
+        mapping: Dict[str, str] = {}
         for item in self.current_items:
-            if item.part_number not in mapping:
-                info = self._machine_dict.extract_and_lookup_material(item.part_number)
-                if info and info.machine_name:
-                    mapping[item.part_number] = info.machine_name
+            info = self._machine_dict.extract_and_lookup_material(item.part_number, hint_path=self.dest_dir)
+            if info and info.machine_name:
+                mapping[item.part_number] = info.machine_name
+        if not mapping and self.current_items and self.dest_dir:
+            path_model = auto_detect_model_from_path(
+                self.dest_dir,
+                known_models=self._known_model_names,
+            )
+            if path_model:
+                for item in self.current_items:
+                    mapping[item.part_number] = path_model
         return mapping
 
     def _schedule_destination_preview(
@@ -4469,7 +4664,7 @@ class PLMDownloadDialog(QDialog):
             return
 
         part_model_map = self._build_current_part_model_map()
-        default_model = self.get_current_model_name()
+        default_model = self.get_selected_or_detected_model_name()
         dest_dir = self.dest_dir
         extra_roots = list(self._extra_workspace_roots)
         known_dirs = dict(self._known_machine_dirs)
@@ -4563,23 +4758,23 @@ class PLMDownloadDialog(QDialog):
         self.dest_preview_table.setVisible(True)
 
     def _on_model_selection_changed(self, index: int) -> None:
+        self._refresh_detected_model_state()
         self._update_backup_preview()
         # Only update destination in standalone/custom mode when the user has NOT manually overridden it.
         if self._is_custom_dest_mode() and not self._user_overrode_dest:
-            model = self.get_current_model_name()
+            model = self.get_persisted_dir_model_key()
             if self._default_base_dir:
-                model_fallback = self._default_base_dir / model
+                model_fallback = (self._default_base_dir / model) if model else self._default_base_dir
             elif is_canonical_so_sanh_root(self._project_workspace_dir):
-                model_fallback = self._project_workspace_dir / model
+                model_fallback = (
+                    (self._project_workspace_dir / model) if model else self._project_workspace_dir
+                )
             elif self._project_workspace_dir:
                 model_fallback = self._project_workspace_dir
             else:
                 safe_so_sanh = _resolve_existing_dir_safe(SO_SANH_BASE_DIR, timeout=0.3)
-                model_fallback = (
-                    (safe_so_sanh / model)
-                    if safe_so_sanh is not None
-                    else (get_canonical_default_workspace_dir() / model)
-                )
+                base_fb = safe_so_sanh if safe_so_sanh is not None else get_canonical_default_workspace_dir()
+                model_fallback = (base_fb / model) if model else base_fb
 
             persisted = get_persisted_download_dir(
                 model_name=model,
@@ -4591,6 +4786,7 @@ class PLMDownloadDialog(QDialog):
             self.edit_dest.blockSignals(True)
             self.edit_dest.setText(str(self.dest_dir))
             self.edit_dest.blockSignals(False)
+            self._refresh_detected_model_state()
             self._update_backup_preview()
             self._update_smart_suggestion()
         self._schedule_destination_preview(immediate=True)
@@ -4686,7 +4882,11 @@ class PLMDownloadDialog(QDialog):
         missing_r3 = [p for p in scanned if p.needs_r3]
         missing_plm = [p for p in scanned if p.needs_plm]
         missing_both = [p for p in scanned if p.needs_both]
-        model_name = self.get_current_model_name()
+        model_name = (
+            self.get_selected_or_detected_model_name()
+            or (self._initial_model or "").strip()
+            or (self.dest_dir.name if self.dest_dir else "")
+        )
 
         if missing_both and not missing_r3 and not missing_plm:
             msg = t(
@@ -4770,79 +4970,96 @@ class PLMDownloadDialog(QDialog):
         self._suggestion_dismissed = True
         self.banner_frame.setVisible(False)
 
-    def _on_text_changed(self) -> None:
-        """Update counter, auto-detect model from machine dictionary, and sync date table."""
-        self.current_items = parse_bom_items(self.txt_parts.toPlainText())
+    def _refresh_detected_model_state(self) -> None:
+        """Detect per-item models (dictionary -> path fallback) and update model badge without SMB I/O."""
         count = len(self.current_items)
-
         if count == 0:
-            self.lbl_count.setText(t("plm_download.lbl_count_zero"))
-            self.lbl_count.setStyleSheet("color: #64748b; font-size: 12px;")
-            self.lbl_model_badge.setVisible(False)
             self._detected_model_name = None
             self._detected_models_map = {}
-            self._update_smart_suggestion()
-        else:
-            if hasattr(self, "banner_frame"):
-                self.banner_frame.setVisible(False)
-            self.lbl_count.setText(t("plm_download.lbl_count_valid", count=count))
-            self.lbl_count.setStyleSheet("color: #16a34a; font-size: 12px; font-weight: bold;")
+            self._detected_from_path = False
+            if hasattr(self, "lbl_model_badge"):
+                self.lbl_model_badge.setVisible(False)
+            return
 
-            # Auto-detect machine model using MachineDictService across all items
-            detected_models_map: Dict[str, str] = {}
-            model_counts: Dict[str, int] = {}
-            detected_infos: Dict[str, Any] = {}
+        detected_models_map: Dict[str, str] = {}
+        model_counts: Dict[str, int] = {}
+        detected_infos: Dict[str, Any] = {}
 
-            for item in self.current_items:
-                info = self._machine_dict.extract_and_lookup_material(item.part_number)
-                if info and info.machine_name:
-                    m_name = info.machine_name
-                    detected_models_map[item.part_number] = m_name
-                    model_counts[m_name] = model_counts.get(m_name, 0) + 1
-                    if m_name not in detected_infos:
-                        detected_infos[m_name] = info
+        for item in self.current_items:
+            info = self._machine_dict.extract_and_lookup_material(item.part_number, hint_path=self.dest_dir)
+            if info and info.machine_name:
+                m_name = info.machine_name
+                detected_models_map[item.part_number] = m_name
+                model_counts[m_name] = model_counts.get(m_name, 0) + 1
+                if m_name not in detected_infos:
+                    detected_infos[m_name] = info
 
+        distinct_models = list(model_counts.keys())
+        self._detected_from_path = False
+
+        if len(distinct_models) == 1 and len(detected_models_map) == count:
+            model_name = distinct_models[0]
             self._detected_models_map = detected_models_map
-            distinct_models = list(model_counts.keys())
+            self._detected_model_name = model_name
+            info = detected_infos[model_name]
+            matched_codes = ", ".join(info.machine_codes) if info.machine_codes else ""
+            badge_text = t("plm_download.badge_single_model", model=model_name)
+            if count > 1:
+                badge_text += t("plm_download.badge_all_count_suffix", count=count)
+            if matched_codes:
+                badge_text += t("plm_download.badge_codes_suffix", codes=matched_codes)
 
-            if len(distinct_models) == 1:
-                model_name = distinct_models[0]
-                self._detected_model_name = model_name
-                info = detected_infos[model_name]
-                matched_codes = ", ".join(info.machine_codes) if info.machine_codes else ""
-                badge_text = t("plm_download.badge_single_model", model=model_name)
+            self.lbl_model_badge.setText(badge_text)
+            self.lbl_model_badge.setStyleSheet(
+                "color: #065f46; background-color: #d1fae5; padding: 3px 8px; "
+                "border-radius: 4px; border: 1px solid #a7f3d0; font-size: 11px;"
+            )
+            self.lbl_model_badge.setVisible(True)
+        elif len(distinct_models) >= 1:
+            # Mixed multi-model batch OR partial match (some known + some unknown):
+            # NEVER set _detected_model_name = distinct_models[0] so unknown parts never inherit a foreign model.
+            self._detected_models_map = detected_models_map
+            self._detected_model_name = None
+            breakdown_items = [
+                t("plm_download.badge_multi_item", model=m, count=c)
+                for m, c in model_counts.items()
+            ]
+            unknown_count = count - len(detected_models_map)
+            if unknown_count > 0:
+                breakdown_items.append(
+                    t("plm_download.badge_multi_item", model="raw", count=unknown_count)
+                )
+            parts_breakdown = ", ".join(breakdown_items)
+            badge_text = t("plm_download.badge_multi_model", breakdown=parts_breakdown)
+            self.lbl_model_badge.setText(badge_text)
+            self.lbl_model_badge.setStyleSheet(
+                "color: #1e40af; background-color: #dbeafe; padding: 3px 8px; "
+                "border-radius: 4px; border: 1px solid #bfdbfe; font-size: 11px;"
+            )
+            self.lbl_model_badge.setVisible(True)
+        else:
+            # No items matched dictionary — try destination path fallback before falling back to raw
+            path_model = (
+                auto_detect_model_from_path(self.dest_dir, known_models=self._known_model_names)
+                if self.dest_dir
+                else None
+            )
+            if path_model:
+                self._detected_model_name = path_model
+                self._detected_models_map = {item.part_number: path_model for item in self.current_items}
+                self._detected_from_path = True
+                badge_text = t("plm_download.badge_path_model", model=path_model)
                 if count > 1:
                     badge_text += t("plm_download.badge_all_count_suffix", count=count)
-                if matched_codes:
-                    badge_text += t("plm_download.badge_codes_suffix", codes=matched_codes)
-
                 self.lbl_model_badge.setText(badge_text)
                 self.lbl_model_badge.setStyleSheet(
                     "color: #065f46; background-color: #d1fae5; padding: 3px 8px; "
                     "border-radius: 4px; border: 1px solid #a7f3d0; font-size: 11px;"
                 )
                 self.lbl_model_badge.setVisible(True)
-
-                # Never silently overwrite self.dest_dir while typing/pasting part codes;
-                # only update backup preview and destination preview below.
-
-            elif len(distinct_models) > 1:
-                self._detected_model_name = distinct_models[0]
-                parts_breakdown = ", ".join(
-                    [t("plm_download.badge_multi_item", model=m, count=c) for m, c in model_counts.items()]
-                )
-                badge_text = t("plm_download.badge_multi_model", breakdown=parts_breakdown)
-                self.lbl_model_badge.setText(badge_text)
-                self.lbl_model_badge.setStyleSheet(
-                    "color: #1e40af; background-color: #dbeafe; padding: 3px 8px; "
-                    "border-radius: 4px; border: 1px solid #bfdbfe; font-size: 11px;"
-                )
-                self.lbl_model_badge.setVisible(True)
-
-                if self.combo_model.currentIndex() == 0:
-                    self._update_backup_preview()
             else:
                 self._detected_model_name = None
+                self._detected_models_map = {}
                 if self.combo_model.currentIndex() == 0:
                     self.lbl_model_badge.setText(t("plm_download.badge_unknown_model"))
                     self.lbl_model_badge.setStyleSheet(
@@ -4850,6 +5067,25 @@ class PLMDownloadDialog(QDialog):
                         "border-radius: 4px; border: 1px solid #fde68a; font-size: 11px;"
                     )
                     self.lbl_model_badge.setVisible(True)
+                else:
+                    self.lbl_model_badge.setVisible(False)
+
+    def _on_text_changed(self) -> None:
+        """Update counter, auto-detect model from machine dictionary/path, and sync date table."""
+        self.current_items = parse_bom_items(self.txt_parts.toPlainText())
+        count = len(self.current_items)
+
+        if count == 0:
+            self.lbl_count.setText(t("plm_download.lbl_count_zero"))
+            self.lbl_count.setStyleSheet("color: #64748b; font-size: 12px;")
+            self._refresh_detected_model_state()
+            self._update_smart_suggestion()
+        else:
+            if hasattr(self, "banner_frame"):
+                self.banner_frame.setVisible(False)
+            self.lbl_count.setText(t("plm_download.lbl_count_valid", count=count))
+            self.lbl_count.setStyleSheet("color: #16a34a; font-size: 12px; font-weight: bold;")
+            self._refresh_detected_model_state()
 
         self._update_backup_preview()
         self._schedule_destination_preview()
@@ -4948,6 +5184,7 @@ class PLMDownloadDialog(QDialog):
         self.txt_parts.clear()
         self._detected_model_name = None
         self._detected_models_map = {}
+        self._detected_from_path = False
         self.combo_model.blockSignals(True)
         self.combo_model.setCurrentIndex(0)
         self.combo_model.blockSignals(False)
@@ -4982,8 +5219,9 @@ class PLMDownloadDialog(QDialog):
             self.edit_dest.blockSignals(True)
             self.edit_dest.setText(str(self.dest_dir))
             self.edit_dest.blockSignals(False)
+            self._refresh_detected_model_state()
             save_persisted_download_dir(
-                self.get_current_model_name(),
+                self.get_persisted_dir_model_key(),
                 self.dest_dir,
                 config_path=self._config_path,
             )
@@ -5002,6 +5240,7 @@ class PLMDownloadDialog(QDialog):
             self._user_overrode_dest = True
             self.dest_dir = p
             self._custom_dest_dir = p
+            self._refresh_detected_model_state()
             self._update_backup_preview()
             self._update_smart_suggestion()
             self._schedule_destination_preview(immediate=True)
@@ -5016,13 +5255,15 @@ class PLMDownloadDialog(QDialog):
             self.edit_dest.blockSignals(True)
             self.edit_dest.setText(norm)
             self.edit_dest.blockSignals(False)
+        self._refresh_detected_model_state()
         try:
             resolved_dir = _resolve_existing_dir_safe(norm, timeout=0.35)
             if resolved_dir is not None:
                 self.dest_dir = resolved_dir
                 self._custom_dest_dir = resolved_dir
+                self._refresh_detected_model_state()
                 save_persisted_download_dir(
-                    self.get_current_model_name(),
+                    self.get_persisted_dir_model_key(),
                     resolved_dir,
                     config_path=self._config_path,
                 )
@@ -5117,12 +5358,13 @@ class PLMDownloadDialog(QDialog):
             dest_path_str = resolved_unc
 
         self.dest_dir = Path(dest_path_str)
+        self._refresh_detected_model_state()
         try:
             self.dest_dir.mkdir(parents=True, exist_ok=True)
             if self._is_custom_dest_mode():
                 self._custom_dest_dir = self.dest_dir
                 save_persisted_download_dir(
-                    self.get_current_model_name(),
+                    self.get_persisted_dir_model_key(),
                     self.dest_dir,
                     config_path=self._config_path,
                 )
@@ -5168,17 +5410,10 @@ class PLMDownloadDialog(QDialog):
         self.lbl_status.setStyleSheet("font-style: italic; color: #475569; font-size: 11px;")
         self.lbl_status.setText(t("plm_download.status_preparing", mode=mode))
 
-        # Collect part -> model mapping
-        if self.combo_model.currentIndex() > 0:
-            selected_model = self.combo_model.currentText().strip()
-            part_model_map = {item.part_number: selected_model for item in self.current_items}
-        else:
-            part_model_map = dict(getattr(self, "_detected_models_map", {}))
-            for item in self.current_items:
-                if item.part_number not in part_model_map:
-                    info = self._machine_dict.extract_and_lookup_material(item.part_number)
-                    if info and info.machine_name:
-                        part_model_map[item.part_number] = info.machine_name
+        # Collect part -> model mapping (strictly fail-closed when Auto mode cannot identify model)
+        explicit_model_selected = self.combo_model.currentIndex() > 0
+        part_model_map = self._build_current_part_model_map()
+        worker_model_name = self.get_selected_or_detected_model_name()
 
         # Clean up any previously running worker/thread before starting a new run
         self._clean_up_thread()
@@ -5196,7 +5431,7 @@ class PLMDownloadDialog(QDialog):
             sap_default_date=sap_default_dt,
             custom_dates_map=custom_dates,
             dest_dir=self.dest_dir,
-            model_name=self.get_current_model_name(),
+            model_name=worker_model_name,
             sap_auto_logout=self.chk_sap_auto_logout.isChecked(),
             part_model_map=part_model_map,
             apply_bolocbom=self.chk_apply_bolocbom.isChecked() if hasattr(self, "chk_apply_bolocbom") else True,
@@ -5204,6 +5439,7 @@ class PLMDownloadDialog(QDialog):
             extra_workspace_roots=self._extra_workspace_roots,
             download_iris_second_source=self.chk_iris_second_source.isChecked() if hasattr(self, "chk_iris_second_source") else True,
             bypass_backup_cache=self.chk_bypass_backup_cache.isChecked() if hasattr(self, "chk_bypass_backup_cache") else False,
+            explicit_model_selected=explicit_model_selected,
         )
         self.worker.moveToThread(self.thread)
 

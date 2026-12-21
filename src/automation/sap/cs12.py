@@ -113,10 +113,46 @@ class CS12Service:
         else:
             self.session = None
 
+    @staticmethod
+    def _has_rpc_hresult(err: BaseException) -> bool:
+        """Return True if err directly carries a known COM RPC/disconnect HRESULT."""
+        for attr in ("hresult", "winerror"):
+            val = getattr(err, attr, None)
+            if isinstance(val, int) and not isinstance(val, bool):
+                if (val & 0xFFFFFFFF) in RPC_HRESULTS_U32 or val in RPC_HRESULTS:
+                    return True
+        if hasattr(err, "args") and err.args:
+            for arg in err.args:
+                if isinstance(arg, int) and not isinstance(arg, bool):
+                    if (arg & 0xFFFFFFFF) in RPC_HRESULTS_U32 or arg in RPC_HRESULTS:
+                        return True
+        return False
+
+    @staticmethod
+    def _is_sap_control_not_found_error(err: BaseException) -> bool:
+        """Return True for normal SAP GUI Scripting UI control-not-found exceptions (code 619)."""
+        msg = str(err).lower()
+        if "the control could not be found by id" in msg or "control could not be found by id" in msg:
+            return True
+        args = getattr(err, "args", None)
+        if isinstance(args, tuple) and args:
+            if isinstance(args[0], int) and not isinstance(args[0], bool) and args[0] == 619:
+                return True
+            if len(args) >= 3 and isinstance(args[2], tuple) and args[2]:
+                sub_code = args[2][0]
+                if isinstance(sub_code, int) and not isinstance(sub_code, bool) and sub_code == 619:
+                    return True
+        return False
+
     @classmethod
     def _is_rpc_or_session_error(cls, ex: Optional[BaseException]) -> bool:
         """Detect whether an exception is caused by COM RPC failure or session disconnection."""
         if ex is None:
+            return False
+
+        # Normal SAP GUI Scripting UI control-not-found (code 619) on the primary exception
+        # must NEVER be misclassified as RPC/disconnect via stale __context__ chains.
+        if cls._is_sap_control_not_found_error(ex) and not cls._has_rpc_hresult(ex):
             return False
 
         curr: Optional[BaseException] = ex
@@ -124,17 +160,9 @@ class CS12Service:
         while curr is not None and id(curr) not in visited:
             visited.add(id(curr))
 
-            # 1. Check hresult / winerror attributes
-            for attr in ("hresult", "winerror"):
-                val = getattr(curr, attr, None)
-                if isinstance(val, int) and ((val & 0xFFFFFFFF) in RPC_HRESULTS_U32 or val in RPC_HRESULTS):
-                    return True
-
-            # 2. Check args tuple (common in pywintypes.com_error: (hr, msg, details, ...))
-            if hasattr(curr, "args") and curr.args:
-                for arg in curr.args:
-                    if isinstance(arg, int) and ((arg & 0xFFFFFFFF) in RPC_HRESULTS_U32 or arg in RPC_HRESULTS):
-                        return True
+            # 1 & 2. Check hresult / winerror attributes and args tuple
+            if cls._has_rpc_hresult(curr):
+                return True
 
             # 3. Check message text
             msg = str(curr).lower()
@@ -321,6 +349,7 @@ class CS12Service:
                     execution_time_sec=time.time() - start_time,
                 )
 
+        should_retry = False
         try:
             # 1. Navigation to initial CS12 screen
             self.navigate_to_cs12()
@@ -494,9 +523,15 @@ class CS12Service:
             # 8. Handle Overwrite Confirmation popup (wnd[2] / btnSPOP-OPTION1)
             try:
                 children = getattr(self.session, "Children", None)
-                children_count = getattr(children, "Count", 0) if children is not None else 0
-                has_multi_wnd = isinstance(children_count, int) and children_count > 1
-                if has_multi_wnd or hasattr(self.session, "findById"):
+                children_count = getattr(children, "Count", None) if children is not None else None
+                # Skip wnd[2] probe when SAP explicitly reports only wnd[0] (Count <= 1),
+                # avoiding unnecessary COM 619 exceptions on every fresh export.
+                should_probe_overwrite = not (
+                    isinstance(children_count, int)
+                    and not isinstance(children_count, bool)
+                    and children_count <= 1
+                )
+                if should_probe_overwrite and hasattr(self.session, "findById"):
                     try:
                         btn_replace = self.session.findById("wnd[2]/usr/btnSPOP-OPTION1")
                         if btn_replace is not None and hasattr(btn_replace, "press"):
@@ -582,7 +617,7 @@ class CS12Service:
                             self.status_callback(info_msg)
                         except Exception:
                             pass
-                    return self.execute_cs12_and_export(params, allow_retry=False)
+                    should_retry = True
                 else:
                     err_msg = f"[-] [SAP R3] Không thể tái kết nối SAP GUI để thử lại mã '{material}'."
                     logger.error(err_msg)
@@ -592,25 +627,31 @@ class CS12Service:
                         except Exception:
                             pass
 
-            logger.exception(f"Unexpected exception during CS12 export for '{material}': {ex}")
-            if not is_rpc:
-                self.reset_navigation()
-            else:
-                self.session = None
+            if not should_retry:
+                logger.exception(f"Unexpected exception during CS12 export for '{material}': {ex}")
+                if not is_rpc:
+                    self.reset_navigation()
+                else:
+                    self.session = None
 
-            error_msg_detail = (
-                f"Mất kết nối COM/RPC SAP: {ex}. Đã thử kết nối lại nhưng không thành công."
-                if is_rpc and allow_retry and self.connection_manager is not None
-                else str(ex)
-            )
+                error_msg_detail = (
+                    f"Mất kết nối COM/RPC SAP: {ex}. Đã thử kết nối lại nhưng không thành công."
+                    if is_rpc and allow_retry and self.connection_manager is not None
+                    else str(ex)
+                )
 
-            return ExportResult(
-                success=False,
-                material=material,
-                error_message=error_msg_detail,
-                status_code="E",
-                execution_time_sec=time.time() - start_time,
-            )
+                return ExportResult(
+                    success=False,
+                    material=material,
+                    error_message=error_msg_detail,
+                    status_code="E",
+                    execution_time_sec=time.time() - start_time,
+                )
+
+        if should_retry:
+            # Invoke retry OUTSIDE the except block so Python clears sys.exc_info()
+            # and never attaches the old RPC error onto __context__ of normal UI checks.
+            return self.execute_cs12_and_export(params, allow_retry=False)
 
     def download_bom(
         self,

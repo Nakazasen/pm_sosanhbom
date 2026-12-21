@@ -74,8 +74,11 @@ class UpdateWorker(QThread):
             try:
                 self.update_manager.install_update_package(cached_pkg)
             except Exception as delta_exc:
+                from src.services.update_security import is_disk_full_error
+
                 if (
-                    getattr(self.candidate, "is_delta", False)
+                    not is_disk_full_error(delta_exc)
+                    and getattr(self.candidate, "is_delta", False)
                     and getattr(self.candidate, "fallback_package_name", None)
                 ):
                     logger.warning(
@@ -100,7 +103,12 @@ class UpdateWorker(QThread):
             )
         except Exception as exc:
             logger.error("Update process failed in worker: %s", exc)
-            safe_msg = sanitize_error_for_user(exc)
+            from src.services.update_security import is_disk_full_error
+
+            if is_disk_full_error(exc):
+                safe_msg = t("update_dialog.err_disk_full", path=str(self.update_manager.install_root))
+            else:
+                safe_msg = sanitize_error_for_user(exc)
             self.status_signal.emit(t("update_dialog.status_error", error=safe_msg))
             self.finished_signal.emit(False, safe_msg)
 

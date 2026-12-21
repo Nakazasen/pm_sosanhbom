@@ -9,6 +9,7 @@ Strictly adheres to: huongdansetup_autoupdate.md
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import os
 import shutil
@@ -20,6 +21,19 @@ from typing import Any, Dict, List, Tuple
 class UpdateSecurityError(Exception):
     """Raised when an update package violates safety or integrity rules."""
     pass
+
+
+def is_disk_full_error(exc: BaseException | None) -> bool:
+    """Return True if exc (or its chained cause/context) indicates insufficient disk space."""
+    curr: BaseException | None = exc
+    visited: set[int] = set()
+    while curr is not None and id(curr) not in visited:
+        visited.add(id(curr))
+        if isinstance(curr, OSError):
+            if getattr(curr, "errno", None) == errno.ENOSPC or getattr(curr, "winerror", None) == 112:
+                return True
+        curr = getattr(curr, "__cause__", None) or getattr(curr, "__context__", None)
+    return False
 
 
 # Security constraints per huongdansetup_autoupdate.md (1 GB ceiling supports unpacked noarchive=True bundles)
@@ -229,6 +243,8 @@ class SafeArchiveExtractor:
             raise UpdateSecurityError(f"Corrupted or invalid zip archive: {exc}") from exc
         except Exception as exc:
             if isinstance(exc, UpdateSecurityError):
+                raise
+            if is_disk_full_error(exc):
                 raise
             raise UpdateSecurityError(f"Error during archive extraction: {exc}") from exc
 

@@ -54,36 +54,100 @@ def normalize_model_name(name: str) -> str | None:
     return None
 
 
-def auto_detect_model_from_path(file_path: str | Path) -> str | None:
-    """Intelligently detect Kyocera machine model name from filename or directory hierarchy."""
+def _extract_path_segments_bottom_up(p: Path) -> list[str]:
+    """Return path segments from deepest (filename stem) up to top-level folder, skipping OS user-profile prefixes."""
+    parts = list(p.parts)
+    if not parts:
+        return []
+
+    skip_indices: set[int] = set()
+    # Skip drive / UNC anchor (e.g. 'C:\\', '/', '\\\\server\\share\\')
+    if p.anchor and parts[0] == p.anchor:
+        skip_indices.add(0)
+        if len(parts) >= 3 and parts[1].lower() in ("users", "home"):
+            # Exclude OS user-profile directory (e.g. C:\Users\leo_nguyen\) so usernames never mimic short models
+            skip_indices.add(1)
+            skip_indices.add(2)
+    elif len(parts) >= 2 and parts[0].lower() in ("users", "home"):
+        skip_indices.add(0)
+        skip_indices.add(1)
+
+    segments: list[str] = []
+    last_idx = len(parts) - 1
+    for idx in range(last_idx, -1, -1):
+        if idx in skip_indices:
+            continue
+        seg = p.stem.strip() if idx == last_idx else parts[idx].strip()
+        if seg:
+            segments.append(seg)
+    return segments
+
+
+def auto_detect_model_from_path(
+    file_path: str | Path,
+    *,
+    known_models: Sequence[str] | None = None,
+) -> str | None:
+    """Intelligently detect Kyocera machine model name from filename or directory hierarchy.
+
+    Searches path components bottom-up (filename stem -> deepest parent -> ancestors) so a closer
+    model folder (e.g. ``FK Spica``) always takes precedence over an unrelated outer folder,
+    while skipping OS user-profile prefixes (``Users/<username>``).
+
+    When ``known_models`` is provided (e.g. from UI memory cache), skips SQLite/SMB lookup
+    for zero-latency main-thread safety.
+    """
     if not file_path:
         return None
     p = Path(file_path)
     stem = p.stem.strip()
-    full_str = str(p).replace("\\", "/")
 
     models_to_check = list(COMMON_MODELS)
-    try:
-        from src.core.bom_filter_manager import get_bom_filter_manager
-        db_models = get_bom_filter_manager().get_all_models()
-        for m in db_models:
-            if m and len(m.strip()) >= 2 and "file://" not in m.lower() and m not in models_to_check:
-                models_to_check.append(m)
-    except Exception:
-        pass
+    seen_low = {m.lower() for m in models_to_check}
+
+    def _add_model(raw_m: Any) -> None:
+        s = str(raw_m or "").strip()
+        if len(s) >= 2 and "file://" not in s.lower() and s.lower() not in seen_low:
+            models_to_check.append(s)
+            seen_low.add(s.lower())
+
+    if known_models is not None:
+        for m in known_models:
+            _add_model(m)
+    else:
+        try:
+            from src.core.bom_filter_manager import get_bom_filter_manager
+            for m in get_bom_filter_manager().get_all_models():
+                _add_model(m)
+        except Exception:
+            pass
+        try:
+            from src.services.machine_dict_service import get_machine_dict_service
+            for m in get_machine_dict_service().get_model_names():
+                _add_model(m)
+        except Exception:
+            pass
 
     # Check longer specific model names (e.g. Virgo2, Iris2024) before shorter base prefixes (Virgo)
     ordered_models = sorted(models_to_check, key=lambda s: len(s), reverse=True)
+    compiled_patterns = [
+        (
+            known,
+            re.compile(rf"(?<![a-zA-Z0-9]){re.escape(known)}(?![a-zA-Z0-9])", re.IGNORECASE),
+            re.sub(r"[^a-zA-Z0-9]", "", known.lower()),
+        )
+        for known in ordered_models
+    ]
 
-    # 1. Direct match with registered models in stem or path
-    for known in ordered_models:
-        pattern = re.compile(rf"(?<![a-zA-Z0-9]){re.escape(known)}(?![a-zA-Z0-9])", re.IGNORECASE)
-        if pattern.search(stem) or pattern.search(full_str):
-            return known
-        k_clean = re.sub(r"[^a-zA-Z0-9]", "", known.lower())
-        s_clean = re.sub(r"[^a-zA-Z0-9]", "", stem.lower())
-        if k_clean and len(k_clean) >= 4 and k_clean in s_clean:
-            return known
+    # 1. Direct match with registered models, walking bottom-up from stem to ancestor directories
+    segments = _extract_path_segments_bottom_up(p)
+    for seg_idx, seg in enumerate(segments):
+        seg_clean = re.sub(r"[^a-zA-Z0-9]", "", seg.lower())
+        for known, pattern, k_clean in compiled_patterns:
+            if pattern.search(seg):
+                return known
+            if seg_idx == 0 and k_clean and len(k_clean) >= 4 and k_clean in seg_clean:
+                return known
 
     def _resolve_detected_model(raw_model: str) -> str:
         clean_raw = raw_model.strip()
@@ -100,7 +164,7 @@ def auto_detect_model_from_path(file_path: str | Path) -> str | None:
         # Check 10-char codes (e.g. 110C0V4PH0, T10C0L2US0)
         codes_10 = re.findall(r"[0-9A-Za-z]{10}", stem)
         for code in codes_10:
-            resolved = dict_svc.get_model_for_machine_code(code)
+            resolved = dict_svc.get_model_for_machine_code(code, hint_path=file_path)
             if resolved:
                 return _resolve_detected_model(resolved)
 
@@ -108,7 +172,7 @@ def auto_detect_model_from_path(file_path: str | Path) -> str | None:
         tokens = re.split(r"[-_\s.]+", stem)
         for tok in tokens:
             if len(tok) == 4 and any(c.isdigit() for c in tok) and tok.isalnum():
-                resolved = dict_svc.get_model_for_machine_code(tok)
+                resolved = dict_svc.get_model_for_machine_code(tok, hint_path=file_path)
                 if resolved:
                     return _resolve_detected_model(resolved)
     except Exception:

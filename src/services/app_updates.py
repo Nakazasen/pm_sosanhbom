@@ -28,10 +28,12 @@ from src.services.update_security import (
     SafeArchiveExtractor,
     UpdateSecurityError,
     compute_file_sha256,
+    is_disk_full_error,
     is_safe_relative_path,
     link_or_copy_file,
     verify_manifest_integrity,
 )
+from src.ui.i18n import t
 
 logger = logging.getLogger("app_updates")
 
@@ -237,6 +239,10 @@ class AppUpdateManager:
                 shutil.rmtree(staged_target, ignore_errors=True)
                 if isinstance(exc, AppUpdateError):
                     raise
+                if is_disk_full_error(exc):
+                    raise AppUpdateError(
+                        t("update_dialog.err_disk_full", path=str(self.install_root))
+                    ) from exc
                 raise AppUpdateError(f"Failed linking unchanged base files for delta update: {exc}") from exc
 
         logger.info("Extracting package to staging area: %s", staged_target)
@@ -245,6 +251,13 @@ class AppUpdateManager:
             extractor.extract_all(pkg, staged_target)
             if is_delta_pkg:
                 (staged_target / "delta_meta.json").unlink(missing_ok=True)
+        except OSError as exc:
+            shutil.rmtree(staged_target, ignore_errors=True)
+            if is_disk_full_error(exc):
+                raise AppUpdateError(
+                    t("update_dialog.err_disk_full", path=str(self.install_root))
+                ) from exc
+            raise AppUpdateError(f"Error during package extraction: {exc}") from exc
         except UpdateSecurityError as exc:
             shutil.rmtree(staged_target, ignore_errors=True)
             raise AppUpdateError(f"Security violation during package extraction: {exc}") from exc
@@ -306,6 +319,10 @@ class AppUpdateManager:
                 shutil.move(str(staged_target), str(final_app_dir))
             except Exception as exc:
                 shutil.rmtree(staged_target, ignore_errors=True)
+                if is_disk_full_error(exc):
+                    raise AppUpdateError(
+                        t("update_dialog.err_disk_full", path=str(self.install_root))
+                    ) from exc
                 raise AppUpdateError(f"Failed to promote staged files to apps directory: {exc}") from exc
 
         health_passed = self._run_health_check(final_app_dir, entrypoint)

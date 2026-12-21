@@ -4,7 +4,7 @@
 
 #define AppName "SSBOM Manager"
 #ifndef AppVersion
-  #define AppVersion "1.2.8"
+  #define AppVersion "1.2.9"
 #endif
 #define AppPublisher "Kyocera Document Technology Vietnam - Production Engineering"
 #define LauncherExe "SSBOM_Launcher.exe"

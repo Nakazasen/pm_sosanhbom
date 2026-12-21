@@ -53,6 +53,8 @@ class EmailGroupInfo:
 class MachineDictService:
     """Service to load, cache, lookup, and write-back machine types and email groups."""
 
+    _UNIT_KIT_PREFIXES: tuple[str, ...] = ("TV", "3V", "31", "T1")
+
     def __init__(self, excel_path: str | Path | None = None) -> None:
         if excel_path:
             self.excel_path = Path(excel_path)
@@ -72,10 +74,102 @@ class MachineDictService:
             self.excel_path = configured_path or Path(DEFAULT_DICT_PATH)
 
         self._machines: list[MachineInfo] = []
-        self._code_to_machine: dict[str, MachineInfo] = []
+        self._code_to_machine: dict[str, MachineInfo] = {}
+        self._code_to_machines: dict[str, list[MachineInfo]] = {}
+        self._code3_to_machines: dict[str, list[MachineInfo]] = {}
         self._email_groups: dict[str, EmailGroupInfo] = {}
         self._is_loaded = False
         self._is_custom_path = excel_path is not None
+
+    def _rebuild_indices(self, machines: list[MachineInfo]) -> None:
+        """Build 4-char exact and 3-char series lookup indices without silent collision overwrites."""
+        code_to_machines: dict[str, list[MachineInfo]] = {}
+        code3_to_machines: dict[str, list[MachineInfo]] = {}
+        code_to_machine: dict[str, MachineInfo] = {}
+
+        def _append_unique_model(bucket: list[MachineInfo], candidate: MachineInfo) -> None:
+            cand_key = re.sub(r"\s+", "", (candidate.machine_name or "").strip()).lower()
+            for existing in bucket:
+                ex_key = re.sub(r"\s+", "", (existing.machine_name or "").strip()).lower()
+                if ex_key == cand_key:
+                    return
+            bucket.append(candidate)
+
+        for info in machines:
+            for raw_code in info.machine_codes:
+                code = raw_code.strip().upper()
+                if not code:
+                    continue
+                _append_unique_model(code_to_machines.setdefault(code, []), info)
+                if len(code) == 4:
+                    code3 = code[1:]
+                    _append_unique_model(code3_to_machines.setdefault(code3, []), info)
+
+        for code, cands in code_to_machines.items():
+            if len(cands) == 1:
+                code_to_machine[code] = cands[0]
+            elif len(cands) > 1:
+                logger.warning(
+                    "Ambiguous machine code '%s' maps to multiple models (%s); using fail-closed resolution unless disambiguated by hint_path.",
+                    code,
+                    ", ".join(m.machine_name for m in cands),
+                )
+
+        self._machines = machines
+        self._code_to_machine = code_to_machine
+        self._code_to_machines = code_to_machines
+        self._code3_to_machines = code3_to_machines
+
+    @staticmethod
+    def _disambiguate_by_hint_path(
+        candidates: list[MachineInfo],
+        hint_path: str | Path | None,
+    ) -> Optional[MachineInfo]:
+        """Disambiguate conflicting model candidates strictly when hint_path uniquely names one."""
+        if not candidates or not hint_path:
+            return None
+
+        hint_str = str(hint_path).replace("\\", "/")
+        segments = [re.sub(r"[^a-z0-9]", "", seg.lower()) for seg in Path(hint_path).parts if seg]
+
+        best_score = 0
+        best_cands: list[MachineInfo] = []
+        for cand in candidates:
+            m_name = (cand.machine_name or "").strip()
+            norm_model = re.sub(r"[^a-z0-9]", "", m_name.lower())
+            if not norm_model:
+                continue
+
+            score = 0
+            if any(seg == norm_model for seg in segments):
+                score = 3
+            elif re.search(rf"(?<![a-zA-Z0-9]){re.escape(m_name)}(?![a-zA-Z0-9])", hint_str, re.IGNORECASE):
+                score = 2
+            elif len(norm_model) >= 4 and any(norm_model in seg for seg in segments):
+                score = 1
+
+            if score > best_score:
+                best_score = score
+                best_cands = [cand]
+            elif score == best_score and score > 0:
+                best_cands.append(cand)
+
+        if best_score > 0 and len(best_cands) == 1:
+            return best_cands[0]
+        return None
+
+    @classmethod
+    def _resolve_candidates(
+        cls,
+        candidates: Optional[list[MachineInfo]],
+        hint_path: str | Path | None = None,
+    ) -> Optional[MachineInfo]:
+        """Resolve candidate list fail-closed: return unique match or hint_path tie-break, else None."""
+        if not candidates:
+            return None
+        if len(candidates) == 1:
+            return candidates[0]
+        return cls._disambiguate_by_hint_path(candidates, hint_path)
 
     def _load_from_json(self) -> bool:
         """Attempt to load machine dictionary from local JSON cache."""
@@ -94,7 +188,6 @@ class MachineDictService:
                         jdata = json.load(f)
                     master_rows = jdata.get("Master", [])
                     machines = []
-                    code_map = {}
                     email_groups = {}
                     for r_idx, row in enumerate(master_rows[1:], start=2):
                         col_a = row[0] if len(row) > 0 else None
@@ -133,11 +226,8 @@ class MachineDictService:
                                 row_index=r_idx,
                             )
                             machines.append(info)
-                            for code in codes:
-                                code_map[code] = info
 
-                    self._machines = machines
-                    self._code_to_machine = code_map
+                    self._rebuild_indices(machines)
                     self._email_groups = email_groups
                     self._is_loaded = True
 
@@ -210,7 +300,6 @@ class MachineDictService:
                 ws = wb[sheet_name]
 
                 machines: list[MachineInfo] = []
-                code_map: dict[str, MachineInfo] = {}
                 email_groups: dict[str, EmailGroupInfo] = {}
 
                 # Read rows starting from row 2 (skipping header)
@@ -256,14 +345,10 @@ class MachineDictService:
                         )
                         machines.append(info)
 
-                        for code in codes:
-                            code_map[code] = info
-
                 if not self._is_custom_path:
                     self._sync_cache_from_workbook(ws)
 
-                self._machines = machines
-                self._code_to_machine = code_map
+                self._rebuild_indices(machines)
                 self._email_groups = email_groups
                 self._is_loaded = True
                 logger.info("Loaded %d machines and %d email groups from %s", len(machines), len(email_groups), target_path)
@@ -323,55 +408,109 @@ class MachineDictService:
             return True, msg
         return False, f"Không thể tải lại từ điển từ file Excel tại:\n{self.excel_path}\n\nVui lòng kiểm tra file có đang mở độc quyền hoặc đường dẫn có hợp lệ."
 
-    def lookup_machine_code(self, code_4char: str) -> Optional[MachineInfo]:
-        """Lookup by 4-character machine code (e.g. '0C0T', '02Y4')."""
+    def lookup_machine_code(
+        self,
+        code_4char: str,
+        hint_path: str | Path | None = None,
+    ) -> Optional[MachineInfo]:
+        """Lookup by 4-character machine code (e.g. '0C0T', '02Y4'). Fail-closed on collisions."""
         if not self._is_loaded:
             self.load()
         cleaned = code_4char.strip().upper()
+        if cleaned in self._code_to_machines:
+            return self._resolve_candidates(self._code_to_machines[cleaned], hint_path)
         return self._code_to_machine.get(cleaned)
 
-    def get_model_for_machine_code(self, machine_code: str, fallback_model: str = "") -> str:
-        """Resolve machine code (e.g. '110C103NL0', 'T10C0TZUS0', '0C10') to canonical model name."""
+    def get_model_for_machine_code(
+        self,
+        machine_code: str,
+        fallback_model: str = "",
+        hint_path: str | Path | None = None,
+    ) -> str:
+        """Resolve machine code (e.g. '110C103NL0', 'T10C0TZUS0', 'TVC0LM2520', '0C10') to canonical model name."""
         if not self._is_loaded:
             self.load()
         cleaned = machine_code.strip().upper()
-        # 1. Try direct extract
-        info = self.extract_and_lookup_material(cleaned)
+        # 1. Try direct extract (Strategy 1 -> Strategy 2 -> Strategy 3)
+        info = self.extract_and_lookup_material(cleaned, hint_path=hint_path)
         if info and info.machine_name:
             return re.sub(r"\s+", "", info.machine_name.strip())
         # 2. Try 4-char lookup
         if len(cleaned) == 4:
-            info = self.lookup_machine_code(cleaned)
+            info = self.lookup_machine_code(cleaned, hint_path=hint_path)
             if info and info.machine_name:
                 return re.sub(r"\s+", "", info.machine_name.strip())
         # 3. Try slicing chars 2..6
         if len(cleaned) >= 6:
             code_4 = cleaned[2:6]
-            info = self.lookup_machine_code(code_4)
+            info = self.lookup_machine_code(code_4, hint_path=hint_path)
             if info and info.machine_name:
                 return re.sub(r"\s+", "", info.machine_name.strip())
         return fallback_model
 
-    def extract_and_lookup_material(self, material_code: str) -> Optional[MachineInfo]:
-        """Extract machine code from material (e.g. 'T10C0TZUS0' -> '0C0T' or '1102Y43AX0' -> '02Y4').
+    def extract_and_lookup_material(
+        self,
+        material_code: str,
+        hint_path: str | Path | None = None,
+    ) -> Optional[MachineInfo]:
+        """Extract machine model family from material/unit code.
 
-        T1 + [4-char code] + ... or 11 + [4-char code] + ...
+        Resolution order (strictly for model-family routing & BolocBom selection):
+        1. Exact anchored 4-char code at [2:6], [0:4], or [1:5] (e.g. 'T10C0TZUS0' -> '0C0T',
+           '11C2KA2US0' -> 'C2KA', 'TV3YH12345' -> 'TV3Y', '3V3YH12345' -> 'V3YH').
+        2. Unit/Kit/RPS anchored 3-char series fallback: if len >= 8 and prefix in ('TV', '3V', '31', 'T1'),
+           check '0' + clean_mat[2:5] (e.g. 'TVC0LM2520' -> '0C0L' -> 'Spica',
+           'TVC17Z1210' -> '0C17' -> 'LeoMFP'), accepting only conflict-free matches
+           (or uniquely disambiguated via hint_path). Runs before unanchored substring
+           matching so serial-tail digits/letters (e.g. '31C0L02Z10') cannot hijack the series.
+        3. Unanchored exact substring fallback across known codes for freeform strings,
+           prioritizing longer & non-'0'-prefixed codes before '0...'-prefixed codes.
         """
         if not self._is_loaded:
             self.load()
 
-        clean_mat = material_code.strip().upper()
+        clean_mat = (material_code or "").strip().upper()
+        if not clean_mat:
+            return None
 
-        # Strategy 1: Check prefix T1 or 11
+        all_codes = self._code_to_machines or {k: [v] for k, v in self._code_to_machine.items()}
+
+        # Strategy 1: Exact anchored 4-char code at [2:6], [0:4], or [1:5]
+        anchored_candidates: list[str] = []
         if len(clean_mat) >= 6:
-            candidate_4char = clean_mat[2:6]
-            if candidate_4char in self._code_to_machine:
-                return self._code_to_machine[candidate_4char]
+            anchored_candidates.append(clean_mat[2:6])
+        if len(clean_mat) >= 4:
+            anchored_candidates.append(clean_mat[:4])
+        if len(clean_mat) >= 5:
+            anchored_candidates.append(clean_mat[1:5])
 
-        # Strategy 2: Search across all known machine codes
-        for code, info in self._code_to_machine.items():
+        for candidate_4char in anchored_candidates:
+            if candidate_4char in all_codes:
+                return self._resolve_candidates(all_codes[candidate_4char], hint_path)
+
+        # Strategy 2: Unit/Kit/RPS anchored 3-char series (TV/3V/31/T1 + [2:5] -> '0' + code3)
+        if len(clean_mat) >= 8 and clean_mat[:2] in self._UNIT_KIT_PREFIXES:
+            code3 = clean_mat[2:5]
+            prefixed_code = f"0{code3}"
+            if prefixed_code in self._code_to_machines or prefixed_code in self._code_to_machine:
+                cands = self._code3_to_machines.get(code3)
+                if not cands:
+                    cands = self._code_to_machines.get(prefixed_code)
+                if not cands and prefixed_code in self._code_to_machine:
+                    cands = [self._code_to_machine[prefixed_code]]
+                return self._resolve_candidates(cands, hint_path)
+
+        # Strategy 3: Unanchored substring fallback for freeform strings (longer & non-'0'-prefixed first)
+        ordered_codes = sorted(all_codes.keys(), key=lambda c: (-len(c), c.startswith("0"), c))
+        saw_ambiguous_exact = False
+        for code in ordered_codes:
             if code in clean_mat:
-                return info
+                resolved = self._resolve_candidates(all_codes[code], hint_path)
+                if resolved is not None:
+                    return resolved
+                saw_ambiguous_exact = True
+        if saw_ambiguous_exact:
+            return None
 
         return None
 
@@ -706,8 +845,11 @@ class MachineDictService:
 
         # Invalidate in-memory structures
         if self._is_loaded:
-            self._machines = [m for m in self._machines if re.sub(r"\s+", "", m.machine_name.strip()).lower() != cleaned.lower()]
-            self._code_to_machine = {k: v for k, v in self._code_to_machine.items() if re.sub(r"\s+", "", v.machine_name.strip()).lower() != cleaned.lower()}
+            remaining = [
+                m for m in self._machines
+                if re.sub(r"\s+", "", m.machine_name.strip()).lower() != cleaned.lower()
+            ]
+            self._rebuild_indices(remaining)
 
         return True
 

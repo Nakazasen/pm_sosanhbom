@@ -260,7 +260,39 @@ class SAPConnectionManager:
             creationflags=getattr(subprocess, "DETACHED_PROCESS", 0),
         )
 
-    def ensure_saplogon_running(self, timeout_sec: float = 15.0) -> None:
+    def _terminate_saplogon_processes(self) -> int:
+        """Terminate lingering saplogon.exe / sapgui.exe processes safely and return count terminated."""
+        terminated = 0
+        target_names = {"saplogon.exe", "sapgui.exe", "saplogon", "sapgui"}
+        procs = []
+        try:
+            for proc in psutil.process_iter(["name", "pid"]):
+                try:
+                    pname = (proc.info.get("name") or "").lower()
+                    if pname in target_names:
+                        proc.terminate()
+                        procs.append(proc)
+                        terminated += 1
+                        logger.info("Terminated SAP GUI process %s (PID %s)", pname, proc.info.get("pid"))
+                except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                    continue
+            if procs:
+                _, alive = psutil.wait_procs(procs, timeout=3.0)
+                for proc in alive:
+                    try:
+                        proc.kill()
+                        logger.info("Force-killed unresponsive SAP GUI process PID %s", proc.pid)
+                    except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                        continue
+        except Exception as ex:
+            logger.debug("Could not terminate saplogon/sapgui processes: %s", ex)
+        return terminated
+
+    def ensure_saplogon_running(
+        self,
+        timeout_sec: float = 15.0,
+        allow_zombie_restart: bool = False,
+    ) -> None:
         """
         Ensure saplogon.exe is running and the SAPGUI COM scripting engine
         is registered in the Running Object Table (ROT).
@@ -275,6 +307,19 @@ class SAPConnectionManager:
             self.app = self.rot_getter()
             if self.app is not None:
                 return
+            if allow_zombie_restart:
+                if not self.is_saplogon_process_running():
+                    logger.warning("SAP Logon exited before ROT registration; relaunching once...")
+                    self.launch_saplogon()
+                    launched_fresh = True
+                elif not launched_fresh:
+                    logger.warning("SAP Logon unresponsive in ROT; terminating zombie process and relaunching once...")
+                    self._terminate_saplogon_processes()
+                    self.launch_saplogon()
+                    launched_fresh = True
+                self.app = self.rot_getter()
+                if self.app is not None:
+                    return
             raise SAPConnectionError(
                 f"Timed out waiting for SAPGUI scripting engine registration in ROT after {timeout_sec}s."
             )
@@ -286,6 +331,8 @@ class SAPConnectionManager:
 
         start_time = time.time()
         last_error = None
+        recovery_attempted = False
+        zombie_threshold_sec = min(8.0, max(0.3, timeout_sec * 0.35))
 
         while time.time() - start_time < timeout_sec:
             sap_gui_auto = None
@@ -349,6 +396,28 @@ class SAPConnectionManager:
                         return
             except Exception as ex:
                 last_error = ex
+
+            elapsed = time.time() - start_time
+            if not recovery_attempted and elapsed >= zombie_threshold_sec:
+                if not self.is_saplogon_process_running():
+                    recovery_attempted = True
+                    logger.warning(
+                        "SAP Logon process vanished before registering in ROT (%.1fs); relaunching once...",
+                        elapsed,
+                    )
+                    self.launch_saplogon()
+                    launched_fresh = True
+                elif allow_zombie_restart and not launched_fresh:
+                    recovery_attempted = True
+                    logger.warning(
+                        "SAP Logon process appears zombie (no ROT entry after %.1fs); terminating and relaunching once...",
+                        elapsed,
+                    )
+                    self._terminate_saplogon_processes()
+                    time.sleep(0.5)
+                    self.launch_saplogon()
+                    launched_fresh = True
+
             time.sleep(0.5)
 
         raise SAPConnectionError(
@@ -356,7 +425,7 @@ class SAPConnectionManager:
             f"Last COM error: {last_error}"
         )
 
-    def get_or_create_session(self, timeout_sec: float = 30.0) -> Any:
+    def get_or_create_session(self, timeout_sec: float = 30.0, allow_zombie_restart: bool = False) -> Any:
         """
         Acquire an authenticated SAP GUI session:
         1. Checks for an existing active connection to `creds.system` to reuse.
@@ -364,7 +433,7 @@ class SAPConnectionManager:
            and direct P1J connection strings so both VN and CN factories always connect).
         3. Resolves multi-logon conflicts and authenticates credentials.
         """
-        self.ensure_saplogon_running(timeout_sec=timeout_sec)
+        self.ensure_saplogon_running(timeout_sec=timeout_sec, allow_zombie_restart=allow_zombie_restart)
 
         if self.app is None:
             raise SAPConnectionError("Scripting engine is uninitialized.")
@@ -724,10 +793,10 @@ class SAPConnectionManager:
             if time.time() - start_time > timeout_sec:
                 raise SAPConnectionError(f"SAP GUI session busy timeout after {timeout_sec}s.")
 
-    def connect(self, timeout_sec: float = 0.5) -> Any:
+    def connect(self, timeout_sec: float = 0.5, allow_zombie_restart: bool = False) -> Any:
         """Acquire connection to SAP GUI Scripting engine and return active session."""
-        self.ensure_saplogon_running(timeout_sec=timeout_sec)
-        sess = self.get_or_create_session(timeout_sec=timeout_sec)
+        self.ensure_saplogon_running(timeout_sec=timeout_sec, allow_zombie_restart=allow_zombie_restart)
+        sess = self.get_or_create_session(timeout_sec=timeout_sec, allow_zombie_restart=allow_zombie_restart)
         self._connected = True
         return sess
 
@@ -767,7 +836,7 @@ class SAPConnectionManager:
         """Force a fresh reconnect by releasing stale COM handles and acquiring a new session."""
         logger.info("Forcing SAP reconnection: clearing stale handles...")
         self.disconnect()
-        return self.connect(timeout_sec=timeout_sec)
+        return self.connect(timeout_sec=timeout_sec, allow_zombie_restart=True)
 
     def disconnect(self) -> None:
         """Release session and connection references cleanly."""
@@ -828,13 +897,6 @@ class SAPConnectionManager:
         self.disconnect()
 
         if close_saplogon:
-            try:
-                for proc in psutil.process_iter(["name", "pid"]):
-                    pname = (proc.info.get("name") or "").lower()
-                    if pname in ("saplogon.exe", "sapgui.exe"):
-                        proc.terminate()
-                        logger.info("Closed saplogon process PID %s", proc.info.get("pid"))
-            except Exception as ex:
-                logger.debug("Could not terminate saplogon process: %s", ex)
+            self._terminate_saplogon_processes()
 
         return success

@@ -893,9 +893,11 @@ class BOMFilterConfigDialog(QDialog):
             t("bom_filter.add_model_dialog_prompt"),
         )
         if ok and text and text.strip():
-            model_name = text.strip()
-            # Check if model already exists
-            existing_models = [m.lower() for m in self.filter_manager.get_all_models()]
+            model_name = re.sub(r"\s+", "", text.strip())
+            if not model_name:
+                return
+            # Check if model already exists (normalized without whitespace)
+            existing_models = [re.sub(r"\s+", "", m).lower() for m in self.filter_manager.get_all_models()]
             if model_name.lower() in existing_models:
                 QMessageBox.information(
                     self,

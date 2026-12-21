@@ -5421,7 +5421,7 @@ class Step1ProjectSetupWidget(QWidget):
         act_del = menu.addAction(get_theme_manager().get_styled_icon("trash-2"), t("leader.step1.ctx_del_selected"))
         act_del.triggered.connect(self._del_machine_row)
 
-        act_clear = menu.addAction(get_theme_manager().get_styled_icon("trash"), t("leader.step1.ctx_clear_all"))
+        act_clear = menu.addAction(get_theme_manager().get_styled_icon("trash-2"), t("leader.step1.ctx_clear_all"))
         act_clear.triggered.connect(self._clear_all_machines)
 
         menu.addSeparator()
@@ -9848,58 +9848,97 @@ class Step4ComparisonReportingWidget(QWidget):
             return
 
         outer_dirs: list[Path] = []
-        if m_dir and m_dir.parent.exists():
+        if m_dir and safe_is_dir(m_dir.parent):
             outer_dirs.append(m_dir.parent)
             for sub in ("PLM", "R3"):
-                if (m_dir.parent / sub).exists():
-                    outer_dirs.append(m_dir.parent / sub)
-        if self.state.base_dir and self.state.base_dir.exists() and self.state.base_dir not in outer_dirs:
+                sub_dir = m_dir.parent / sub
+                if safe_is_dir(sub_dir):
+                    outer_dirs.append(sub_dir)
+        if self.state.base_dir and safe_is_dir(self.state.base_dir) and self.state.base_dir not in outer_dirs:
             outer_dirs.append(self.state.base_dir)
         if model and self.state.base_dir:
             mod_root = self.state.base_dir / model
-            if mod_root.exists() and mod_root not in outer_dirs:
+            if safe_is_dir(mod_root) and mod_root not in outer_dirs:
                 outer_dirs.append(mod_root)
 
+        locked_files: list[str] = []
+
         for o_dir in outer_dirs:
-            if not o_dir.exists() or not o_dir.is_dir():
+            if not safe_is_dir(o_dir):
                 continue
-            candidates = (
-                list(o_dir.glob("PLM_*.xlsx"))
-                + list(o_dir.glob("PLM_*.xlsm"))
-                + list(o_dir.glob("PLM_*.xls"))
-                + list(o_dir.glob("R3_*.xls*"))
-            )
+            try:
+                candidates = (
+                    list(o_dir.glob("PLM_*.xlsx"))
+                    + list(o_dir.glob("PLM_*.xlsm"))
+                    + list(o_dir.glob("PLM_*.xls"))
+                    + list(o_dir.glob("R3_*.xls*"))
+                )
+            except OSError as exc:
+                logger.warning("Cannot scan outer BOM directory %s: %s", o_dir, exc)
+                continue
             for p in candidates:
-                if not p.is_file() or p.name.startswith(("~$", ".~")):
+                if not safe_is_file(p) or p.name.startswith(("~$", ".~")):
                     continue
                 fname = p.name.upper()
                 for t_code, t_dir, t_obj in targets:
                     code_up = t_code.strip().upper()
                     # Strict exact machine-code matching only (never mix 110... MP and T10... prototype BOMs)
                     if code_up and code_up in fname:
-                        t_dir.mkdir(parents=True, exist_ok=True)
-                        dest = t_dir / p.name
-                        if p.resolve() != dest.resolve():
+                        try:
+                            t_dir.mkdir(parents=True, exist_ok=True)
+                            dest = t_dir / p.name
+                            same_file = p.resolve() == dest.resolve()
+                        except OSError as exc:
+                            logger.warning(
+                                "Cannot access destination directory %s for outer BOM %s: %s",
+                                t_dir,
+                                p,
+                                exc,
+                            )
+                            break
+
+                        if not same_file:
                             tmp_dest = t_dir / f".~pickup_{p.name}.tmp"
+                            moved_ok = False
                             try:
                                 shutil.copy2(str(p), str(tmp_dest))
                                 tmp_dest.replace(dest)
+                                moved_ok = True
+                            except (PermissionError, OSError) as exc:
+                                logger.warning(
+                                    "Could not move outer BOM file '%s' to '%s' (file may be open in Excel): %s",
+                                    p,
+                                    dest,
+                                    exc,
+                                )
+                                locked_files.append(dest.name)
                             finally:
-                                if tmp_dest.exists():
+                                if safe_exists(tmp_dest):
                                     try:
                                         tmp_dest.unlink()
                                     except OSError:
                                         pass
+                            if not moved_ok:
+                                break
                             try:
                                 p.unlink()
-                            except Exception:
-                                pass
+                            except OSError as exc:
+                                logger.debug("Could not unlink picked-up source file %s: %s", p, exc)
+
                         if t_obj is not None:
                             if fname.startswith("PLM") or "PLM_" in fname:
                                 t_obj.plm_file = dest
                             elif fname.startswith("R3") or "R3_" in fname:
                                 t_obj.r3_file = dest
                         break
+
+        if locked_files:
+            unique_locked = list(dict.fromkeys(locked_files))
+            warn_txt = t("leader.step4.warn_pickup_file_locked", files=", ".join(unique_locked))
+            logger.warning(warn_txt)
+            if hasattr(self, "lbl_bom_status"):
+                self.lbl_bom_status.setText(warn_txt)
+                self.lbl_bom_status.setStyleSheet("color: #D97706; font-weight: bold;")
 
     def _find_or_browse_file(
         self,

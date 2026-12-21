@@ -565,7 +565,9 @@ class BOMFilterManager:
         notes: str = "",
     ) -> int:
         """Add a new BOM filtering rule via fast dual-write micro-transaction."""
-        clean_model = model_name.strip()
+        clean_model = re.sub(r"\s+", "", (model_name or "").strip())
+        if not clean_model:
+            return 0
         clean_item = item_name.strip() if item_name else None
         clean_code = part_code.strip() if part_code else None
         clean_mode = self._normalize_match_mode(match_mode)
@@ -648,6 +650,80 @@ class BOMFilterManager:
 
         ok, result, _ = self._execute_dual_write(_do_del_model, operation_name=f"xóa model '{model_name}'")
         return bool(ok and result)
+
+    def find_or_cleanup_ghost_models(self, *, dry_run: bool = True) -> dict[str, Any]:
+        """Identify (and optionally delete) whitespace-containing ghost duplicate models with only a single 'BOTTLE WASTE' seed rule.
+
+        Only targets whitespace-containing seed models when a canonical non-whitespace counterpart
+        already exists in bolocbom_rules, preventing accidental deletion of standalone models
+        (such as Iris 2nd-source unit placeholders like 'LSU MONO').
+        Strictly dry-run by default so live databases are never altered unintentionally.
+        """
+        target_path, _ = self.get_active_db_path()
+        if not safe_exists(target_path):
+            target_path = self.get_read_db_path()
+        candidates: list[str] = []
+        try:
+            with self._get_connection(target_path) as conn:
+                all_models = [
+                    str(r[0])
+                    for r in conn.execute("SELECT DISTINCT model_name FROM bolocbom_rules;").fetchall()
+                    if r[0]
+                ]
+                canonical_non_spaced = {
+                    m.lower()
+                    for m in all_models
+                    if not re.search(r"\s", m)
+                }
+                rows = conn.execute(
+                    """
+                    SELECT model_name, COUNT(*) AS cnt,
+                           MAX(UPPER(TRIM(COALESCE(item_name, '')))) AS only_item
+                    FROM bolocbom_rules
+                    GROUP BY model_name
+                    HAVING COUNT(*) = 1
+                       AND MAX(UPPER(TRIM(COALESCE(item_name, '')))) = 'BOTTLE WASTE';
+                    """
+                ).fetchall()
+                candidates = [
+                    str(r["model_name"])
+                    for r in rows
+                    if r["model_name"]
+                    and re.search(r"\s", str(r["model_name"]))
+                    and re.sub(r"\s+", "", str(r["model_name"])).lower() in canonical_non_spaced
+                ]
+        except Exception as ex:
+            logger.error("Error scanning ghost models in DB: %s", ex)
+            return {"dry_run": dry_run, "candidates": [], "deleted": []}
+
+        if dry_run or not candidates:
+            return {"dry_run": dry_run, "candidates": candidates, "deleted": []}
+
+        def _do_cleanup(conn: sqlite3.Connection) -> list[str]:
+            removed: list[str] = []
+            for ghost_name in candidates:
+                cur = conn.execute(
+                    """
+                    DELETE FROM bolocbom_rules
+                    WHERE model_name = ?
+                      AND UPPER(TRIM(COALESCE(item_name, ''))) = 'BOTTLE WASTE'
+                      AND (SELECT COUNT(*) FROM bolocbom_rules b2 WHERE b2.model_name = bolocbom_rules.model_name) = 1;
+                    """,
+                    (ghost_name,),
+                )
+                if cur.rowcount > 0:
+                    removed.append(ghost_name)
+            return removed
+
+        ok, deleted, _ = self._execute_dual_write(
+            _do_cleanup,
+            operation_name=f"dọn {len(candidates)} model rác có dấu cách",
+        )
+        return {
+            "dry_run": False,
+            "candidates": candidates,
+            "deleted": deleted if ok and isinstance(deleted, list) else [],
+        }
 
     # ------------------------------------------------------------------
     # Visual BOM Tree Snapshot Persistence (gzipped JSON BLOB per model)
@@ -756,7 +832,7 @@ class BOMFilterManager:
 
     def save_tree_snapshot(self, model_name: str, tree: BOMTree, source_filename: str = "") -> bool:
         """Persist compressed BOM tree snapshot for a machine model via dual-write."""
-        clean_model = (model_name or "").strip()
+        clean_model = re.sub(r"\s+", "", (model_name or "").strip())
         if not clean_model or not tree.roots:
             return False
 
@@ -958,7 +1034,7 @@ class BOMFilterManager:
                 if not row or len(row) < 2:
                     continue
 
-                model = str(row[0] or "").strip()
+                model = re.sub(r"\s+", "", str(row[0] or "").strip())
                 item_name = str(row[1] or "").strip() if row[1] is not None else None
                 match_mode = str(row[2] or "Full_name").strip() if len(row) > 2 and row[2] else "Full_name"
                 part_code = str(row[3] or "").strip() if len(row) > 3 and row[3] else None
