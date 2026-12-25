@@ -1,15 +1,16 @@
-# Hướng dẫn sử dụng SSBOM Manager (v1.2.6)
+# Hướng dẫn sử dụng SSBOM Manager (v1.3.0)
 
-Tài liệu này mô tả toàn bộ chức năng của phần mềm **SSBOM Manager v1.2.6** qua một quy trình chạy thử đầy đủ trong môi trường cô lập (sandbox) bằng dữ liệu BOM sản xuất thực tế dòng máy **Leo** giai đoạn **DMT** (`T10C213NL1` – *LeoPRT* và `T10C2D3NL1` – *LeoMFP*), tuyệt đối không làm thay đổi dữ liệu gốc trên máy chủ LAN.
+Tài liệu này mô tả toàn bộ chức năng của phần mềm **SSBOM Manager v1.3.0** qua một quy trình chạy thử đầy đủ trong môi trường cô lập (sandbox) bằng dữ liệu BOM sản xuất thực tế dòng máy **Leo** giai đoạn **DMT** (`T10C213NL1` – *LeoPRT* và `T10C2D3NL1` – *LeoMFP*), tuyệt đối không làm thay đổi dữ liệu gốc trên máy chủ LAN.
 
 Tài liệu hỗ trợ 3 ngôn ngữ (**Tiếng Việt / 日本語 / 中文**). Trong phiên bản HTML, bạn có thể dùng nút chuyển ngôn ngữ ở đầu trang và **menu mục lục bên trái** để nhảy nhanh tới từng mục. Menu **Trợ giúp → Hướng dẫn sử dụng (F1)** trên phần mềm cũng tự động mở đúng phiên bản ngôn ngữ bạn đang sử dụng.
 
-## Điểm mới trong phiên bản v1.2.6 (và v1.2.5 / v1.2.4 / v1.2.3)
+## Điểm mới trong phiên bản v1.3.0 (và v1.2.9 / v1.2.8 / v1.2.7 / v1.2.6)
 
 ### Bảng tra cứu nhanh: "Khi nào dùng tính năng nào?"
 
 | Khi bạn cần... | Mở ở đâu / Phím tắt | Xem chi tiết |
 |---|---|---|
+| **Tổng hợp BOM chỉ định (1 máy, vài máy, hoặc dán danh sách từ Excel) hay Tổng hợp 1 lần Toàn Bộ (22–50+ BOM không treo UI)** | Bước 3 (**`🎯 Tổng hợp máy chỉ định / đã OK`**) & Bước 4 (**`📋 Chọn chỉ định...`**, **`🎯 Tổng hợp BOM chỉ định`**, **`⚡ Tổng hợp Toàn Bộ`**, **`⏹ Dừng sau máy hiện tại`**) | [Mục 4.13](#413-theo-dõi-và-tổng-hợp-tab-3) · [Mục 4.14](#414-bước-4-bảng-kanban-trạng-thái-tìm-kiếm-nhanh-tạo-file-bom-tổng-đơn-lẻ-hàng-loạt-tab-4) |
 | **Xem nhanh sai khác SL `CTTT / R3 / PLM`, biết ai nhập thừa/thiếu và nhập & lưu giải thích Cột K ngay** | Thanh công cụ (`🔍 Xem Nhanh Sai Khác CTTT_Total`, **`Ctrl+Shift+V`**), Bước 4, thẻ Kanban, hoặc màn hình Thành viên | [Mục 4.14c](#414c-xem-nhanh-sai-khác-sl-cttt-r3-plm-truy-vết-thành-viên-sửalưu-cột-k-ctrlshiftv) |
 | **Xem & sửa quy tắc lọc `BolocBom` trực tiếp trên Cây BOM mẫu dùng chung LAN** | Thanh công cụ (**`Ctrl+B`**) / Bước 2 → chọn model có huy hiệu `🌳` → **`🌳 Xem / Sửa Trên Cây BOM...`** | [Mục 4.9](#49-cấu-hình-bộ-lọc-bom-plm-bolocbom) · [Mục 4.10](#410-xem-và-sửa-bộ-lọc-trực-quan-trực-tiếp-trên-cây-bom) |
 | **Nhập file Design Rev List (DMT/PMT), so sánh với `RevLev` của SAP R3 và nạp sheet `Rev_List`** | Thanh công cụ (`✅ Nhập & So Sánh Rev List`, **`Ctrl+Shift+R`**), Bước 4, hoặc màn hình Thành viên | [Mục 4.14d](#414d-nhập-so-sánh-design-rev-list-dmtpmt-với-r3-revlev-nạp-sheet-rev_list-ctrlshiftr) |
@@ -20,7 +21,13 @@ Tài liệu hỗ trợ 3 ngôn ngữ (**Tiếng Việt / 日本語 / 中文**). 
 | **Tải BOM TC24 có cụm Second Source `3V...` (dòng `Iris*`) hoặc tải từ SAP R3** | Thanh công cụ (`Tải BOM (PLM/SAP)`, **`Ctrl+D`**) hoặc Bước 2 | [Mục 4.7](#47-tải-bom-tự-động-từ-plm-teamcenter-và-sap-r3) |
 | **Cấu hình tài khoản TC24, SAP R3 (Plant VN/CN), thư mục LAN, Giao diện & Email** | Menu **`Hệ thống → Cấu hình hệ thống`** (**`Ctrl+,`**) | [Mục 3.2](#32-cấu-hình-hệ-thống) |
 
-- **Sửa 3 Lỗi Excel COM / Phân Tích BOM & Đồng Bộ HDSD Leo DMT (v1.2.6 - Mới):**
+- **Động Cơ Quét Nền Chống Treo UI Cho Dự Án Lớn (22–50+ BOM trên NAS) & Tổng Hợp BOM Linh Hoạt Chỉ Định / Toàn Bộ (v1.3.0 - Mới):**
+  - **Loại bỏ hoàn toàn lỗi treo `(Not Responding)` trên NAS SMB:** Đọc nhanh ô `CTTT!Q2` và dòng tiêu đề `PLM` trực tiếp qua XML ZIP (không mở `openpyxl` trên luồng giao diện), quét thư mục song song 6 luồng an toàn đa luồng (`MachineDirIndex` khóa `RLock`), chuyển đổi giữa Bước 1 ↔ 2 ↔ 3 ↔ 4 tức thì (`< 150 ms` trên dự án thật 22 BOM NAS), toàn bộ hộp thoại *Mở Dự Án Đang Làm Dở*, Kanban Bước 4 và tổng hợp Bước 3 đều chạy nền kèm thanh tiến độ mượt mà.
+  - **Giữ song song 2 chế độ tổng hợp BOM ở Bước 4:** Tách rõ 2 nút **`🎯 Tổng hợp BOM chỉ định`** (chạy đúng các mã đã tích chọn hoặc đúng 1 mã máy đang xem nếu chưa tích ô nào) và **`⚡ Tổng hợp Toàn Bộ (N máy)`** (1 chạm chạy trọn bộ dự án bằng phiên Excel COM dùng chung). Bổ sung hộp thoại **`📋 Chọn chỉ định...`** (tìm kiếm, lọc nhanh *Chưa có BOM* / *Đủ PLM+R3* và **dán danh sách mã máy từ Excel**), nút **`⚡ Tạo`** 1 chạm trên từng thẻ Kanban, cập nhật di chuyển thẻ Kanban + KPI trực tiếp theo từng máy và nút **`⏹ Dừng sau máy hiện tại`** an toàn.
+  - **Chốt CTTT linh hoạt theo từng máy ở Bước 3:** Hiển thị tiến độ theo từng máy (`X/N máy đã đủ 100% OK`) và nút **`🎯 Tổng hợp máy chỉ định / đã OK`** cho phép đẩy ngay các máy đã sẵn sàng (hoặc máy có xác nhận từ trưởng nhóm kèm thống kê số dòng dữ liệu thực tế của phụ trách chưa ghi `Q2 = OK`) sang Bước 4 mà không bị khóa bởi các máy khác.
+  - **Cập nhật từ điển mã máy & độ ổn định (`v1.2.7 – v1.3.0`):** Bổ sung đủ mã `0C47`, `0C4G`, `0C4J` cho `VIRGO2`; cải tiến nhận diện Unit/Kit 3 ký tự (`TV/3V/31/T1` cho *FK Spica* / *LeoMFP*), chống lọc nhầm model, cứng hóa SAP R3 reconnect và bảo vệ ghi đè an toàn khi tệp đang mở trong Excel.
+
+- **Sửa 3 Lỗi Excel COM / Phân Tích BOM & Đồng Bộ HDSD Leo DMT (v1.2.6):**
   - **Sheet `Rev_List` qua Excel COM:** Khắc phục lỗi gọi `CalculateFullRebuild()`, sửa điều kiện `ConditionalFormatting` và bỏ định dạng chuỗi `@` trên 2 cột công thức `I/J` để Excel tự tính giá trị `OK / NG / Thiếu R3 / Trống Rev TK`.
   - **Lọc Bất Đồng Bộ sheet `PLM`:** Sửa tiêu chí `AutoFilter` cột 14 thành `=#N/A` giúp giữ đúng toàn bộ linh kiện thiếu CTTT khi lọc qua Excel COM.
   - **Xem Nhanh `CTTT_Total`:** Giữ nguyên giá trị thô cột `C` (`Item Id`) khi đọc sheet `PLM`, tránh bị cột công thức `PART CODE` chưa cache ghi đè, đồng thời làm mới trọn bộ Sổ tay HDSD 3 ngôn ngữ (`F1`) theo dữ liệu Leo DMT.
@@ -126,10 +133,10 @@ Tài liệu hỗ trợ 3 ngôn ngữ (**Tiếng Việt / 日本語 / 中文**). 
 Chạy file cài đặt tại:
 
 ```
-\\fstvn01.kdtvn.local\Data\00_KDTVN Common(KDTVN共通)\⑤Production Engineering(製造技術)\Hang muc can luu\Vinh\Pm_sosanhBOM\SSBOM_Manager_Setup_1.2.6.exe
+\\fstvn01.kdtvn.local\Data\00_KDTVN Common(KDTVN共通)\⑤Production Engineering(製造技術)\Hang muc can luu\Vinh\Pm_sosanhBOM\SSBOM_Manager_Setup_1.3.0.exe
 ```
 
-Cài xong, mở phần mềm. Số phiên bản hiển thị ở góc dưới bên phải (**`v1.2.6`**).
+Cài xong, mở phần mềm. Số phiên bản hiển thị ở góc dưới bên phải (**`v1.3.0`**).
 
 ### 1.2 Cập nhật phiên bản mới qua mạng LAN
 
@@ -161,7 +168,7 @@ Lưu ý bảo mật và phạm vi ví dụ:
 
 ## 3. Giao diện chung
 
-Cửa sổ chính gồm thanh menu phía trên, thanh công cụ nhanh và 2 không gian làm việc chính: **"Trưởng Nhóm"** và **"Thành Viên Công Đoạn"**, cùng thanh trạng thái ở đáy hiển thị nút **`📋 Nhật ký (Ctrl+L)`** bật/tắt cửa sổ Nhật ký hoạt động trực tiếp (`Log Dock`), trạng thái kết nối **TC24**, **SAP R3** và phiên bản **`v1.2.6`**.
+Cửa sổ chính gồm thanh menu phía trên, thanh công cụ nhanh và 2 không gian làm việc chính: **"Trưởng Nhóm"** và **"Thành Viên Công Đoạn"**, cùng thanh trạng thái ở đáy hiển thị nút **`📋 Nhật ký (Ctrl+L)`** bật/tắt cửa sổ Nhật ký hoạt động trực tiếp (`Log Dock`), trạng thái kết nối **TC24**, **SAP R3** và phiên bản **`v1.3.0`**.
 
 - **Menu Trợ giúp (`Trợ giúp`):** Gồm **`Hướng dẫn sử dụng (F1)`** (mở file HTML tương tác đúng ngôn ngữ hiện hành), **`Kiểm tra cập nhật...`**, **`Mở thư mục nhật ký lỗi (Crash Logs)...`** (mở nhanh thư mục chứa log sự cố), **`Gửi nhật ký chẩn đoán lỗi về Server (00_KDTVN Common)`** (gửi log lên mạng LAN chỉ với 1 lần bấm), và **`Về chương trình...`**.
 - **Các nút trên thanh công cụ:** `Tải BOM (PLM/SAP)`, `Quản lý Bộ lọc BOM PLM`, `Áp dụng bộ lọc cho file có sẵn`, `Cập nhật BOM mới (PLM & R3)`, `🔍 Xem Nhanh Sai Khác CTTT_Total`, `✅ Nhập & So Sánh Rev List (DMT/PMT vs R3)`, `Quản lý Trưởng nhóm`, `Nhập liệu Thành viên`, `Giao diện [Ctrl+T]` và ô chuyển ngôn ngữ nhanh (`Tiếng Việt` / `日本語` / `中文`).
@@ -390,8 +397,8 @@ Mỗi kỹ sư PE mở không gian **"Thành Viên Công Đoạn"** trên máy c
 
 Quay lại màn hình Trưởng Nhóm, tab **`3. Theo dõi tổng hợp file của phụ trách`**:
 
-- Hỗ trợ lọc theo mã máy (`Lọc mã máy`), **`Quét trạng thái ngay`**, **`Đồng bộ DS Phụ trách`** (bổ sung gói mới hoặc dọn file kỹ sư bỏ phân công sang `phutrach/old_removed/`) và checkbox **`Tự động quét mỗi 15 giây`**.
-- Khi cả 19/19 file phân công (`9` file `T10C213NL1` + `10` file `T10C2D3NL1`) đạt `Q2 = OK`, thanh trạng thái báo **`✓ Hoàn tất 100% (19/19 file đạt OK). Sẵn sàng tổng hợp dữ liệu.`** và nút **`TỔNG HỢP DỮ LIỆU THÀNH VIÊN`** sáng lên.
+- Hỗ trợ lọc theo mã máy (`Lọc mã máy`), **`Quét trạng thái ngay`** (chạy nền 6 luồng không treo giao diện khi có 22–50+ BOM), **`Đồng bộ DS Phụ trách`** (bổ sung gói mới hoặc dọn file kỹ sư bỏ phân công sang `phutrach/old_removed/`) và checkbox **`Tự động quét mỗi 15 giây`**.
+- **Tổng hợp toàn bộ hoặc chỉ định theo từng máy (v1.3.0):** Khi toàn bộ file phân công (ví dụ 19/19 file của dự án Leo DMT) đạt `Q2 = OK`, nút **`TỔNG HỢP DỮ LIỆU THÀNH VIÊN`** sáng lên để tổng hợp 1 lần toàn bộ. Trường hợp dự án nhiều máy mới chỉ có một phần số máy đạt 100% OK, thanh tóm tắt báo rõ **`X/N máy đã đủ 100% OK`** và bạn có thể bấm **`🎯 Tổng hợp máy chỉ định / đã OK`** để chọn đúng các máy sẵn sàng (hoặc xác nhận chốt máy dù có phụ trách quên gõ `OK` ở `Q2` — hệ thống hiện rõ số dòng dữ liệu thực tế của từng phụ trách) và chuyển thẳng sang Bước 4 với các máy đó được tích chọn sẵn.
 - Bấm tổng hợp: phần mềm gom tổng cộng **`1.662` dòng linh kiện thực tế** (`724` dòng cho `T10C213NL1` gồm *Chinh 88, Hung 62, Khai 0, KhiemA 11, Nghia 45, Nguyet 182, Phan 15, Thuan 129, VietA 192*; và `938` dòng cho `T10C2D3NL1` bổ sung thêm *Minh_mecha2.1 118 dòng*).
 
 ![Bước 3: Hoàn tất 19/19 file OK sẵn sàng tổng hợp](images/e11_step3_all_ok.png)
@@ -400,10 +407,13 @@ Quay lại màn hình Trưởng Nhóm, tab **`3. Theo dõi tổng hợp file c�
 
 Tại mục **`4.1 Khởi Tạo File So Sánh BOM Tổng (form_ssbom.xlsm) & Pivot Tables`**:
 
-- **Bảng Kanban 2 cột:** Tự động liệt kê toàn bộ mã máy của dự án thành 2 cột: **`⏳ Chưa có BOM Tổng`** (bên trái) và **`✅ Đã có BOM Tổng`** (bên phải). Mỗi thẻ hiển thị sẵn dung lượng, thời gian cập nhật, số phụ trách và 3 nút 1 chạm: **`📊 Mở BOM`**, **`🔍 Xem Nhanh`**, **`📂 Thư mục`**.
+- **Bảng Kanban 2 cột (quét nền không treo UI):** Tự động liệt kê toàn bộ mã máy của dự án thành 2 cột: **`⏳ Chưa có BOM Tổng`** (bên trái) và **`✅ Đã có BOM Tổng`** (bên phải). Mỗi thẻ hiển thị sẵn dung lượng, thời gian cập nhật, số phụ trách và các nút 1 chạm: **`⚡ Tạo`** (trên thẻ chưa có BOM), **`📊 Mở BOM`**, **`🔍 Xem Nhanh`**, **`📂 Thư mục`**.
+- **Chọn nhanh đa mã máy (`📋 Chọn chỉ định...` - v1.3.0):** Mở hộp thoại bảng chọn nhanh hỗ trợ tìm kiếm tức thời, lọc trạng thái (`Chọn tất cả` / `Bỏ chọn` / `Chọn chưa có BOM` / `Chỉ chọn đủ PLM+R3`) và **dán trực tiếp danh sách mã máy từ Excel / Clipboard** để tích chọn đúng nhóm máy cần làm gấp.
 - **Tìm kiếm & Chế độ Form:** Ô **`🔍 Tìm nhanh mã BOM / Model...`**, combobox `Mã máy đang xử lý` hỗ trợ gõ tìm kiếm thông minh, lựa chọn **`Form chuẩn PE (form_ssbom.xlsm)`** (mặc định — 11 cột `A..K`, bảo toàn 100% VBA macro và PivotTable; có nút **`📁 Đổi mẫu...`**) hoặc **`Form hiện đại (Python)`**.
-- **Tạo đơn lẻ hoặc hàng loạt:** Sau khi tạo xong cho `T10C2D3NL1` (khi đó Kanban hiển thị 1 máy chờ + 1 máy xong như ảnh dưới), chọn `T10C213NL1` và bấm **`Tạo File BOM Tổng & Refresh Pivot Tables`** (hoặc dùng **`⚡ Chọn chưa có BOM` → `⚡ Tạo BOM Tổng Hàng Loạt`**):
-  - Kết quả sinh **`BOM_T10C213NL1.xlsm`** (**`1.442.242 byte`** / `1.408 KB`, **`7` sheet**, **`3` PivotTable**, giữ nguyên `vbaProject.bin`) và **`BOM_T10C2D3NL1.xlsm`** (**`1.490.375 byte`**). Các file thô tự động được sắp xếp gọn vào `capnhat\old\` và `phutrach\`.
+- **Hai chế độ Tổng hợp song song (Chỉ định / Toàn bộ) & Dừng an toàn (v1.3.0):**
+  - **`🎯 Tổng hợp BOM chỉ định (K máy)`** *(hoặc **`(<Mã máy đang chọn>)`** khi chưa tích checkbox nào)*: Chỉ tổng hợp đúng các mã máy đã chỉ định, không ảnh hưởng tới các máy khác.
+  - **`⚡ Tổng hợp Toàn Bộ (N máy)`**: 1 chạm tổng hợp toàn bộ mã máy đang hoạt động trong dự án bằng phiên Excel COM dùng chung (tự hỏi *Ghi đè toàn bộ* hoặc *Chỉ tạo máy còn thiếu* nếu đã có sẵn BOM). Khi đang chạy hàng loạt, từng thẻ máy hoàn tất sẽ tự chuyển trực tiếp sang cột **`✅ Đã có BOM Tổng`**, cập nhật KPI tức thời và có nút **`⏹ Dừng sau máy hiện tại`** để dừng an toàn giữa chừng.
+  - Ví dụ thực tế Leo DMT sinh **`BOM_T10C213NL1.xlsm`** (**`1.442.242 byte`** / `1.408 KB`, **`7` sheet**, **`3` PivotTable**, giữ nguyên `vbaProject.bin`) và **`BOM_T10C2D3NL1.xlsm`** (**`1.490.375 byte`**). Các file thô tự động được sắp xếp gọn vào `capnhat\old\` và `phutrach\`.
 
 ![Bước 4: Bảng Kanban khi 1 máy đã tạo và 1 máy chờ tạo BOM Tổng](images/e13_step4_before.png)
 

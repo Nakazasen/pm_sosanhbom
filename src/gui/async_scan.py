@@ -7,15 +7,66 @@ so stale results from superseded keystrokes/refreshes are discarded cleanly.
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import logging
 import os
 import threading
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Sequence, TypeVar
 
 from PyQt6.QtCore import QCoreApplication, QObject, QRunnable, Qt, QThreadPool, pyqtSignal
 
 logger = logging.getLogger(__name__)
+
+_T = TypeVar("_T")
+_R = TypeVar("_R")
+
+
+def run_bounded_parallel(
+    items: Sequence[_T],
+    worker_fn: Callable[[_T], _R],
+    *,
+    max_workers: int = 6,
+    cancel_check: Callable[[], bool] | None = None,
+) -> list[_R]:
+    """Execute ``worker_fn`` over ``items`` with bounded concurrency while preserving order.
+
+    Designed for high-latency corporate SMB directory & workbook scans where sequential
+    I/O across 20–50+ machines stalls for 60–90s. Honors ``cancel_check`` before starting
+    each unit of work so superseded background scans exit promptly.
+    """
+    seq = list(items)
+    if not seq:
+        return []
+    if cancel_check is not None and cancel_check():
+        return []
+
+    eff_workers = max(1, min(int(max_workers or 1), len(seq)))
+    if eff_workers == 1:
+        out: list[_R] = []
+        for item in seq:
+            if cancel_check is not None and cancel_check():
+                break
+            out.append(worker_fn(item))
+        return out
+
+    def _guarded(item: _T) -> tuple[bool, _R | None]:
+        if cancel_check is not None and cancel_check():
+            return False, None
+        return True, worker_fn(item)
+
+    results: list[_R] = []
+    with ThreadPoolExecutor(max_workers=eff_workers, thread_name_prefix="ssbom-scan") as pool:
+        futures = [pool.submit(_guarded, item) for item in seq]
+        for fut in futures:
+            if cancel_check is not None and cancel_check():
+                for rem in futures:
+                    rem.cancel()
+                break
+            ok, val = fut.result()
+            if ok:
+                results.append(val)  # type: ignore[arg-type]
+    return results
 
 
 def should_run_async(explicit: bool | None = None) -> bool:
@@ -162,6 +213,15 @@ class GenerationalScanController(QObject):
         on_error: Callable[[str], None] | None = None,
     ) -> int:
         """Submit ``fn`` to ``QThreadPool.globalInstance()`` with a fresh generation id."""
+        return self.submit_cancellable(lambda _is_cancelled: fn(), on_result=on_result, on_error=on_error)
+
+    def submit_cancellable(
+        self,
+        fn_with_cancel: Callable[[Callable[[], bool]], Any],
+        on_result: Callable[[Any], None],
+        on_error: Callable[[str], None] | None = None,
+    ) -> int:
+        """Submit ``fn_with_cancel(is_cancelled)`` to ``QThreadPool`` with cooperative cancellation."""
         with self._lock:
             if self._disposed:
                 return self._generation
@@ -171,7 +231,12 @@ class GenerationalScanController(QObject):
             self._callbacks.clear()
             self._callbacks[gen_id] = (on_result, on_error)
 
-        runnable = _ScanRunnable(gen_id=gen_id, fn=fn, controller=self)
+        cancel_check = lambda g=gen_id: self.is_stale(g)
+        runnable = _ScanRunnable(
+            gen_id=gen_id,
+            fn=lambda f=fn_with_cancel, cc=cancel_check: f(cc),
+            controller=self,
+        )
         QThreadPool.globalInstance().start(runnable)
         return gen_id
 
