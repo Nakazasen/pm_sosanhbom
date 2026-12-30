@@ -271,7 +271,7 @@ class OutlookMailer:
 
             <p style="margin-top: 25px; font-size: 13px;">
                 Trân trọng,<br/>
-                <strong>Bộ phận Kỹ thuật Sản xuất 3 (PE-3 / Cơ khí)</strong><br/>
+                <strong>Bộ phận Kỹ thuật chế tạo 3 (PE-3 / Cơ khí)</strong><br/>
                 Kyocera Document Solutions Vietnam Co., Ltd.
             </p>
         </div>

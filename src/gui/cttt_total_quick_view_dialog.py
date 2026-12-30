@@ -66,20 +66,20 @@ from src.ui.i18n import get_i18n, sanitize_error_for_user, t
 
 logger = logging.getLogger(__name__)
 
-_REPORT_CACHE: dict[tuple[str, float, int, str], CtttTotalAnalysisReport] = {}
+from collections import OrderedDict
+
+_REPORT_CACHE_MAX_SIZE = 8
+_REPORT_CACHE: OrderedDict[tuple[str, float, int, str], CtttTotalAnalysisReport] = OrderedDict()
 
 
-class _NumericTableItem(QTableWidgetItem):
-    """QTableWidgetItem that sorts numerically using a stored float sort key."""
+def _report_cache_put(key: tuple[str, float, int, str], report: CtttTotalAnalysisReport) -> None:
+    _REPORT_CACHE[key] = report
+    _REPORT_CACHE.move_to_end(key)
+    while len(_REPORT_CACHE) > _REPORT_CACHE_MAX_SIZE:
+        _REPORT_CACHE.popitem(last=False)
 
-    def __init__(self, display_text: str, sort_value: float | None = None) -> None:
-        super().__init__(display_text)
-        self._sort_value = sort_value if sort_value is not None else float("-inf")
 
-    def __lt__(self, other: QTableWidgetItem) -> bool:
-        if isinstance(other, _NumericTableItem):
-            return self._sort_value < other._sort_value
-        return super().__lt__(other)
+from src.gui.styles.widgets import NumericTableItem as _NumericTableItem
 
 
 def _fmt_num(val: float | None) -> str:
@@ -258,34 +258,37 @@ class CtttTotalQuickViewDialog(QDialog):
     def reject(self) -> None:
         self.close()
 
+    def _cleanup_resources(self) -> None:
+        from src.gui.async_scan import detach_running_qthread
+
+        self._load_generation = getattr(self, "_load_generation", 0) + 1
+        for attr, wait_ms, sig_names in (
+            ("_worker", 800, ("finished_ok", "failed")),
+            ("_save_worker", 2500, ("finished_ok", "failed")),
+        ):
+            wk = getattr(self, attr, None)
+            if wk is not None:
+                setattr(self, attr, None)
+                sigs = [getattr(wk, s) for s in sig_names if hasattr(wk, s)]
+                detach_running_qthread(wk, wait_ms=wait_ms, signals=sigs)
+        try:
+            get_theme_manager().theme_changed.disconnect(self._on_theme_changed)
+        except Exception:
+            pass
+        try:
+            get_i18n().unsubscribe(self.retranslate_ui)
+        except Exception:
+            pass
+
     def closeEvent(self, event: Any) -> None:
         if not self._confirm_discard_pending_edits():
             event.ignore()
             return
-        if self._worker is not None and self._worker.isRunning():
-            self._worker.quit()
-            self._worker.wait(1000)
-        if self._save_worker is not None and self._save_worker.isRunning():
-            self._save_worker.wait(3000)
-        try:
-            get_theme_manager().theme_changed.disconnect(self._on_theme_changed)
-        except Exception:
-            pass
-        try:
-            get_i18n().unsubscribe(self.retranslate_ui)
-        except Exception:
-            pass
+        self._cleanup_resources()
         super().closeEvent(event)
 
     def done(self, result: int) -> None:
-        try:
-            get_theme_manager().theme_changed.disconnect(self._on_theme_changed)
-        except Exception:
-            pass
-        try:
-            get_i18n().unsubscribe(self.retranslate_ui)
-        except Exception:
-            pass
+        self._cleanup_resources()
         super().done(result)
 
     def _init_ui(self) -> None:
@@ -994,41 +997,59 @@ class CtttTotalQuickViewDialog(QDialog):
         self.lbl_file_info.setToolTip(str(path))
 
         cache_key = (str(path.resolve()), stat.st_mtime, stat.st_size, ref_mode)
+        self._load_generation = getattr(self, "_load_generation", 0) + 1
+        load_gen = self._load_generation
         if not force_reload and cache_key in _REPORT_CACHE:
+            _REPORT_CACHE.move_to_end(cache_key)
             self._on_report_loaded(_REPORT_CACHE[cache_key])
             return
 
         if "PYTEST_CURRENT_TEST" in os.environ:
             try:
                 report = analyze_bom_cttt_total(path, reference_mode=ref_mode)
-                _REPORT_CACHE[cache_key] = report
+                _report_cache_put(cache_key, report)
                 self._on_report_loaded(report)
             except Exception as exc:
                 self._on_report_failed(sanitize_error_for_user(exc))
             return
 
-        if self._worker is not None and self._worker.isRunning():
-            self._worker.quit()
-            self._worker.wait(500)
+        if self._worker is not None:
+            from src.gui.async_scan import detach_running_qthread
+
+            prev_wk = self._worker
+            self._worker = None
+            detach_running_qthread(prev_wk, wait_ms=100, signals=(prev_wk.finished_ok, prev_wk.failed))
 
         self._is_loading_report = True
         self.lbl_status_bar.setText(t("cttt_quick_view.status_loading", name=path.name))
         self.btn_reload.setEnabled(False)
         self.btn_browse_bom.setEnabled(False)
         self._update_col_k_save_controls(update_status=False)
-        self._worker = CtttTotalLoadWorker(path, reference_mode=ref_mode, parent=self)
-        self._worker.finished_ok.connect(lambda rep, k=cache_key: self._handle_worker_success(rep, k))
-        self._worker.failed.connect(self._on_report_failed)
-        self._worker.start()
+        wk = CtttTotalLoadWorker(path, reference_mode=ref_mode, parent=self)
+        self._worker = wk
+        wk.finished_ok.connect(lambda rep, k=cache_key, g=load_gen: self._handle_worker_success(rep, k, g))
+        wk.failed.connect(lambda err, g=load_gen: self._on_report_failed(err, g))
+        wk.finished.connect(lambda w=wk: setattr(self, "_worker", None) if getattr(self, "_worker", None) is w else None)
+        wk.finished.connect(wk.deleteLater)
+        wk.start()
 
-    def _handle_worker_success(self, report: CtttTotalAnalysisReport, cache_key: tuple[str, float, int, str]) -> None:
-        _REPORT_CACHE[cache_key] = report
+    def _handle_worker_success(
+        self,
+        report: CtttTotalAnalysisReport,
+        cache_key: tuple[str, float, int, str],
+        load_gen: int | None = None,
+    ) -> None:
+        _report_cache_put(cache_key, report)
+        if load_gen is not None and load_gen != getattr(self, "_load_generation", load_gen):
+            return
         self._is_loading_report = False
         self.btn_reload.setEnabled(True)
         self.btn_browse_bom.setEnabled(True)
         self._on_report_loaded(report)
 
-    def _on_report_failed(self, err_msg: str) -> None:
+    def _on_report_failed(self, err_msg: str, load_gen: int | None = None) -> None:
+        if load_gen is not None and load_gen != getattr(self, "_load_generation", load_gen):
+            return
         self._is_loading_report = False
         self.btn_reload.setEnabled(True)
         self.btn_browse_bom.setEnabled(True)
@@ -1409,15 +1430,28 @@ class CtttTotalQuickViewDialog(QDialog):
                 self._handle_save_col_k_failed(sanitize_error_for_user(exc))
             return
 
-        if self._save_worker is not None and self._save_worker.isRunning():
+        from src.gui.async_scan import is_qthread_running
+
+        if is_qthread_running(self._save_worker):
             self._save_worker.wait(2000)
 
-        self._save_worker = CtttColKSaveWorker(self.bom_path, updates, parent=self)
-        self._save_worker.finished_ok.connect(
+        worker = CtttColKSaveWorker(self.bom_path, updates, parent=self)
+        self._save_worker = worker
+        worker.finished_ok.connect(
             lambda res, sub=updates: self._handle_save_col_k_done(res, sub)
         )
-        self._save_worker.failed.connect(self._handle_save_col_k_failed)
-        self._save_worker.start()
+        worker.failed.connect(self._handle_save_col_k_failed)
+
+        def _cleanup_save_worker(w: QThread = worker) -> None:
+            if self._save_worker is w:
+                self._save_worker = None
+            try:
+                w.deleteLater()
+            except RuntimeError:
+                pass
+
+        worker.finished.connect(_cleanup_save_worker)
+        worker.start()
 
     def _handle_save_col_k_failed(self, err_msg: str) -> None:
         self._set_busy_controls_during_save(False)
@@ -1465,7 +1499,7 @@ class CtttTotalQuickViewDialog(QDialog):
                 self.report.file_size = stat.st_size
                 mtime_str = datetime.datetime.fromtimestamp(stat.st_mtime).strftime("%d/%m/%Y %H:%M")
                 self.lbl_file_info.setText(f"📁 {self.bom_path.name}  ({mtime_str})")
-                _REPORT_CACHE[(resolved_str, stat.st_mtime, stat.st_size, self.report.reference_mode)] = self.report
+                _report_cache_put((resolved_str, stat.st_mtime, stat.st_size, self.report.reference_mode), self.report)
 
             self._apply_part_filters()
             self._render_member_table()
@@ -1603,6 +1637,7 @@ class CtttTotalQuickViewDialog(QDialog):
                 self._set_readonly_item(self.parts_table, r_idx, 10, QTableWidgetItem(all_mem_txt))
                 self.parts_table.setItem(r_idx, 11, self._make_col_k_item(row_obj, is_dark))
 
+            self.parts_table.horizontalHeader().setSortIndicator(-1, Qt.SortOrder.AscendingOrder)
             self.parts_table.setSortingEnabled(True)
             auto_fit_table_columns(self.parts_table)
 
@@ -1708,6 +1743,7 @@ class CtttTotalQuickViewDialog(QDialog):
                     item.setForeground(fg)
                 self.member_table.setItem(r_idx, col_i, item)
 
+        self.member_table.horizontalHeader().setSortIndicator(-1, Qt.SortOrder.AscendingOrder)
         self.member_table.setSortingEnabled(True)
         auto_fit_table_columns(self.member_table)
         if self.member_table.rowCount() > 0:

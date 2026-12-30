@@ -20,11 +20,13 @@ import random
 import re
 import shutil
 import sqlite3
+import threading
 import time
 from typing import Any
 
 import openpyxl
 
+from src.core.dual_write_sqlite import DualWriteSqliteMixin
 from src.core.path_utils import (
     get_app_base_dir,
     is_unc_path,
@@ -88,7 +90,7 @@ class MemberRecord:
         return asdict(self)
 
 
-class MemberDatabaseManager:
+class MemberDatabaseManager(DualWriteSqliteMixin):
     """Manages member data operations with automatic LAN UNC sync and local caching."""
 
     def __init__(
@@ -153,78 +155,9 @@ class MemberDatabaseManager:
         self.local_cache_dir.mkdir(parents=True, exist_ok=True)
         self.local_cache_path = self.local_cache_dir / "ssbom_master_cache.db"
 
+        self._init_dual_write_state()
         # Initialize schema and seed default data
         self.initialize_database()
-
-    def is_remote_available(self) -> bool:
-        """Check if remote UNC share or directory is accessible with caching."""
-        now = time.time()
-        if self._remote_check_cache is not None and (now - self._remote_check_time < 15.0):
-            return self._remote_check_cache
-
-        is_avail = False
-        try:
-            parent_dir = self.remote_db_path.parent
-            if is_unc_path(parent_dir):
-                resolved_parent = resolve_accessible_unc_path(parent_dir, timeout=0.5)
-                if resolved_parent:
-                    if str(resolved_parent).lower() != str(parent_dir).lower():
-                        self.remote_db_path = Path(resolved_parent) / self.remote_db_path.name
-                    is_avail = safe_exists(resolved_parent)
-            elif is_unc_path_accessible(parent_dir, timeout=0.5):
-                is_avail = safe_exists(parent_dir)
-        except Exception:
-            is_avail = False
-
-        self._remote_check_cache = is_avail
-        self._remote_check_time = now
-        return is_avail
-
-    def _ensure_cache_fresh(self, force: bool = False) -> None:
-        """Ensure local cache is up-to-date with remote DB using throttled mtime check."""
-        now = time.time()
-        throttle = 0.0 if (self.is_test_dir and not is_unc_path(self.remote_db_path)) else 5.0
-        if not force and (now - self._last_cache_sync_time < throttle):
-            return
-        self._last_cache_sync_time = now
-
-        if not self.is_remote_available():
-            return
-
-        remote_path = self.remote_db_path
-        if remote_path == self.local_cache_path or not safe_exists(remote_path):
-            return
-
-        try:
-            if not safe_exists(self.local_cache_path):
-                self._safe_backup_db(remote_path, self.local_cache_path)
-                return
-
-            r_mtime = remote_path.stat().st_mtime
-            l_mtime = self.local_cache_path.stat().st_mtime
-            if r_mtime > l_mtime:
-                logger.debug("Remote DB is newer (%.1f > %.1f), syncing cache...", r_mtime, l_mtime)
-                self._safe_backup_db(remote_path, self.local_cache_path)
-        except Exception as exc:
-            logger.debug("Error checking cache freshness: %s", exc)
-
-    def get_active_db_path(self) -> tuple[Path, bool]:
-        """Determine whether to use remote network database or local cache.
-
-        Returns:
-            (active_path, is_remote_connected)
-        """
-        if self.is_remote_available():
-            return self.remote_db_path, True
-        return self.local_cache_path, False
-
-    def get_read_db_path(self, force_refresh: bool = False) -> Path:
-        """Return local cache path for local-first zero-latency read access."""
-        self._ensure_cache_fresh(force=force_refresh)
-        if safe_exists(self.local_cache_path):
-            return self.local_cache_path
-        active_path, _ = self.get_active_db_path()
-        return active_path
 
     def sync_cache_from_remote(self, force: bool = False) -> bool:
         """Explicitly refresh local cache from remote DB if remote is available."""
@@ -265,154 +198,41 @@ class MemberDatabaseManager:
                 return c
         return self.excel_path
 
-    @staticmethod
-    def _safe_backup_db(src_path: Path, dst_path: Path) -> None:
-        """Safely copy live SQLite database using sqlite3 online backup API."""
-        if not safe_exists(src_path):
-            return
-        src_conn = None
-        dst_conn = None
-        try:
-            dst_path.parent.mkdir(parents=True, exist_ok=True)
-            src_conn = sqlite3.connect(str(src_path), timeout=10.0)
-            dst_conn = sqlite3.connect(str(dst_path), timeout=10.0)
-            src_conn.backup(dst_conn)
-        except Exception as exc:
-            logger.debug("Safe SQLite backup skipped: %s", exc)
-        finally:
-            if src_conn is not None:
-                try:
-                    src_conn.close()
-                except Exception:
-                    pass
-            if dst_conn is not None:
-                try:
-                    dst_conn.close()
-                except Exception:
-                    pass
-
-    @contextmanager
-    def _get_connection(self, db_path: Path):
-        """Open an SQLite connection with 30s busy timeout and guaranteed clean closure."""
-        db_path.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(str(db_path), timeout=30.0)
-        conn.row_factory = sqlite3.Row
-        try:
-            conn.execute("PRAGMA busy_timeout = 30000;")
-            yield conn
-        finally:
-            try:
-                conn.close()
-            except Exception:
-                pass
-
-    @contextmanager
-    def _write_transaction(self, db_path: Path):
-        """Open an SQLite write transaction using BEGIN IMMEDIATE to avoid upgrade deadlocks."""
-        db_path.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(str(db_path), timeout=30.0, isolation_level=None)
-        conn.row_factory = sqlite3.Row
-        try:
-            conn.execute("PRAGMA busy_timeout = 30000;")
-            conn.execute("BEGIN IMMEDIATE;")
-            yield conn
-            conn.execute("COMMIT;")
-        except Exception:
-            try:
-                conn.execute("ROLLBACK;")
-            except Exception:
-                pass
-            raise
-        finally:
-            try:
-                conn.close()
-            except Exception:
-                pass
-
-    def _execute_dual_write(self, write_action, operation_name: str = "ghi dữ liệu") -> tuple[bool, Any, bool]:
-        """Execute write_action(conn) on remote (with jitter retry) and immediately on local cache.
-
-        write_action: callable(sqlite3.Connection) -> result (e.g. lastrowid, rowcount, or custom).
-        Returns:
-            (success: bool, result_or_error_msg: Any, used_fallback: bool)
-        """
-        remote_path, is_remote = self.get_active_db_path()
-        used_fallback = False
-        result = None
-
-        # 1. Write to remote if available
-        if is_remote and remote_path != self.local_cache_path:
-            max_retries = 5
-            remote_success = False
-            for attempt in range(max_retries):
-                try:
-                    with self._write_transaction(remote_path) as conn:
-                        result = write_action(conn)
-                    remote_success = True
-                    break
-                except sqlite3.IntegrityError as int_err:
-                    return False, str(int_err), False
-                except LookupError as lk_err:
-                    return False, str(lk_err), False
-                except sqlite3.OperationalError as op_err:
-                    err_str = str(op_err).lower()
-                    if ("locked" in err_str or "busy" in err_str) and attempt < max_retries - 1:
-                        delay = 0.04 * (1.5 ** attempt) + random.uniform(0.01, 0.06)
-                        logger.warning(
-                            "Remote DB locked during %s, retrying in %.3fs (attempt %d/%d)...",
-                            operation_name,
-                            delay,
-                            attempt + 1,
-                            max_retries,
-                        )
-                        time.sleep(delay)
-                        continue
-                    logger.warning("Remote DB write failed after retries: %s; falling back to local cache.", op_err)
-                    used_fallback = True
-                    break
-                except Exception as ex:
-                    logger.warning("Remote write error: %s; falling back to local cache.", ex)
-                    used_fallback = True
-                    break
-
-        # 2. Dual-write directly to local cache
-        try:
-            with self._write_transaction(self.local_cache_path) as conn:
-                local_res = write_action(conn)
-                if result is None:
-                    result = local_res
-        except sqlite3.IntegrityError as int_err:
-            return False, str(int_err), used_fallback
-        except LookupError as lk_err:
-            return False, str(lk_err), used_fallback
-        except Exception as local_err:
-            logger.error("Local cache dual-write error: %s", local_err)
-            if used_fallback and result is None:
-                return False, f"Lỗi ghi dữ liệu cục bộ: {local_err}", used_fallback
-
-        self._last_cache_sync_time = time.time()
-        return True, result, used_fallback
-
     def initialize_database(self) -> None:
         """Create tables if not existing, seed canonical engineers, and sync cache."""
+        # Local-cache-first fast startup: avoid SMB write locks when warm local cache already exists
+        if is_unc_path(self.remote_db_path) and self._local_cache_has_tables(("members",)):
+            try:
+                with self._get_connection(self.local_cache_path) as conn:
+                    cursor = conn.cursor()
+                    cursor.execute("PRAGMA table_info(members);")
+                    existing_cols = [r[1] for r in cursor.fetchall()]
+                    if "machine_names" not in existing_cols:
+                        conn.execute("ALTER TABLE members ADD COLUMN machine_names TEXT DEFAULT '';")
+                        conn.commit()
+            except sqlite3.OperationalError:
+                pass
+            self._last_cache_sync_time = time.time()
+            self._schedule_async_cache_refresh()
+            return
+
         target_path, is_remote = self.get_active_db_path()
 
         try:
             with self._get_connection(target_path) as conn:
-                is_network = str(target_path).startswith(r"\\") or str(target_path).startswith("//")
-                try:
-                    if is_network:
-                        conn.execute("PRAGMA journal_mode = TRUNCATE;")
-                    else:
-                        conn.execute("PRAGMA journal_mode = WAL;")
-                except sqlite3.OperationalError:
-                    pass
-
                 cursor = conn.cursor()
                 cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='members';")
                 table_exists = cursor.fetchone() is not None
 
+                is_network = str(target_path).startswith(r"\\") or str(target_path).startswith("//")
                 if not table_exists:
+                    try:
+                        if is_network:
+                            conn.execute("PRAGMA journal_mode = TRUNCATE;")
+                        else:
+                            conn.execute("PRAGMA journal_mode = WAL;")
+                    except sqlite3.OperationalError as pr_err:
+                        logger.debug("PRAGMA journal_mode skipped: %s", pr_err)
                     conn.execute(
                         """
                         CREATE TABLE IF NOT EXISTS members (
@@ -1275,8 +1095,8 @@ class MemberDatabaseManager:
                 rows = cursor.fetchall()
                 if rows:
                     return [r[0] for r in rows if r[0]]
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Could not fetch departments from DB: %s", exc)
         return ["Cơ 1", "Cơ 2", "Cơ 3"]
 
     def get_roster_by_department(self, active_only: bool = True) -> dict[str, list[str]]:
@@ -1292,6 +1112,7 @@ class MemberDatabaseManager:
         return result
 
 
+_member_db_lock = threading.RLock()
 _member_db_instances: dict[str, MemberDatabaseManager] = {}
 
 
@@ -1300,12 +1121,13 @@ def get_member_database_manager(
     remote_db_path: Path | str | None = None,
     excel_path: Path | str | None = None,
 ) -> MemberDatabaseManager:
-    """Return a cached or new MemberDatabaseManager instance.
+    """Return a cached or new MemberDatabaseManager instance (thread-safe).
 
     Never accepts a UNC path as ``base_dir`` so local SQLite caches stay under ``app_install_dir``.
     """
     eff_base = get_app_base_dir() if (not base_dir or is_unc_path(base_dir)) else Path(base_dir)
     key = f"{eff_base}_{remote_db_path}_{excel_path}"
-    if key not in _member_db_instances:
-        _member_db_instances[key] = MemberDatabaseManager(eff_base, remote_db_path, excel_path)
-    return _member_db_instances[key]
+    with _member_db_lock:
+        if key not in _member_db_instances:
+            _member_db_instances[key] = MemberDatabaseManager(eff_base, remote_db_path, excel_path)
+        return _member_db_instances[key]

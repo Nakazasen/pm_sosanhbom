@@ -18,10 +18,12 @@ import random
 import re
 import shutil
 import sqlite3
+import threading
 import time
-from typing import Any
+from typing import Any, Iterable
 
 from src.core.default_rules import DEFAULT_MODEL_RULES
+from src.core.dual_write_sqlite import DualWriteSqliteMixin
 from src.core.models import BOMNode, BOMTree, ModelRule
 from src.core.path_utils import (
     get_app_base_dir,
@@ -81,7 +83,7 @@ class BOMRuleRecord:
         return asdict(self)
 
 
-class BOMFilterManager:
+class BOMFilterManager(DualWriteSqliteMixin):
     """Manages BOM pruning rules in SQLite with LAN UNC sharing and offline fallback."""
 
     def __init__(
@@ -126,240 +128,37 @@ class BOMFilterManager:
         self.local_cache_dir.mkdir(parents=True, exist_ok=True)
         self.local_cache_path = self.local_cache_dir / "ssbom_master_cache.db"
 
+        self._init_dual_write_state()
         # Initialize schema and seed default data
         self.initialize_database()
 
-    def is_remote_available(self) -> bool:
-        """Check if remote UNC share or directory is accessible with caching."""
-        now = time.time()
-        if self._remote_check_cache is not None and (now - self._remote_check_time < 15.0):
-            return self._remote_check_cache
-
-        is_avail = False
-        try:
-            parent_dir = self.remote_db_path.parent
-            if is_unc_path(parent_dir):
-                resolved_parent = resolve_accessible_unc_path(parent_dir, timeout=0.5)
-                if resolved_parent:
-                    if str(resolved_parent).lower() != str(parent_dir).lower():
-                        self.remote_db_path = Path(resolved_parent) / self.remote_db_path.name
-                    is_avail = safe_exists(resolved_parent)
-            elif is_unc_path_accessible(parent_dir, timeout=0.5):
-                is_avail = safe_exists(parent_dir)
-        except Exception:
-            is_avail = False
-
-        self._remote_check_cache = is_avail
-        self._remote_check_time = now
-        return is_avail
-
-    def _ensure_cache_fresh(self, force: bool = False) -> None:
-        """Ensure local cache is up-to-date with remote DB using throttled mtime check."""
-        now = time.time()
-        throttle = 0.0 if (self.is_test_dir and not is_unc_path(self.remote_db_path)) else 5.0
-        if not force and (now - self._last_cache_sync_time < throttle):
-            return
-        self._last_cache_sync_time = now
-
-        if not self.is_remote_available():
-            return
-
-        remote_path = self.remote_db_path
-        if remote_path == self.local_cache_path or not safe_exists(remote_path):
-            return
-
-        try:
-            if not safe_exists(self.local_cache_path):
-                self._safe_backup_db(remote_path, self.local_cache_path)
-                return
-
-            r_mtime = remote_path.stat().st_mtime
-            l_mtime = self.local_cache_path.stat().st_mtime
-            if r_mtime > l_mtime:
-                logger.debug("Remote BOM DB is newer (%.1f > %.1f), syncing cache...", r_mtime, l_mtime)
-                self._safe_backup_db(remote_path, self.local_cache_path)
-        except Exception as exc:
-            logger.debug("Error checking BOM cache freshness: %s", exc)
-
-    def get_active_db_path(self) -> tuple[Path, bool]:
-        """Determine whether to use remote network database or local cache.
-
-        Returns:
-            (active_path, is_remote_connected)
-        """
-        if self.is_remote_available():
-            return self.remote_db_path, True
-        return self.local_cache_path, False
-
-    def get_read_db_path(self, force_refresh: bool = False) -> Path:
-        """Return local cache path for local-first zero-latency read access."""
-        self._ensure_cache_fresh(force=force_refresh)
-        if safe_exists(self.local_cache_path):
-            return self.local_cache_path
-        active_path, _ = self.get_active_db_path()
-        return active_path
-
-    @staticmethod
-    def _safe_backup_db(src_path: Path, dst_path: Path) -> None:
-        """Safely copy live SQLite database using sqlite3 online backup API."""
-        if not safe_exists(src_path):
-            return
-        src_conn = None
-        dst_conn = None
-        try:
-            dst_path.parent.mkdir(parents=True, exist_ok=True)
-            src_conn = sqlite3.connect(str(src_path), timeout=10.0)
-            dst_conn = sqlite3.connect(str(dst_path), timeout=10.0)
-            src_conn.backup(dst_conn)
-        except Exception as exc:
-            logger.debug("Safe SQLite backup skipped: %s", exc)
-        finally:
-            if src_conn is not None:
-                try:
-                    src_conn.close()
-                except Exception:
-                    pass
-            if dst_conn is not None:
-                try:
-                    dst_conn.close()
-                except Exception:
-                    pass
-
-    @contextmanager
-    def _get_connection(self, db_path: Path):
-        """Open an SQLite connection with 30s busy timeout and clean closure."""
-        db_path.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(str(db_path), timeout=30.0)
-        conn.row_factory = sqlite3.Row
-        try:
-            conn.execute("PRAGMA busy_timeout = 30000;")
-            yield conn
-        finally:
-            try:
-                conn.close()
-            except Exception:
-                pass
-
-    @contextmanager
-    def _write_transaction(self, db_path: Path):
-        """Open an SQLite write transaction using BEGIN IMMEDIATE to avoid upgrade deadlocks."""
-        db_path.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(str(db_path), timeout=30.0, isolation_level=None)
-        conn.row_factory = sqlite3.Row
-        try:
-            conn.execute("PRAGMA busy_timeout = 30000;")
-            conn.execute("BEGIN IMMEDIATE;")
-            yield conn
-            conn.execute("COMMIT;")
-        except Exception:
-            try:
-                conn.execute("ROLLBACK;")
-            except Exception:
-                pass
-            raise
-        finally:
-            try:
-                conn.close()
-            except Exception:
-                pass
-
-    def _execute_dual_write(self, write_action, operation_name: str = "ghi quy tắc BOM") -> tuple[bool, Any, bool]:
-        """Execute write_action(conn) on remote (with jitter retry) and immediately on local cache.
-
-        write_action: callable(sqlite3.Connection) -> result (e.g. lastrowid, rowcount, or custom).
-        Returns:
-            (success: bool, result_or_error_msg: Any, used_fallback: bool)
-        """
-        remote_path, is_remote = self.get_active_db_path()
-        used_fallback = False
-        result = None
-
-        # 1. Write to remote if available
-        if is_remote and remote_path != self.local_cache_path:
-            max_retries = 5
-            remote_success = False
-            for attempt in range(max_retries):
-                try:
-                    with self._write_transaction(remote_path) as conn:
-                        result = write_action(conn)
-                    remote_success = True
-                    break
-                except sqlite3.IntegrityError as int_err:
-                    return False, str(int_err), False
-                except LookupError as lk_err:
-                    return False, str(lk_err), False
-                except sqlite3.OperationalError as op_err:
-                    err_str = str(op_err).lower()
-                    if ("locked" in err_str or "busy" in err_str) and attempt < max_retries - 1:
-                        delay = 0.04 * (1.5 ** attempt) + random.uniform(0.01, 0.06)
-                        logger.warning(
-                            "Remote DB locked during %s, retrying in %.3fs (attempt %d/%d)...",
-                            operation_name,
-                            delay,
-                            attempt + 1,
-                            max_retries,
-                        )
-                        time.sleep(delay)
-                        continue
-                    logger.warning("Remote DB write failed after retries: %s; falling back to local cache.", op_err)
-                    used_fallback = True
-                    break
-                except Exception as ex:
-                    logger.warning("Remote write error: %s; falling back to local cache.", ex)
-                    used_fallback = True
-                    break
-
-        # 2. Dual-write directly to local cache
-        try:
-            with self._write_transaction(self.local_cache_path) as conn:
-                local_res = write_action(conn)
-                if result is None:
-                    result = local_res
-        except sqlite3.IntegrityError as int_err:
-            return False, str(int_err), used_fallback
-        except LookupError as lk_err:
-            return False, str(lk_err), used_fallback
-        except Exception as local_err:
-            logger.error("Local cache dual-write error: %s", local_err)
-            if used_fallback and result is None:
-                return False, f"Lỗi ghi dữ liệu cục bộ: {local_err}", used_fallback
-
-        self._last_cache_sync_time = time.time()
-        return True, result, used_fallback
-
-    def _sync_to_local_cache(self, source_path: Path) -> None:
-        """Sync remote database file to local cache for offline resiliency."""
-        try:
-            if source_path != self.local_cache_path and safe_exists(source_path):
-                should_sync = True
-                if safe_exists(self.local_cache_path):
-                    try:
-                        should_sync = source_path.stat().st_mtime > self.local_cache_path.stat().st_mtime
-                    except OSError:
-                        should_sync = False
-                if should_sync:
-                    self._safe_backup_db(source_path, self.local_cache_path)
-        except Exception as ex:
-            logger.warning("Could not sync remote DB to local cache: %s", ex)
-
     def initialize_database(self) -> None:
-        """Create tables if not existing, seed default 357 rules, and sync cache."""
+        """Create tables if not existing, seed default rules, and sync cache."""
+        # Local-cache-first fast startup: avoid SMB write locks when warm local cache already exists
+        if is_unc_path(self.remote_db_path) and self._local_cache_has_tables(("bolocbom_rules", "bolocbom_tree_snapshots")):
+            self._last_cache_sync_time = time.time()
+            self._schedule_async_cache_refresh()
+            return
+
         target_path, is_remote = self.get_active_db_path()
 
         try:
             with self._get_connection(target_path) as conn:
-                is_network = str(target_path).startswith(r"\\") or str(target_path).startswith("//")
-                try:
-                    if is_network:
-                        conn.execute("PRAGMA journal_mode = TRUNCATE;")
-                    else:
-                        conn.execute("PRAGMA journal_mode = WAL;")
-                except sqlite3.OperationalError:
-                    pass
-
                 cursor = conn.cursor()
                 cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='bolocbom_rules';")
                 table_exists = cursor.fetchone() is not None
+                cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='bolocbom_tree_snapshots';")
+                snap_exists = cursor.fetchone() is not None
+
+                is_network = str(target_path).startswith(r"\\") or str(target_path).startswith("//")
+                if not table_exists or not snap_exists:
+                    try:
+                        if is_network:
+                            conn.execute("PRAGMA journal_mode = TRUNCATE;")
+                        else:
+                            conn.execute("PRAGMA journal_mode = WAL;")
+                    except sqlite3.OperationalError as pr_err:
+                        logger.debug("PRAGMA journal_mode skipped: %s", pr_err)
 
                 if not table_exists:
                     conn.execute(
@@ -392,8 +191,9 @@ class BOMFilterManager:
                         self._seed_default_rules(conn)
                         conn.commit()
 
-                self._ensure_snapshot_table(conn)
-                conn.commit()
+                if not snap_exists:
+                    self._ensure_snapshot_table(conn)
+                    conn.commit()
 
             if is_remote:
                 self._sync_to_local_cache(target_path)
@@ -492,6 +292,21 @@ class BOMFilterManager:
             logger.error("Error fetching models from DB: %s", ex)
             return [re.sub(r"\s+", "", k) for k in DEFAULT_MODEL_RULES.keys()]
 
+    def get_model_rule_counts(self, active_only: bool = True) -> dict[str, int]:
+        """Return {normalized_model_key: rule_count} in a single GROUP BY query (avoids N+1 reads)."""
+        target_path = self.get_read_db_path()
+        try:
+            with self._get_connection(target_path) as conn:
+                where_sql = "WHERE is_active = 1" if active_only else ""
+                rows = conn.execute(
+                    f"SELECT REPLACE(LOWER(model_name), ' ', '') AS m_key, COUNT(*) AS cnt "
+                    f"FROM bolocbom_rules {where_sql} GROUP BY m_key;"
+                ).fetchall()
+                return {str(r["m_key"]): int(r["cnt"]) for r in rows if r["m_key"]}
+        except Exception as ex:
+            logger.warning("Error fetching model rule counts: %s", ex)
+            return {}
+
     def get_rules_for_model(self, model_name: str, active_only: bool = True) -> list[BOMRuleRecord]:
         """Fetch all BOM filter rules for a given machine model (Local-First fast read)."""
         target_path = self.get_read_db_path()
@@ -510,14 +325,8 @@ class BOMFilterManager:
                 cursor = conn.execute(query, params)
                 rows = cursor.fetchall()
 
-                # If no direct match, check if prefix matches
-                if not rows:
-                    query_prefix = "SELECT * FROM bolocbom_rules WHERE LOWER(?) LIKE REPLACE(LOWER(model_name), ' ', '') || '%'"
-                    if active_only:
-                        query_prefix += " AND is_active = 1"
-                    query_prefix += " ORDER BY id ASC;"
-                    cursor = conn.execute(query_prefix, [clean_name])
-                    rows = cursor.fetchall()
+                # Fail-closed: never fall back to SQL LIKE prefix matching (which would silently
+                # apply 'Virgo' rules to 'Virgo2' or merge 'Leo' + 'LeoMFP' for 'LeoMFPV2').
 
                 results = []
                 for r in rows:
@@ -540,11 +349,77 @@ class BOMFilterManager:
             return []
 
     def get_model_rules_for_pruner(self, model_name: str) -> list[ModelRule]:
-        """Fetch rules converted directly to ModelRule entities for ModelPruner."""
+        """Fetch the model's own rules, or those of the rule set the user confirmed for it."""
         records = self.get_rules_for_model(model_name, active_only=True)
-        if records:
-            return [r.to_model_rule() for r in records]
-        return []
+        if not records:
+            confirmed = self.get_rule_set_map().get(self.model_key(model_name))
+            if confirmed and confirmed[1]:
+                records = self.get_rules_for_model(confirmed[1], active_only=True)
+        return [r.to_model_rule() for r in records]
+
+    # --- Confirmed machine model -> rule set mapping -------------------------
+    @staticmethod
+    def model_key(model_name: str | None) -> str:
+        """Lookup key used everywhere for model names: case and spaces do not matter."""
+        return re.sub(r"\s+", "", model_name or "").lower()
+
+    def get_rule_set_map(self) -> dict[str, tuple[str, str]]:
+        """Return {model_key: (model name, rule set)}; an empty rule set means 'never filter'."""
+        try:
+            with self._get_connection(self.get_read_db_path()) as conn:
+                exists = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='model_rule_sets';"
+                ).fetchone()
+                if not exists:
+                    return {}
+                rows = conn.execute("SELECT model_key, model_name, rule_set FROM model_rule_sets;").fetchall()
+                return {r["model_key"]: (r["model_name"], r["rule_set"]) for r in rows}
+        except Exception as ex:
+            logger.error("Error reading confirmed rule sets: %s", ex)
+            return {}
+
+    def save_rule_set_map(self, choices: dict[str, str | None]) -> tuple[bool, bool]:
+        """Save confirmed rule sets (None forgets the answer). Return (saved, saved on the shared DB)."""
+        now = time.strftime("%Y-%m-%d %H:%M:%S")
+
+        def _do_save(conn: sqlite3.Connection) -> int:
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS model_rule_sets ("
+                "model_key TEXT PRIMARY KEY, model_name TEXT NOT NULL, rule_set TEXT NOT NULL, confirmed_at TEXT);"
+            )
+            for model, rule_set in choices.items():
+                if rule_set is None:
+                    conn.execute("DELETE FROM model_rule_sets WHERE model_key = ?;", (self.model_key(model),))
+                else:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO model_rule_sets VALUES (?, ?, ?, ?);",
+                        (self.model_key(model), model.strip(), rule_set, now),
+                    )
+            return len(choices)
+
+        ok, _result, used_fallback = self._execute_dual_write(_do_save, operation_name="lưu bộ luật của dòng máy")
+        return ok, ok and not used_fallback and self.is_remote_available()
+
+    def is_filter_disabled(self, model_name: str) -> bool:
+        """True when the user confirmed that this model, which has no rules of its own, is never filtered."""
+        confirmed = self.get_rule_set_map().get(self.model_key(model_name))
+        return bool(confirmed) and confirmed[1] == "" and not self.get_rules_for_model(model_name)
+
+    def models_without_rule_set(self, models: Iterable[str]) -> list[str]:
+        """Return the distinct models that have neither own rules nor a valid confirmed answer."""
+        counts = self.get_model_rule_counts()
+        if not counts:
+            return []  # rule database unreadable: asking would offer nothing to choose from
+        confirmed = self.get_rule_set_map()
+        pending: dict[str, str] = {}
+        for model in models:
+            key = self.model_key(model)
+            if not key or key in ("unknown", "raw") or counts.get(key):
+                continue
+            answer = confirmed.get(key)
+            if answer is None or (answer[1] and not counts.get(self.model_key(answer[1]))):
+                pending.setdefault(key, model.strip())
+        return list(pending.values())
 
     @staticmethod
     def _normalize_match_mode(match_mode: str | None) -> str:
@@ -1051,8 +926,7 @@ class BOMFilterManager:
             if not records_to_insert:
                 return 0
 
-            target_path, is_remote = self.get_active_db_path()
-            with self._write_transaction(target_path) as conn:
+            def _do_import(conn: sqlite3.Connection) -> int:
                 conn.executemany(
                     """
                     INSERT INTO bolocbom_rules (model_name, item_name, match_mode, part_code, notes, is_active, created_at, updated_at)
@@ -1060,11 +934,12 @@ class BOMFilterManager:
                     """,
                     records_to_insert,
                 )
+                return len(records_to_insert)
 
-            if is_remote:
-                self._sync_to_local_cache(target_path)
-
-            return len(records_to_insert)
+            ok, imported_cnt, _ = self._execute_dual_write(
+                _do_import, operation_name="nhập quy tắc từ Excel"
+            )
+            return imported_cnt if ok and isinstance(imported_cnt, int) else 0
         finally:
             wb.close()
 
@@ -1135,6 +1010,7 @@ class BOMFilterManager:
         return out_p
 
 
+_bom_filter_lock = threading.RLock()
 _bom_filter_instances: dict[str, BOMFilterManager] = {}
 
 
@@ -1142,8 +1018,9 @@ def get_bom_filter_manager(
     base_dir: Path | str | None = None,
     remote_db_path: Path | str | None = None,
 ) -> BOMFilterManager:
-    """Return a cached or new BOMFilterManager instance."""
+    """Return a cached or new BOMFilterManager instance (thread-safe)."""
     key = f"{base_dir}_{remote_db_path}"
-    if key not in _bom_filter_instances:
-        _bom_filter_instances[key] = BOMFilterManager(base_dir, remote_db_path)
-    return _bom_filter_instances[key]
+    with _bom_filter_lock:
+        if key not in _bom_filter_instances:
+            _bom_filter_instances[key] = BOMFilterManager(base_dir, remote_db_path)
+        return _bom_filter_instances[key]

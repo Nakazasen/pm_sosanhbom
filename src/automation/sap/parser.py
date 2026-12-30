@@ -104,7 +104,9 @@ PATTERNS_ITEM_NUM = [
 ]
 
 PATTERNS_LEVEL = [
+    r"^LEV\.?$",
     r"^LEVEL",
+    r"^EXPLOSION\s*LEVEL",
     r"^STUFE",
     r"^C[ẤA]P",
     r"^T[ẦA]NG",
@@ -533,47 +535,10 @@ class ResilientR3Parser:
 
     @staticmethod
     def _clean_numeric_quantities(series: pd.Series) -> pd.Series:
-        """
-        Parse diverse numeric representations in SAP exports safely:
-        - "1,000.00" -> 1000.0
-        - "1.000,00" -> 1000.0 (German notation)
-        - "2" -> 2.0
-        - " 1.5 " -> 1.5
-        - "1-" -> -1.0 (SAP trailing minus)
-        """
-        def clean_val(val: Any) -> float:
-            if pd.isna(val):
-                return 0.0
-            s = str(val).strip()
-            if not s or s.upper() in ("NAN", "NONE"):
-                return 0.0
+        """Parse diverse numeric representations in SAP exports safely via shared parse_quantity."""
+        from src.core.number_utils import parse_quantity
 
-            # SAP trailing minus sign (e.g. "100-")
-            is_negative = False
-            if s.endswith("-"):
-                is_negative = True
-                s = s[:-1].strip()
-            elif s.startswith("-"):
-                is_negative = True
-                s = s[1:].strip()
-
-            # Check European format: dots as thousand separators, comma as decimal (e.g. 1.250,50)
-            if re.search(r"^\d{1,3}(\.\d{3})*,\d+$", s):
-                s = s.replace(".", "").replace(",", ".")
-            # Or standard format: commas as thousand separators (e.g. 1,250.50)
-            elif re.search(r"^\d{1,3}(,\d{3})*\.\d+$", s):
-                s = s.replace(",", "")
-            # Or comma only as decimal (e.g. 1,5)
-            elif "," in s and "." not in s:
-                s = s.replace(",", ".")
-
-            try:
-                num = float(s)
-                return -num if is_negative else num
-            except ValueError:
-                return 0.0
-
-        return series.apply(clean_val)
+        return series.apply(lambda v: parse_quantity(v, default=0.0))
 
 
 # Module-level convenience function matching legacy / specification signatures

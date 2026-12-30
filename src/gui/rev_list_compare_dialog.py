@@ -62,17 +62,7 @@ logger = logging.getLogger(__name__)
 _LAST_REV_LIST_PATH: Path | None = None
 
 
-class _NumericTableItem(QTableWidgetItem):
-    """QTableWidgetItem that sorts numerically using a stored float sort key."""
-
-    def __init__(self, display_text: str, sort_value: float | None = None) -> None:
-        super().__init__(display_text)
-        self._sort_value = sort_value if sort_value is not None else float("-inf")
-
-    def __lt__(self, other: QTableWidgetItem) -> bool:
-        if isinstance(other, _NumericTableItem):
-            return self._sort_value < other._sort_value
-        return super().__lt__(other)
+from src.gui.styles.widgets import NumericTableItem as _NumericTableItem
 
 
 class _KpiCard(QFrame):
@@ -279,10 +269,18 @@ class RevListCompareDialog(QDialog):
         super().showEvent(event)
         ensure_window_fits_screen(self, margin_bottom=20)
 
-    def closeEvent(self, event: Any) -> None:
-        for wk in (self._load_worker, self._inject_worker):
-            if wk is not None and wk.isRunning():
-                wk.wait(1500)
+    def _cleanup_resources(self) -> None:
+        from src.gui.async_scan import detach_running_qthread
+
+        for attr, sig_names in (
+            ("_load_worker", ("finished_ok", "failed")),
+            ("_inject_worker", ("progress", "finished_ok", "failed")),
+        ):
+            wk = getattr(self, attr, None)
+            if wk is not None:
+                setattr(self, attr, None)
+                sigs = [getattr(wk, s) for s in sig_names if hasattr(wk, s)]
+                detach_running_qthread(wk, wait_ms=1000, signals=sigs)
         try:
             get_theme_manager().theme_changed.disconnect(self._on_theme_changed)
         except Exception:
@@ -291,17 +289,13 @@ class RevListCompareDialog(QDialog):
             get_i18n().unsubscribe(self.retranslate_ui)
         except Exception:
             pass
+
+    def closeEvent(self, event: Any) -> None:
+        self._cleanup_resources()
         super().closeEvent(event)
 
     def done(self, result: int) -> None:
-        try:
-            get_theme_manager().theme_changed.disconnect(self._on_theme_changed)
-        except Exception:
-            pass
-        try:
-            get_i18n().unsubscribe(self.retranslate_ui)
-        except Exception:
-            pass
+        self._cleanup_resources()
         super().done(result)
 
     def _init_ui(self) -> None:
@@ -604,12 +598,15 @@ class RevListCompareDialog(QDialog):
             self.lbl_rev_file.setText(t("rev_compare.lbl_no_rev"))
             self.lbl_rev_file.setToolTip("")
 
+    def _clear_worker_ref(self, attr: str, expected: Any) -> None:
+        if getattr(self, attr, None) is expected:
+            setattr(self, attr, None)
+
     def _update_action_buttons(self) -> None:
+        from src.gui.async_scan import is_qthread_running
+
         has_both = bool(self.bom_path and self.bom_path.exists() and self.rev_list_path and self.rev_list_path.exists())
-        busy = bool(
-            (self._load_worker and self._load_worker.isRunning())
-            or (self._inject_worker and self._inject_worker.isRunning())
-        )
+        busy = is_qthread_running(self._load_worker) or is_qthread_running(self._inject_worker)
         self.btn_reload.setEnabled(has_both and not busy)
         self.btn_inject_current.setEnabled(has_both and not busy)
         self.btn_export_excel.setEnabled(bool(self.report is not None and not busy))
@@ -686,11 +683,13 @@ class RevListCompareDialog(QDialog):
 
     def run_compare(self) -> None:
         """Start background worker to parse and compare Design Rev List vs BOM R3."""
+        from src.gui.async_scan import is_qthread_running
+
         if not (self.bom_path and self.bom_path.exists() and self.rev_list_path and self.rev_list_path.exists()):
             self._update_file_labels()
             self._update_action_buttons()
             return
-        if self._load_worker is not None and self._load_worker.isRunning():
+        if is_qthread_running(self._load_worker):
             return
 
         rev_mode = str(self.combo_rev_mode.currentData() or "main")
@@ -703,7 +702,7 @@ class RevListCompareDialog(QDialog):
         parsed_cached = self._parsed_rev_cache if (cache_key and cache_key == self._parsed_cache_key) else None
 
         self.lbl_status_bar.setText(t("rev_compare.status_loading", name=self.rev_list_path.name))
-        self._load_worker = RevCompareLoadWorker(
+        wk = RevCompareLoadWorker(
             bom_path=self.bom_path,
             rev_list_path=self.rev_list_path,
             rev_mode=rev_mode,
@@ -711,10 +710,13 @@ class RevListCompareDialog(QDialog):
             parsed_rev_list=parsed_cached,
             parent=self,
         )
-        self._load_worker.finished_ok.connect(self._on_compare_finished)
-        self._load_worker.failed.connect(self._on_compare_failed)
+        self._load_worker = wk
+        wk.finished_ok.connect(self._on_compare_finished)
+        wk.failed.connect(self._on_compare_failed)
+        wk.finished.connect(lambda w=wk: self._clear_worker_ref("_load_worker", w))
+        wk.finished.connect(wk.deleteLater)
         self._update_action_buttons()
-        self._load_worker.start()
+        wk.start()
 
     def _on_compare_finished(self, payload: Any) -> None:
         parsed, report = payload
@@ -937,6 +939,7 @@ class RevListCompareDialog(QDialog):
                     self.compare_table.setItem(r_idx, col_i, item)
         finally:
             self.compare_table.setUpdatesEnabled(True)
+            self.compare_table.horizontalHeader().setSortIndicator(-1, Qt.SortOrder.AscendingOrder)
             self.compare_table.setSortingEnabled(True)
 
     def _on_inject_current_bom(self) -> None:
@@ -971,15 +974,17 @@ class RevListCompareDialog(QDialog):
         self._start_inject(targets)
 
     def _start_inject(self, paths: list[Path]) -> None:
+        from src.gui.async_scan import is_qthread_running
+
         if self.rev_list_path is None:
             return
-        if self._inject_worker is not None and self._inject_worker.isRunning():
+        if is_qthread_running(self._inject_worker):
             return
 
         rev_mode = str(self.combo_rev_mode.currentData() or "main")
         filter_mach = self.chk_filter_machine.isChecked()
         self.lbl_status_bar.setText(t("rev_compare.status_injecting", idx=1, total=len(paths), name=paths[0].name))
-        self._inject_worker = RevSheetInjectWorker(
+        wk = RevSheetInjectWorker(
             bom_paths=paths,
             rev_list_path=self.rev_list_path,
             rev_mode=rev_mode,
@@ -987,15 +992,18 @@ class RevListCompareDialog(QDialog):
             parsed_rev_list=self._parsed_rev_cache,
             parent=self,
         )
-        self._inject_worker.progress.connect(
+        self._inject_worker = wk
+        wk.progress.connect(
             lambda idx, tot, name: self.lbl_status_bar.setText(
                 t("rev_compare.status_injecting", idx=idx, total=tot, name=name)
             )
         )
-        self._inject_worker.finished_ok.connect(self._on_inject_finished)
-        self._inject_worker.failed.connect(self._on_inject_failed)
+        wk.finished_ok.connect(self._on_inject_finished)
+        wk.failed.connect(self._on_inject_failed)
+        wk.finished.connect(lambda w=wk: self._clear_worker_ref("_inject_worker", w))
+        wk.finished.connect(wk.deleteLater)
         self._update_action_buttons()
-        self._inject_worker.start()
+        wk.start()
 
     def _on_inject_finished(self, results: list[RevSheetInjectResult]) -> None:
         self._update_action_buttons()

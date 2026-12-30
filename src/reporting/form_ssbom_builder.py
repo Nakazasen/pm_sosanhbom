@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any, Sequence
 
 import openpyxl
+from openpyxl.formula.translate import Translator
 import pandas as pd
 
 from src.core.path_utils import (
@@ -74,34 +75,8 @@ class MemberConsolidatedPayload:
     member_files: list[Path] = field(default_factory=list)
 
 
-def coerce_excel_general_value(val: Any) -> Any:
-    """Mimic Excel TextToColumns General conversion without corrupting scientific-like part codes."""
-    if val is None:
-        return None
-    if isinstance(val, bool):
-        return val
-    if isinstance(val, int):
-        return val
-    if isinstance(val, float):
-        try:
-            if pd.isna(val):
-                return None
-        except Exception:
-            pass
-        return int(val) if val.is_integer() else val
-
-    s = str(val).strip()
-    if not s:
-        return None
-    if _NUMERIC_STR_RE.match(s):
-        digits_only = s.lstrip("+-").replace(".", "")
-        if len(digits_only) <= 15:
-            try:
-                num = float(s)
-                return int(num) if num.is_integer() else num
-            except (ValueError, OverflowError):
-                return s
-    return s
+from src.core.excel_com import ExcelComSession as FormSsbomBatchSession
+from src.core.excel_com import coerce_excel_general_value
 
 
 def resolve_form_ssbom_template(
@@ -151,20 +126,9 @@ def resolve_form_ssbom_template(
 
 
 def _is_member_workbook_file(f_path: Path) -> bool:
-    if not f_path.is_file():
-        return False
-    name = f_path.name
-    if name.startswith("~$"):
-        return False
-    ext = f_path.suffix.lower()
-    if ext not in (".xlsm", ".xlsx", ".xls"):
-        return False
-    upper = name.upper()
-    if upper.startswith(("BOM_", "BOM ", "PLM", "R3", "TONGHOP")):
-        return False
-    if any(tok in upper for tok in ("TONGHOP", "FORM_SSBOM")):
-        return False
-    return True
+    from src.core.member_workbook_parser import is_member_workbook_file
+
+    return is_member_workbook_file(f_path)
 
 
 def collect_machine_member_payload(
@@ -176,19 +140,13 @@ def collect_machine_member_payload(
     fallback_labels: list[dict[str, Any]] | None = None,
 ) -> MemberConsolidatedPayload:
     """Merge member workbooks from `<machine_dir>/phutrach/` and `<machine_dir>/` (preferring `<machine_dir>/`)."""
+    from src.core.member_workbook_parser import (
+        discover_member_workbooks,
+        parse_cttt_rows_from_grid,
+        read_member_workbook_raw_sheets,
+    )
+
     payload = MemberConsolidatedPayload(machine_code=machine_code)
-
-    files_by_stem: dict[str, Path] = {}
-    phutrach_dir = machine_dir / "phutrach"
-    if safe_exists(phutrach_dir) and phutrach_dir.is_dir():
-        for f in sorted(phutrach_dir.glob("*.xls*"), key=lambda p: p.name.lower()):
-            if _is_member_workbook_file(f):
-                files_by_stem[f.stem.lower()] = f
-
-    if safe_exists(machine_dir) and machine_dir.is_dir():
-        for f in sorted(machine_dir.glob("*.xls*"), key=lambda p: p.name.lower()):
-            if _is_member_workbook_file(f):
-                files_by_stem[f.stem.lower()] = f
 
     roster_subunit_map: dict[str, str] = {}
     if staff_roster:
@@ -198,7 +156,7 @@ def collect_machine_member_payload(
             if eng:
                 roster_subunit_map[eng.lower()] = sub_u or "HONTAI"
 
-    member_files = [files_by_stem[k] for k in sorted(files_by_stem.keys())]
+    member_files = discover_member_workbooks(machine_dir)
     payload.member_files = member_files
 
     def _at(row_vals: tuple[Any, ...], col_1based: int) -> Any:
@@ -208,101 +166,42 @@ def collect_machine_member_payload(
         eng_name = f_path.stem
         default_sub = roster_subunit_map.get(eng_name.lower(), "HONTAI")
         try:
-            wb = openpyxl.load_workbook(f_path, data_only=True, read_only=True)
-            try:
-                ws_cttt = (
-                    wb["CTTT"]
-                    if "CTTT" in wb.sheetnames
-                    else (wb.worksheets[0] if wb.worksheets else None)
+            raw_cttt, raw_msi, raw_lbl = read_member_workbook_raw_sheets(f_path)
+            payload.cttt_rows.extend(
+                parse_cttt_rows_from_grid(
+                    raw_cttt,
+                    machine_code=machine_code,
+                    engineer_name=eng_name,
+                    default_sub=default_sub,
                 )
-                if ws_cttt is not None:
-                    for row in ws_cttt.iter_rows(min_row=3, max_col=16, values_only=True):
-                        raw_code = _at(row, 3)
-                        p_code = str(raw_code or "").strip().upper()
-                        if not p_code or p_code in (
-                            "NONE",
-                            "MÃ LINH KIỆN",
-                            "MÃ LK",
-                            "PART NUMBER",
-                            "PARTS NO",
-                        ):
-                            continue
-                        raw_sub = str(_at(row, 1) or "").strip()
-                        sub_val = raw_sub if raw_sub and raw_sub.upper() != "NONE" else default_sub
-                        page_val = _at(row, 2)
-                        page_str = str(page_val).strip() if page_val is not None and str(page_val).strip() else "01"
-                        part_name = str(_at(row, 4) or "").strip()
-                        raw_qty = _at(row, 5)
-                        qty_val: float | int = 1.0
-                        try:
-                            if raw_qty is not None and str(raw_qty).strip() != "":
-                                qty_f = float(raw_qty)
-                                qty_val = int(qty_f) if qty_f.is_integer() else qty_f
-                        except (ValueError, TypeError):
-                            if not part_name:
-                                part_name = str(raw_qty or "").strip()
-                            try:
-                                alt_q = _at(row, 7)
-                                if alt_q is not None and str(alt_q).strip() != "":
-                                    qty_f = float(alt_q)
-                                    qty_val = int(qty_f) if qty_f.is_integer() else qty_f
-                            except (ValueError, TypeError):
-                                qty_val = 1
+            )
 
-                        explain_val = _at(row, 15)
-                        explain_str = (
-                            str(explain_val).strip()
-                            if explain_val is not None and str(explain_val).strip().upper() != "NONE"
-                            else ""
-                        )
-                        payload.cttt_rows.append(
-                            {
-                                "machine_code": machine_code,
-                                "SUB": sub_val,
-                                "TRANG CTTT": page_str,
-                                "MÃ LINH KIỆN": p_code,
-                                "TÊN LINH KIỆN": part_name,
-                                "SỐ LƯỢNG": qty_val,
-                                "PHỤ TRÁCH": eng_name,
-                                "Giải thích": explain_str,
-                            }
-                        )
+            for r_idx, row in raw_msi:
+                slot = payload.msi_slots.get(r_idx)
+                for c_idx in _MSI_EDITABLE_COLS:
+                    v = _at(row, c_idx)
+                    if v is not None and str(v).strip() != "":
+                        if slot is None:
+                            slot = {}
+                            payload.msi_slots[r_idx] = slot
+                        slot[c_idx] = v
 
-                if "MSI" in wb.sheetnames:
-                    ws_msi = wb["MSI"]
-                    for r_idx, row in enumerate(
-                        ws_msi.iter_rows(min_row=2, max_row=36, max_col=12, values_only=True),
-                        start=2,
-                    ):
-                        slot = payload.msi_slots.get(r_idx)
-                        for c_idx in _MSI_EDITABLE_COLS:
-                            v = _at(row, c_idx)
-                            if v is not None and str(v).strip() != "":
-                                if slot is None:
-                                    slot = {}
-                                    payload.msi_slots[r_idx] = slot
-                                slot[c_idx] = v
+            for row in raw_lbl:
+                row_7980 = tuple(_at(row, c) for c in range(1, 7))
+                if any(
+                    v is not None and str(v).strip() != ""
+                    for v in (row_7980[0], row_7980[2], row_7980[3])
+                ):
+                    pic_7980 = row_7980[5] if row_7980[5] not in (None, "") else eng_name
+                    payload.label_7980_rows.append((*row_7980[:5], pic_7980))
 
-                if "Label_7980_7990" in wb.sheetnames:
-                    ws_lbl = wb["Label_7980_7990"]
-                    for row in ws_lbl.iter_rows(min_row=2, max_col=12, values_only=True):
-                        row_7980 = tuple(_at(row, c) for c in range(1, 7))
-                        if any(
-                            v is not None and str(v).strip() != ""
-                            for v in (row_7980[0], row_7980[2], row_7980[3])
-                        ):
-                            pic_7980 = row_7980[5] if row_7980[5] not in (None, "") else eng_name
-                            payload.label_7980_rows.append((*row_7980[:5], pic_7980))
-
-                        row_7990 = tuple(_at(row, c) for c in range(7, 13))
-                        if any(
-                            v is not None and str(v).strip() != ""
-                            for v in (row_7990[0], row_7990[2], row_7990[3])
-                        ):
-                            pic_7990 = row_7990[5] if row_7990[5] not in (None, "") else eng_name
-                            payload.label_7990_rows.append((*row_7990[:5], pic_7990))
-            finally:
-                wb.close()
+                row_7990 = tuple(_at(row, c) for c in range(7, 13))
+                if any(
+                    v is not None and str(v).strip() != ""
+                    for v in (row_7990[0], row_7990[2], row_7990[3])
+                ):
+                    pic_7990 = row_7990[5] if row_7990[5] not in (None, "") else eng_name
+                    payload.label_7990_rows.append((*row_7990[:5], pic_7990))
         except Exception as exc:
             logger.warning("Could not read member workbook %s: %s", f_path, exc)
 
@@ -555,27 +454,44 @@ def parse_raw_r3_to_cs12_17cols(r3_path: Path | None) -> list[list[Any]]:
             break
 
     if is_cs12:
+        from src.core.number_utils import parse_quantity
+
         has_revlev_in_col_f = any(
             len(r) >= 6 and str(r[5] or "").strip() == "RevLev" for r in raw_grid
         )
+        # Only delete Col H (index 7) if the CS12 header has NOT already been aligned
+        # (i.e. Col H is 'MP Ind.' / blank before 'Object description' at index 8; never delete 'Object description'!)
+        should_delete_col_h = True
+        for hdr_cand in raw_grid[:12]:
+            h_ext = list(hdr_cand) + [None] * max(0, 20 - len(hdr_cand))
+            if has_revlev_in_col_f:
+                h_ext.insert(5, None)
+            h7 = str(h_ext[7] or "").strip().lower()
+            h8 = str(h_ext[8] or "").strip().lower()
+            if "object description" in h7 or "description" in h7:
+                should_delete_col_h = False
+                break
+            if "mp ind" in h7 or "object description" in h8:
+                should_delete_col_h = True
+                break
+
         aligned: list[list[Any]] = []
         for idx, r in enumerate(raw_grid):
             row_ext = list(r) + [None] * max(0, 20 - len(r))
             if has_revlev_in_col_f:
                 row_ext.insert(5, None)
-            # Delete col H (0-based index 7)
-            del row_ext[7]
+            if should_delete_col_h:
+                del row_ext[7]
             row_17 = row_ext[:17]
             if idx >= 11:
                 row_17[4] = coerce_excel_general_value(row_17[4])
                 row_17[6] = coerce_excel_general_value(row_17[6])
-                # Handle thousand separators like '1,000' or '1.000' in SAP quantities
                 q_raw = row_17[9]
-                if isinstance(q_raw, str):
-                    q_clean = q_raw.strip().replace(",", "")
-                    row_17[9] = coerce_excel_general_value(q_clean)
+                if q_raw is not None and str(q_raw).strip() != "":
+                    q_num = parse_quantity(q_raw, default=0.0)
+                    row_17[9] = int(q_num) if float(q_num).is_integer() else q_num
                 else:
-                    row_17[9] = coerce_excel_general_value(q_raw)
+                    row_17[9] = None
             aligned.append(row_17)
         return aligned
 
@@ -625,67 +541,6 @@ def parse_raw_r3_to_cs12_17cols(r3_path: Path | None) -> list[list[Any]]:
         row17[10] = uom
         cs12_rows.append(row17)
     return cs12_rows
-
-
-class FormSsbomBatchSession:
-    """Context manager reusing a single isolated Excel.Application across batch BOM builds."""
-
-    def __init__(self, use_excel_com: bool | None = None) -> None:
-        if use_excel_com is None:
-            if "PYTEST_CURRENT_TEST" in os.environ and os.environ.get("SSBOM_FORCE_REAL_EXCEL_COM") != "1":
-                use_excel_com = False
-            else:
-                use_excel_com = os.environ.get("SSBOM_DISABLE_EXCEL_COM") != "1"
-        self.use_excel_com = use_excel_com
-        self.excel: Any = None
-        self._co_initialized = False
-
-    def __enter__(self) -> FormSsbomBatchSession:
-        if not self.use_excel_com:
-            return self
-        try:
-            import pythoncom
-            import win32com.client
-
-            if threading.current_thread() is not threading.main_thread():
-                pythoncom.CoInitialize()
-                self._co_initialized = True
-            else:
-                try:
-                    pythoncom.CoInitialize()
-                    self._co_initialized = True
-                except Exception:
-                    pass
-
-            excel = win32com.client.DispatchEx("Excel.Application")
-            excel.Visible = False
-            excel.DisplayAlerts = False
-            excel.ScreenUpdating = False
-            try:
-                excel.AutomationSecurity = _MSO_AUTOMATION_SECURITY_FORCE_DISABLE
-            except Exception:
-                pass
-            self.excel = excel
-        except Exception as exc:
-            logger.warning("Excel COM unavailable for FormSsbomBatchSession (%s); using headless fallback.", exc)
-            self.excel = None
-        return self
-
-    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
-        if self.excel is not None:
-            try:
-                self.excel.Quit()
-            except Exception:
-                pass
-            self.excel = None
-        if self._co_initialized and threading.current_thread() is not threading.main_thread():
-            try:
-                import pythoncom
-
-                pythoncom.CoUninitialize()
-            except Exception:
-                pass
-        self._co_initialized = False
 
 
 class FormSsbomTemplateBuilder:
@@ -810,12 +665,19 @@ class FormSsbomTemplateBuilder:
             if raw_f is not None and raw_f.exists() and raw_f.parent.resolve() != capnhat_old.resolve():
                 try:
                     dest_raw = capnhat_old / raw_f.name
+                    if dest_raw.exists():
+                        stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+                        dest_raw = capnhat_old / f"{raw_f.stem}_{stamp}{raw_f.suffix}"
+                        counter = 1
+                        while dest_raw.exists():
+                            dest_raw = capnhat_old / f"{raw_f.stem}_{stamp}_{counter}{raw_f.suffix}"
+                            counter += 1
                     shutil.copy2(str(raw_f), str(dest_raw))
                     raw_f.unlink()
                     if label == "plm":
-                        moved_plm.append(raw_f.name)
+                        moved_plm.append(dest_raw.name)
                     else:
-                        moved_r3.append(raw_f.name)
+                        moved_r3.append(dest_raw.name)
                 except Exception as exc:
                     logger.warning("Could not archive raw file %s: %s", raw_f, exc)
 
@@ -827,12 +689,19 @@ class FormSsbomTemplateBuilder:
             phutrach_dir.mkdir(parents=True, exist_ok=True)
             for mf in active_member_files:
                 dest_mf = phutrach_dir / mf.name
+                tmp_mf = phutrach_dir / f".{mf.name}.tmp"
                 try:
-                    if dest_mf.exists():
-                        dest_mf.unlink()
-                    shutil.move(str(mf), str(dest_mf))
+                    # Copy to temp + atomic replace before removing source so PermissionError never destroys archived copy
+                    shutil.copy2(str(mf), str(tmp_mf))
+                    os.replace(str(tmp_mf), str(dest_mf))
+                    mf.unlink()
                     moved_members.append(mf.name)
                 except Exception as exc:
+                    try:
+                        if tmp_mf.exists():
+                            tmp_mf.unlink()
+                    except OSError:
+                        pass
                     logger.warning("Could not archive member file %s to phutrach/: %s", mf, exc)
 
         if moved_plm or moved_r3 or moved_members:
@@ -879,12 +748,13 @@ class FormSsbomTemplateBuilder:
                 ws_cttt.Range(f"A3:F{n_cttt + 2}").Value = af_data
                 ws_cttt.Range(f"Q3:Q{n_cttt + 2}").Value = q_data
 
-                if n_cttt + 2 > 9000:
-                    ws_cttt.Range("G9000:P9000").AutoFill(
-                        Destination=ws_cttt.Range(f"G9000:P{n_cttt + 2}")
+                last_f_cttt = ws_cttt.Cells(ws_cttt.Rows.Count, 7).End(_XL_UP).Row
+                if last_f_cttt >= 3 and n_cttt + 2 > last_f_cttt:
+                    ws_cttt.Range(f"G{last_f_cttt}:P{last_f_cttt}").AutoFill(
+                        Destination=ws_cttt.Range(f"G{last_f_cttt}:P{n_cttt + 2}")
                     )
-                    ws_cttt.Range("R9000:Y9000").AutoFill(
-                        Destination=ws_cttt.Range(f"R9000:Y{n_cttt + 2}")
+                    ws_cttt.Range(f"R{last_f_cttt}:Y{last_f_cttt}").AutoFill(
+                        Destination=ws_cttt.Range(f"R{last_f_cttt}:Y{n_cttt + 2}")
                     )
 
                 try:
@@ -956,10 +826,11 @@ class FormSsbomTemplateBuilder:
                 ws_r3.Range(f"A1:Q{len(r3_tuples)}").Value = r3_tuples
                 r3_last_row = len(r3_tuples)
 
-            r3_pivot_end = max(2520, r3_last_row, 12)
-            if r3_pivot_end > 2520:
-                ws_r3.Range("T2520:U2520").AutoFill(
-                    Destination=ws_r3.Range(f"T2520:U{r3_pivot_end}")
+            last_f_r3 = ws_r3.Cells(ws_r3.Rows.Count, 20).End(_XL_UP).Row
+            r3_pivot_end = max(last_f_r3, r3_last_row, 12)
+            if last_f_r3 >= 12 and r3_pivot_end > last_f_r3:
+                ws_r3.Range(f"T{last_f_r3}:U{last_f_r3}").AutoFill(
+                    Destination=ws_r3.Range(f"T{last_f_r3}:U{r3_pivot_end}")
                 )
 
             pc_r3 = wb_bom.PivotCaches().Create(
@@ -1004,12 +875,13 @@ class FormSsbomTemplateBuilder:
             if n_plm > 0:
                 plm_tuples = [tuple(r[:13]) for r in plm_rows_13]
                 ws_plm.Range(f"A2:M{n_plm + 1}").Value = plm_tuples
-                if n_plm + 1 > 5619:
-                    ws_plm.Range("N5619").AutoFill(
-                        Destination=ws_plm.Range(f"N5619:N{n_plm + 1}")
+                last_f_plm = ws_plm.Cells(ws_plm.Rows.Count, 18).End(_XL_UP).Row
+                if last_f_plm >= 3 and n_plm + 1 > last_f_plm:
+                    ws_plm.Range(f"N{last_f_plm}").AutoFill(
+                        Destination=ws_plm.Range(f"N{last_f_plm}:N{n_plm + 1}")
                     )
-                    ws_plm.Range("R5619:S5619").AutoFill(
-                        Destination=ws_plm.Range(f"R5619:S{n_plm + 1}")
+                    ws_plm.Range(f"R{last_f_plm}:S{last_f_plm}").AutoFill(
+                        Destination=ws_plm.Range(f"R{last_f_plm}:S{n_plm + 1}")
                     )
                     pc_plm_new = wb_bom.PivotCaches().Create(
                         SourceType=_XL_DATABASE,
@@ -1089,6 +961,16 @@ class FormSsbomTemplateBuilder:
             wb_bom.RefreshAll()
             try:
                 excel.CalculateUntilAsyncQueriesDone()
+                if "CTTT_Total" in [
+                    wb_bom.Worksheets(i).Name for i in range(1, wb_bom.Worksheets.Count + 1)
+                ]:
+                    ws_tot_post = wb_bom.Worksheets("CTTT_Total")
+                    last_a_tot = ws_tot_post.Cells(ws_tot_post.Rows.Count, 1).End(_XL_UP).Row
+                    last_f_tot = ws_tot_post.Cells(ws_tot_post.Rows.Count, 4).End(_XL_UP).Row
+                    if last_f_tot >= 3 and last_a_tot > last_f_tot:
+                        ws_tot_post.Range(f"C{last_f_tot}:J{last_f_tot}").AutoFill(
+                            Destination=ws_tot_post.Range(f"C{last_f_tot}:J{last_a_tot}")
+                        )
                 excel.Calculate()
             except Exception:
                 pass
@@ -1202,14 +1084,83 @@ class FormSsbomTemplateBuilder:
                 for c_off, val in enumerate(r7990[:6], start=7):
                     ws_msi.cell(row=49 + offset, column=c_off, value=coerce_excel_general_value(val))
 
-            # 5. CTTT_Total A:B headless summary
+            # Extend CTTT / PLM / R3 helper formulas dynamically across ALL template formula columns
+            # (matches Excel COM AutoFill 1-to-1 regardless of template row ceiling, e.g. 2891 or 9000)
+            n_cttt_written = len(payload.cttt_rows)
+            self._extend_sheet_formulas_openpyxl(
+                ws_cttt,
+                col_indices=list(range(7, 17)) + list(range(18, 26)),  # G..P and R..Y
+                seed_row=3,
+                target_last_row=n_cttt_written + 2,
+            )
+            self._extend_sheet_formulas_openpyxl(
+                ws_plm,
+                col_indices=[14, 18, 19],  # N, R, S
+                seed_row=3,
+                target_last_row=len(plm_rows_13) + 1,
+            )
+            self._extend_sheet_formulas_openpyxl(
+                ws_r3,
+                col_indices=[20, 21],  # T, U
+                seed_row=12,
+                target_last_row=len(r3_rows_17),
+            )
+
+            # 5. CTTT_Total A:B headless summary (start at Row 3 where C3:J... formulas begin!)
             if "CTTT_Total" in wb.sheetnames and cttt_totals:
                 ws_tot = wb["CTTT_Total"]
-                for t_idx, (k_code, q_sum) in enumerate(cttt_totals.items(), start=2):
+                # Clear template Row 2-3 placeholder ('Grand Total') before writing
+                for clr_r in range(2, max(ws_tot.max_row, len(cttt_totals) + 4) + 1):
+                    if ws_tot.cell(row=clr_r, column=1).value is not None:
+                        ws_tot.cell(row=clr_r, column=1, value=None)
+                    if ws_tot.cell(row=clr_r, column=2).value is not None:
+                        ws_tot.cell(row=clr_r, column=2, value=None)
+                for t_idx, (k_code, q_sum) in enumerate(cttt_totals.items(), start=3):
                     ws_tot.cell(row=t_idx, column=1, value=k_code)
                     ws_tot.cell(row=t_idx, column=2, value=int(q_sum) if q_sum.is_integer() else q_sum)
+                self._extend_sheet_formulas_openpyxl(
+                    ws_tot,
+                    col_indices=list(range(3, 11)),  # C..J
+                    seed_row=3,
+                    target_last_row=len(cttt_totals) + 2,
+                )
 
             wb.save(out_path)
             ensure_valid_xlsm_file(out_path)
         finally:
             wb.close()
+
+    @staticmethod
+    def _extend_sheet_formulas_openpyxl(
+        ws: Any,
+        *,
+        col_indices: Sequence[int],
+        seed_row: int,
+        target_last_row: int,
+    ) -> None:
+        """Translate template formulas downward for every missing row up to target_last_row.
+
+        O(1) per column when target_last_row is already covered by template formulas.
+        """
+        if target_last_row <= seed_row:
+            return
+        for col_idx in col_indices:
+            seed_val = ws.cell(row=seed_row, column=col_idx).value
+            if not isinstance(seed_val, str) or not seed_val.startswith("="):
+                continue
+            # Fast-path: already populated at target_last_row -> no work needed
+            if ws.cell(row=target_last_row, column=col_idx).value is not None:
+                continue
+            # Walk back from target_last_row to find first missing row after existing template ceiling
+            start_r = target_last_row
+            while start_r > seed_row + 1 and ws.cell(row=start_r - 1, column=col_idx).value is None:
+                start_r -= 1
+            col_let = openpyxl.utils.get_column_letter(col_idx)
+            translator = Translator(seed_val, origin=f"{col_let}{seed_row}")
+            for ex_r in range(start_r, target_last_row + 1):
+                if ws.cell(row=ex_r, column=col_idx).value is None:
+                    ws.cell(
+                        row=ex_r,
+                        column=col_idx,
+                        value=translator.translate_formula(f"{col_let}{ex_r}"),
+                    )

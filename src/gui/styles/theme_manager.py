@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import sys
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -37,6 +39,7 @@ from src.gui.styles.tokens import (
 )
 
 logger = logging.getLogger(__name__)
+_THEME_SAVE_LOCK = threading.RLock()
 
 DEFAULT_CONFIG_PATH = Path("config/settings.json")
 FALLBACK_CONFIG_PATH = Path.home() / ".ssbom" / "config.json"
@@ -69,6 +72,7 @@ class ThemeManager(QObject):
 
         self._current_theme: str = "light"
         self._effective_theme: str = "light"
+        self._icon_cache: dict[tuple[str, str, int, int], QIcon] = {}
 
         # Load saved theme preference
         saved = self.load_saved_theme()
@@ -134,22 +138,36 @@ class ThemeManager(QObject):
         return "light"
 
     def save_theme(self, theme_name: str) -> None:
-        """Persist theme preference to config file while preserving other config keys."""
-        try:
-            self._config_path.parent.mkdir(parents=True, exist_ok=True)
-            existing: dict[str, Any] = {}
-            if self._config_path.exists():
-                try:
-                    existing = json.loads(self._config_path.read_text(encoding="utf-8"))
-                    if not isinstance(existing, dict):
+        """Persist theme preference to config file atomically while preserving other config keys."""
+        with _THEME_SAVE_LOCK:
+            tmp_path: Path | None = None
+            try:
+                self._config_path.parent.mkdir(parents=True, exist_ok=True)
+                existing: dict[str, Any] = {}
+                if self._config_path.exists():
+                    try:
+                        existing = json.loads(self._config_path.read_text(encoding="utf-8"))
+                        if not isinstance(existing, dict):
+                            existing = {}
+                    except Exception:
                         existing = {}
-                except Exception:
-                    existing = {}
 
-            existing["theme"] = theme_name
-            self._config_path.write_text(json.dumps(existing, indent=2, ensure_ascii=False), encoding="utf-8")
-        except Exception as e:
-            logger.warning(f"Failed to save theme setting to {self._config_path}: {e}")
+                existing["theme"] = theme_name
+                payload = json.dumps(existing, indent=2, ensure_ascii=False)
+                tmp_path = self._config_path.with_name(
+                    f"{self._config_path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+                )
+                tmp_path.write_text(payload, encoding="utf-8")
+                os.replace(tmp_path, self._config_path)
+                tmp_path = None
+            except Exception as e:
+                logger.warning(f"Failed to save theme setting to {self._config_path}: {e}")
+            finally:
+                if tmp_path is not None:
+                    try:
+                        tmp_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
 
     def get_stylesheet(self, theme_name: str | None = None) -> str:
         """Get stylesheet content for given theme ('light' or 'dark').
@@ -311,12 +329,21 @@ class ThemeManager(QObject):
         Returns:
             QIcon rendered with the requested tint, or empty QIcon on missing file.
         """
+        target_color = color or (COLOR_DARK_TEXT_PRIMARY if self.is_dark() else COLOR_LIGHT_TEXT_PRIMARY)
+        if isinstance(size, int):
+            target_size = QSize(size, size)
+        else:
+            target_size = size or QSize(24, 24)
+
+        cache_key = (icon_name, target_color.lower(), target_size.width(), target_size.height())
+        cached = self._icon_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
         svg_path = self.get_icon_path(icon_name)
         if not svg_path.exists():
             logger.warning(f"SVG icon not found: {svg_path}")
             return QIcon()
-
-        target_color = color or (COLOR_DARK_TEXT_PRIMARY if self.is_dark() else COLOR_LIGHT_TEXT_PRIMARY)
 
         try:
             svg_content = svg_path.read_text(encoding="utf-8")
@@ -327,7 +354,6 @@ class ThemeManager(QObject):
             if not renderer.isValid():
                 return QIcon(str(svg_path))
 
-            target_size = size or QSize(24, 24)
             pixmap = QPixmap(target_size)
             pixmap.fill(Qt.GlobalColor.transparent)
 
@@ -335,7 +361,11 @@ class ThemeManager(QObject):
             renderer.render(painter)
             painter.end()
 
-            return QIcon(pixmap)
+            icon = QIcon(pixmap)
+            if len(self._icon_cache) >= 512:
+                self._icon_cache.clear()
+            self._icon_cache[cache_key] = icon
+            return icon
         except Exception as e:
             logger.warning(f"Failed to render styled icon '{icon_name}': {e}")
             return QIcon(str(svg_path))

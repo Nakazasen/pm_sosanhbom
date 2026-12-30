@@ -34,6 +34,7 @@ logger = logging.getLogger(__name__)
 _fault_file_handle: Optional[Any] = None
 _crash_logs_dir: Optional[Path] = None
 _in_exception_hook = False
+_crash_protection_installed = False
 _original_excepthook = sys.excepthook
 _original_threading_excepthook = getattr(threading, "excepthook", None)
 
@@ -362,13 +363,15 @@ def install_qt_message_handler() -> None:
 
 
 def setup_crash_protection(base_dir: Optional[Path] = None) -> Path:
-    """Initialize full crash protection and diagnostic logging.
+    """Initialize full crash protection and diagnostic logging (idempotent).
 
     Returns:
         Resolved logs directory path.
     """
-    global _fault_file_handle
+    global _fault_file_handle, _crash_protection_installed
     log_dir = resolve_logs_directory(base_dir)
+    if _crash_protection_installed and base_dir is None:
+        return log_dir
 
     # 1. Enable faulthandler for low-level OS crashes
     fault_log_path = log_dir / "crash_fault.log"
@@ -408,5 +411,6 @@ def setup_crash_protection(base_dir: Optional[Path] = None) -> Path:
 
     # 4. Register Qt message handler if Qt is imported or available
     install_qt_message_handler()
+    _crash_protection_installed = True
 
     return log_dir

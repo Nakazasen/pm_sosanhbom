@@ -158,12 +158,25 @@ class UpdateDialog(QDialog):
         except Exception:
             pass
 
-    def done(self, result: int) -> None:
+    def _cleanup_resources(self) -> None:
+        from src.gui.async_scan import detach_running_qthread
+
+        wk = getattr(self, "worker", None)
+        if wk is not None:
+            self.worker = None
+            detach_running_qthread(
+                wk,
+                wait_ms=800,
+                signals=(wk.progress_signal, wk.status_signal, wk.finished_signal),
+            )
         self._unsubscribe_i18n()
+
+    def done(self, result: int) -> None:
+        self._cleanup_resources()
         super().done(result)
 
     def closeEvent(self, event: object) -> None:
-        self._unsubscribe_i18n()
+        self._cleanup_resources()
         super().closeEvent(event)  # type: ignore[arg-type]
 
     @staticmethod
@@ -326,20 +339,36 @@ class UpdateDialog(QDialog):
 
     def _start_update(self) -> None:
         """Start downloading and updating."""
+        from src.gui.async_scan import is_qthread_running
+
+        if is_qthread_running(self.worker):
+            return
+
         self.btn_action.setEnabled(False)
         self.btn_cancel.setEnabled(False)
         self.progress_bar.setVisible(True)
         self.progress_bar.setValue(0)
 
-        self.worker = UpdateWorker(
+        worker = UpdateWorker(
             self.delivery_service,
             self.update_manager,
             self.candidate,
         )
-        self.worker.progress_signal.connect(self._on_progress)
-        self.worker.status_signal.connect(self._on_status)
-        self.worker.finished_signal.connect(self._on_finished)
-        self.worker.start()
+        self.worker = worker
+        worker.progress_signal.connect(self._on_progress)
+        worker.status_signal.connect(self._on_status)
+        worker.finished_signal.connect(self._on_finished)
+
+        def _cleanup_update_worker(w: QThread = worker) -> None:
+            if self.worker is w:
+                self.worker = None
+            try:
+                w.deleteLater()
+            except RuntimeError:
+                pass
+
+        worker.finished.connect(_cleanup_update_worker)
+        worker.start()
 
     @pyqtSlot(int, int)
     def _on_progress(self, copied: int, total: int) -> None:

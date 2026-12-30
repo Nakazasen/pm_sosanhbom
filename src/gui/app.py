@@ -16,8 +16,8 @@ import sys
 from pathlib import Path
 from typing import Any, Optional
 
-from PyQt6.QtCore import QObject, QThread, Qt, QTimer, QUrl, pyqtSignal, pyqtSlot
-from PyQt6.QtGui import QAction, QDesktopServices, QFont
+from PyQt6.QtCore import QObject, QSettings, QSize, QThread, Qt, QTimer, QUrl, pyqtSignal, pyqtSlot
+from PyQt6.QtGui import QAction, QDesktopServices, QFont, QIcon
 from PyQt6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -44,6 +44,7 @@ from src.core.path_utils import (
     safe_is_dir,
     safe_is_file,
 )
+from src.gui.guide_panel import AVATAR_FILE, GuidePanel
 from src.gui.leader_view import LeaderWorkspaceView
 from src.gui.member_view import MemberWorkspaceView
 from src.gui.styles import (
@@ -174,6 +175,10 @@ class SSBOMMainWindow(QMainWindow):
                 except Exception:
                     pass
 
+        if hasattr(self, "guide_panel"):
+            if "pytest" not in sys.modules:
+                self._guide_settings().setValue("guide/open", not self.guide_panel.isHidden())
+            self.guide_panel.release()
         if hasattr(self, "leader_view") and self.leader_view is not None:
             try:
                 self.leader_view.close()
@@ -227,6 +232,7 @@ class SSBOMMainWindow(QMainWindow):
         self._init_ui()
         self._setup_logging_dock()
         self._setup_menus_and_toolbars()
+        self._setup_guide_panel()
         self._setup_status_bar()
 
         x, y, w, h, is_compact = compute_smart_geometry(
@@ -241,6 +247,9 @@ class SSBOMMainWindow(QMainWindow):
         )
         self.setMinimumSize(min(880, w), min(480, h))
         self.setGeometry(x, y, w, h)
+        # Open for newcomers; stays closed once the user closed it, or when the window is too narrow for the tables
+        if "pytest" not in sys.modules and w >= 1100 and self._guide_settings().value("guide/open", True, type=bool):
+            self.guide_panel.show()
         get_i18n().subscribe(self.retranslate_ui)
 
         # Schedule background update check if enabled in sources config (skipped during unit testing)
@@ -580,6 +589,10 @@ class SSBOMMainWindow(QMainWindow):
                 self.lang_combo.blockSignals(False)
 
         self.help_menu.setTitle(t("app.menu.help"))
+        # The dock renames its own action together with its title
+        self.guide_panel.setWindowTitle(t("guide.title"))
+        self.action_guide_panel.setText(t("guide.toolbar"))
+        self.action_guide_panel.setToolTip(t("guide.toolbar_tooltip"))
         if hasattr(self, "action_user_guide"):
             self.action_user_guide.setText(t("app.action.user_guide"))
             self.action_user_guide.setToolTip(t("app.action.user_guide_tooltip"))
@@ -600,6 +613,41 @@ class SSBOMMainWindow(QMainWindow):
         self.lbl_tc_indicator.setText(t("app.status.tc_connected"))
         self.lbl_sap_indicator.setText(t("app.status.sap_ready"))
         self._refresh_version_label()
+
+    @staticmethod
+    def _guide_settings() -> QSettings:
+        return QSettings("SSBOM", "SSBOM Manager")
+
+    def _setup_guide_panel(self) -> None:
+        """Virtual BOM employee on the right, opened by the first toolbar button."""
+        self.guide_panel = GuidePanel(self)
+        self.guide_panel.open_full_guide.connect(self._open_user_guide)
+        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.guide_panel)
+        self.guide_panel.hide()
+
+        self.action_guide_panel = self.guide_panel.toggleViewAction()
+        self.action_guide_panel.setText(t("guide.toolbar"))
+        self.action_guide_panel.setToolTip(t("guide.toolbar_tooltip"))
+        avatar = get_asset_path(AVATAR_FILE)
+        self.action_guide_panel.setIcon(QIcon(str(avatar)) if avatar else self.theme_mgr.get_styled_icon("info"))
+        first = self.toolbar.actions()[0]
+        self.toolbar.insertAction(first, self.action_guide_panel)
+        self.toolbar.insertSeparator(first)
+        guide_button = self.toolbar.widgetForAction(self.action_guide_panel)
+        guide_button.setObjectName("guideToolButton")
+        guide_button.setStyleSheet(
+            "#guideToolButton { background: #22704F; color: white; border-radius: 6px; padding: 4px 12px; font-weight: bold; }"
+            "#guideToolButton:hover { background: #2C8C64; }"
+        )
+        self.help_menu.insertAction(self.action_user_guide, self.action_guide_panel)
+
+        self.tabs.currentChanged.connect(self._sync_guide_screen)
+        self.leader_view.step_stack.currentChanged.connect(self._sync_guide_screen)
+        self._sync_guide_screen()
+
+    def _sync_guide_screen(self, *_args: object) -> None:
+        on_member = self.tabs.currentWidget() is self.member_view
+        self.guide_panel.set_screen("member" if on_member else f"leader{self.leader_view.step_stack.currentIndex() + 1}")
 
     def _setup_logging_dock(self) -> None:
         """Setup dockable real-time logging console at bottom."""
@@ -971,7 +1019,7 @@ class SSBOMMainWindow(QMainWindow):
         if hasattr(self, "action_about"):
             self.action_about.setIcon(self.theme_mgr.get_styled_icon("info"))
         if hasattr(self, "btn_toggle_log"):
-            self.btn_toggle_log.setIcon(self.theme_mgr.get_styled_icon("clipboard", size=14))
+            self.btn_toggle_log.setIcon(self.theme_mgr.get_styled_icon("clipboard", size=QSize(14, 14)))
         if hasattr(self, "tabs") and self.tabs.count() >= 2:
             self.tabs.setTabIcon(0, self.theme_mgr.get_styled_icon("users"))
             self.tabs.setTabIcon(1, self.theme_mgr.get_styled_icon("user-check"))
@@ -1062,18 +1110,22 @@ class SSBOMMainWindow(QMainWindow):
         if getattr(self, "_active_update_dialog", None) is not None:
             if self._active_update_dialog.isVisible():
                 return
+        dlg = None
         try:
-            self._active_update_dialog = UpdateDialog(
+            dlg = UpdateDialog(
                 parent=self,
                 candidate=candidate,
                 current_version=current_ver,
                 delivery_service=delivery,
                 update_manager=update_mgr,
             )
-            self._active_update_dialog.exec()
+            self._active_update_dialog = dlg
+            dlg.exec()
         except Exception as exc:
             logger.debug("Failed to display update dialog: %s", exc)
         finally:
+            if dlg is not None:
+                dlg.deleteLater()
             self._active_update_dialog = None
 
     def _prune_old_updates_background(self) -> None:

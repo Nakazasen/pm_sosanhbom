@@ -234,7 +234,8 @@ class TestPLMDownloadDialogM3:
         dlg.txt_parts.setPlainText("110C3F3NL0")
         assert len(dlg.current_items) == 1
 
-        with patch("src.gui.plm_download_dialog.UnifiedBOMDownloadWorker") as MockWorkerClass, \
+        with patch("src.gui.rule_set_confirm_dialog.confirm_rule_sets", return_value=True), \
+             patch("src.gui.plm_download_dialog.UnifiedBOMDownloadWorker") as MockWorkerClass, \
              patch("src.gui.plm_download_dialog.QThread") as MockThreadClass:
             # Case A: chk_apply_bolocbom is checked
             dlg._trigger_download("TC24")

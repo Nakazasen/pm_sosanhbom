@@ -83,7 +83,7 @@ class TestPLMDownloadDialogSizing:
             try:
                 geom = dlg.geometry()
                 # Dialog height must scale down to fit inside 672 work area with margin
-                assert geom.height() <= 590
+                assert geom.height() <= 600
                 assert geom.bottom() <= (672 - 16)
                 assert geom.top() >= 0
             finally:

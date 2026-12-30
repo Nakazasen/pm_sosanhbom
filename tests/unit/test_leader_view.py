@@ -400,7 +400,12 @@ class TestLeaderWizardStep2:
         mach_dir = tmp_path / "Virgo" / "11002YJ3NL0"
         mach_dir.mkdir(parents=True, exist_ok=True)
         plm_file = mach_dir / "PLM_11002YJ3NL0.xlsx"
-        plm_file.write_text("RAW_PLM_DATA")
+        pd.DataFrame(
+            [
+                {"level": 0, "item_id": "11002YJ3NL0", "item_name": "MACHINE", "quantity": 1},
+                {"level": 1, "item_id": "302FP02010", "item_name": "BRACKET", "quantity": 1},
+            ]
+        ).to_excel(plm_file, index=False)
 
         step2.refresh_sourcing_table()
         step2.execute_bom_filtering()
@@ -410,6 +415,43 @@ class TestLeaderWizardStep2:
         backups = list(backup_dir.glob("PLM_11002YJ3NL0_*.xlsx"))
         assert len(backups) >= 1
         assert view.state.machines[0].is_filtered is True
+
+    def test_execute_bom_filtering_never_marks_a_failed_file_as_filtered(
+        self,
+        qapp: QApplication,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """An unreadable PLM file is reported and stays 'not filtered'."""
+        warnings: list[str] = []
+        monkeypatch.setattr(QMessageBox, "warning", lambda _p, _t, m, *a: warnings.append(m))
+        view = LeaderWorkspaceView(base_dir=tmp_path)
+        step1, step2 = view.step1_widget, view.step2_widget
+        step1.model_combo.setCurrentText("Virgo")
+        step1.machine_table.setRowCount(0)
+        step1._add_machine_row(code="11002YJ3NL0")
+        step1.sync_state_from_ui()
+        mach_dir = tmp_path / "Virgo" / "11002YJ3NL0"
+        mach_dir.mkdir(parents=True, exist_ok=True)
+        (mach_dir / "PLM_11002YJ3NL0.xlsx").write_text("RAW_PLM_DATA")
+        step2.refresh_sourcing_table()
+        step2.execute_bom_filtering()
+        assert view.state.machines[0].is_filtered is False
+        assert warnings and "11002YJ3NL0" in warnings[0]
+
+    def test_execute_bom_filtering_uses_each_machines_own_model(
+        self,
+        qapp: QApplication,
+        tmp_path: Path,
+    ) -> None:
+        """A mixed project must not filter every machine with the project model."""
+        from types import SimpleNamespace
+
+        view = LeaderWorkspaceView(base_dir=tmp_path)
+        view.state.model_name = "Virgo"
+        pick = view.step2_widget._filter_model_for_machine
+        assert pick(SimpleNamespace(model_name="Spica", machine_code="X")) == "Spica"
+        assert pick(SimpleNamespace(model_name="(Chưa định nghĩa)", machine_code="ZZZZ")) == "Virgo"
 
     def test_auto_route_downloaded_files_to_machine_folder(
         self,

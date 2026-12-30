@@ -14,9 +14,143 @@ import threading
 import time
 from typing import Any, Callable, Sequence, TypeVar
 
-from PyQt6.QtCore import QCoreApplication, QObject, QRunnable, Qt, QThreadPool, pyqtSignal
+from PyQt6.QtCore import QCoreApplication, QObject, QRunnable, Qt, QThread, QThreadPool, pyqtSignal
 
 logger = logging.getLogger(__name__)
+
+_DETACHED_QTHREADS_LOCK = threading.Lock()
+_DETACHED_QTHREADS: set[QThread] = set()
+_DETACHED_KEEPALIVE: set[QObject] = set()
+
+
+def is_qthread_running(thread: QThread | None) -> bool:
+    """Safely check QThread.isRunning() without raising RuntimeError on deleted C++ wrappers."""
+    if thread is None:
+        return False
+    try:
+        return bool(thread.isRunning())
+    except RuntimeError:
+        return False
+
+
+def detach_running_qthread(
+    thread: QThread | None,
+    *,
+    cancel_fn: Callable[[], None] | None = None,
+    wait_ms: int = 800,
+    signals: Sequence[Any] = (),
+    keepalive_objects: Sequence[QObject] = (),
+) -> None:
+    """Safely stop or detach a QThread so destroying its owning dialog never triggers qFatal.
+
+    - Disconnects any provided signals so late callbacks cannot touch a deleted QWidget.
+    - Requests cancellation (`cancel_fn` / `requestInterruption` / `quit`) and waits up to `wait_ms`.
+    - If still running after `wait_ms`, reparents to `None` and retains a module-level strong
+      reference until `finished` fires, then schedules `deleteLater()`.
+    """
+    if thread is None:
+        return
+
+    for sig in signals:
+        try:
+            sig.disconnect()
+        except Exception:
+            pass
+
+    if cancel_fn is not None:
+        try:
+            cancel_fn()
+        except Exception:
+            pass
+
+    try:
+        is_running = bool(thread.isRunning())
+    except RuntimeError:
+        return
+
+    if is_running:
+        try:
+            thread.requestInterruption()
+        except Exception:
+            pass
+        try:
+            thread.quit()
+        except Exception:
+            pass
+        if wait_ms > 0:
+            try:
+                thread.wait(int(wait_ms))
+            except Exception:
+                pass
+        try:
+            is_running = bool(thread.isRunning())
+        except RuntimeError:
+            return
+
+    if is_running:
+        try:
+            thread.setParent(None)
+        except Exception:
+            pass
+        with _DETACHED_QTHREADS_LOCK:
+            _DETACHED_QTHREADS.add(thread)
+            for obj in keepalive_objects:
+                if obj is not None:
+                    _DETACHED_KEEPALIVE.add(obj)
+
+        cleaned = False
+
+        def _on_detached_done(
+            *_args: Any,
+            t_ref: QThread = thread,
+            objs: tuple[QObject, ...] = tuple(keepalive_objects),
+        ) -> None:
+            nonlocal cleaned
+            with _DETACHED_QTHREADS_LOCK:
+                if cleaned:
+                    return
+                cleaned = True
+                _DETACHED_QTHREADS.discard(t_ref)
+                for obj in objs:
+                    _DETACHED_KEEPALIVE.discard(obj)
+            for obj in objs:
+                try:
+                    obj.deleteLater()
+                except Exception:
+                    pass
+            try:
+                t_ref.deleteLater()
+            except Exception:
+                pass
+
+        # Bind directly to the base C++ QThread.finished() 0-arg signal so
+        # subclasses shadowing `finished = pyqtSignal(...)` still trigger cleanup
+        # on both normal completion and error-path exits.
+        connected_finished = False
+        try:
+            QThread.finished.__get__(thread, QThread).connect(_on_detached_done)
+            connected_finished = True
+        except Exception:
+            try:
+                thread.finished.connect(_on_detached_done)
+                connected_finished = True
+            except Exception:
+                pass
+
+        # Close TOCTOU window if thread exited between isRunning() and connect()
+        if not connected_finished or not is_qthread_running(thread):
+            _on_detached_done()
+    else:
+        for obj in keepalive_objects:
+            if obj is not None:
+                try:
+                    obj.deleteLater()
+                except Exception:
+                    pass
+        try:
+            thread.deleteLater()
+        except Exception:
+            pass
 
 _T = TypeVar("_T")
 _R = TypeVar("_R")

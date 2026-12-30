@@ -77,8 +77,8 @@ class AppUpdateManager:
                             "entrypoint": "src/gui/app.py",
                             "manifest_sha256": "",
                         }
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Failed to read release.json (%s): %s", self.release_json_path, exc)
 
         return {"active_version": "1.0.0", "entrypoint": "src/gui/app.py", "manifest_sha256": ""}
 
@@ -375,8 +375,8 @@ class AppUpdateManager:
                 prev_ver = str(prev_data.get("active_version") or "").strip()
                 if prev_ver:
                     protected.add(prev_ver)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Failed to read previous.json (%s): %s", self.previous_json_path, exc)
 
         pending_pkg_names: Set[str] = set()
         pending_file = self.install_root / ".updates" / "pending_update.json"
@@ -392,8 +392,8 @@ class AppUpdateManager:
                 fb_name = str(pend.get("fallback_package_name") or "").strip()
                 if fb_name:
                     pending_pkg_names.add(fb_name)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Failed to read pending_update.json (%s): %s", pending_file, exc)
 
         removed_apps = 0
         if self.apps_dir.is_dir():

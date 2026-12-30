@@ -36,21 +36,27 @@ logger = logging.getLogger(__name__)
 COMMON_MODELS: list[str] = ["Virgo", "Libra2", "Spica", "Iris2024", "Sirius2", "Mebius", "Polaris"]
 
 
+_ALLOWED_VARIANT_SUFFIX_RE = re.compile(r"^(?:\d+ppm|next|pro|plus)$", re.IGNORECASE)
+
+
 def normalize_model_name(name: str) -> str | None:
-    """Normalize model name for case-insensitive lookup without matching short prefixes."""
+    """Normalize model name for case-insensitive lookup without collapsing distinct generations (e.g. Virgo2 != Virgo)."""
     if not name or not isinstance(name, str):
         return None
     cleaned = name.strip().lower()
     if not cleaned:
         return None
-    for known in COMMON_MODELS:
+    c_alpha = re.sub(r"[^a-zA-Z0-9]", "", cleaned)
+    # Match longer specific models first
+    for known in sorted(COMMON_MODELS, key=len, reverse=True):
         k_low = known.lower()
-        if k_low == cleaned or cleaned.startswith(k_low):
-            return known
         k_alpha = re.sub(r"[^a-zA-Z0-9]", "", k_low)
-        c_alpha = re.sub(r"[^a-zA-Z0-9]", "", cleaned)
-        if k_alpha and (k_alpha == c_alpha or c_alpha.startswith(k_alpha)):
+        if k_low == cleaned or (k_alpha and k_alpha == c_alpha):
             return known
+        if k_alpha and c_alpha.startswith(k_alpha):
+            rem = c_alpha[len(k_alpha):]
+            if rem and _ALLOWED_VARIANT_SUFFIX_RE.match(rem):
+                return known
     return None
 
 
@@ -224,8 +230,8 @@ class ModelPruner:
         if self._has_custom_rules and model_name in self.rules_registry:
             return self.rules_registry[model_name]
 
-        # 1. Query dynamic rules from shared SQLite DB
-        normalized = normalize_model_name(model_name)
+        # 1. Query dynamic rules from shared SQLite DB: the model's own rules or the rule set confirmed by
+        #    the user. A similar name is never enough, so there is no prefix/family guessing here.
         if self.use_db:
             try:
                 if self.filter_manager is None:
@@ -234,10 +240,9 @@ class ModelPruner:
                 db_rules = self.filter_manager.get_model_rules_for_pruner(model_name)
                 if db_rules:
                     return db_rules
-                if normalized and normalized.lower() != model_name.strip().lower():
-                    db_norm_rules = self.filter_manager.get_model_rules_for_pruner(normalized)
-                    if db_norm_rules:
-                        return db_norm_rules
+                disabled = getattr(self.filter_manager, "is_filter_disabled", None)
+                if disabled is not None and disabled(model_name):
+                    return []
             except Exception as ex:
                 logger.warning("Could not load rules from DB for model %s: %s", model_name, ex)
 
@@ -251,8 +256,6 @@ class ModelPruner:
             if key.lower() == clean:
                 return self.rules_registry[key]
 
-        if normalized and normalized in self.rules_registry:
-            return self.rules_registry[normalized]
         if self.strict:
             raise ValueError(
                 f"Model '{model_name}' not found in BolocBom rules registry. "
@@ -370,7 +373,10 @@ class ModelPruner:
                 if rule.action:
                     act = rule.action.strip().lower()
                     if act in ("prune_node", "delete_node"):
-                        current_nodes.pop(idx)
+                        del_end = idx + 1
+                        while del_end < len(current_nodes) and current_nodes[del_end].level > current_level:
+                            del_end += 1
+                        del current_nodes[idx:del_end]
                         continue
                     elif act in ("prune_children", "delete_children"):
                         del_start = idx + 1
@@ -390,10 +396,13 @@ class ModelPruner:
                 has_children = node.has_children
                 next_level = current_nodes[idx + 1].level if idx + 1 < len(current_nodes) else 0
 
-                # Rule 1: has_children == True AND level == 6
+                # Rule 1: has_children == True AND level == 6 (delete node and its entire subtree)
                 if has_children and current_level == 6:
-                    current_nodes.pop(idx)
-                    # Don't increment idx; next item shifted into idx
+                    del_end = idx + 1
+                    while del_end < len(current_nodes) and current_nodes[del_end].level > current_level:
+                        del_end += 1
+                    del current_nodes[idx:del_end]
+                    # Don't increment idx; next sibling shifted into idx
 
                 # Rule 2: has_children == True AND level < next_level
                 elif has_children and current_level < next_level:
@@ -508,9 +517,12 @@ class ModelPruner:
                 ws = wb.active
 
             max_r = ws.max_row
+            # Determine actual first data row so non-row-1 headers are never deleted
+            all_parsed_rows = [n.row_index for n in raw_tree.flatten() if n.row_index is not None]
+            first_data_row = min(all_parsed_rows) if all_parsed_rows else 2
             # Collect rows to delete in descending order
             rows_to_delete = sorted(
-                [r for r in range(2, max_r + 1) if r not in retained_row_indices],
+                [r for r in range(first_data_row, max_r + 1) if r not in retained_row_indices],
                 reverse=True,
             )
 

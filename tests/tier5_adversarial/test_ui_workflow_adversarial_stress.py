@@ -120,7 +120,7 @@ class TestCorruptedWorkbooksStress:
         res = view.open_assignment_package(corrupt_file)
         assert res is True  # File exists, state initialized
         assert view.is_submitted_ok is False
-        assert "CHƯA NỘP" in view.lbl_submission_seal.text()
+        assert "CHƯA HOÀN THÀNH" in view.lbl_submission_seal.text()
 
 
 # =============================================================================

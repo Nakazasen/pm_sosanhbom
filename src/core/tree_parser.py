@@ -16,6 +16,7 @@ import openpyxl
 import pandas as pd
 
 from src.core.models import BOMNode, BOMTree
+from src.core.number_utils import clean_scalar_str, normalize_part_code_str, parse_quantity
 from src.core.tc24_roundtrip import (
     count_level_header_columns,
     extract_tc24_removed_row_indices,
@@ -118,29 +119,13 @@ def _parse_int_level(val: Any) -> int | None:
 
 
 def _parse_float_qty(val: Any, default: float = 1.0) -> float:
-    """Parse component quantity float with fallback."""
-    if val is None:
-        return default
-    if isinstance(val, (int, float)):
-        return float(val)
-    text = str(val).strip().replace(",", ".")
-    try:
-        return float(text)
-    except ValueError:
-        match = re.search(r"[-+]?\d*\.?\d+", text)
-        if match:
-            try:
-                return float(match.group(0))
-            except ValueError:
-                return default
-        return default
+    """Parse component quantity float with fail-closed NaN/Inf and locale separator handling."""
+    return parse_quantity(val, default=default, extract_embedded=True)
 
 
 def _clean_str(val: Any) -> str:
-    """Clean string values, returning empty string for None."""
-    if val is None:
-        return ""
-    return str(val).strip()
+    """Clean string values, returning empty string for None/NaN/NaT."""
+    return clean_scalar_str(val)
 
 
 class PLMTreeParser:
@@ -482,7 +467,7 @@ class PLMTreeParser:
             if parsed_level is None:
                 continue
 
-            item_id = _clean_str(row[id_col]) if id_col < len(row) else ""
+            item_id = normalize_part_code_str(row[id_col]) if id_col < len(row) else ""
             item_name = _clean_str(row[name_col]) if name_col < len(row) else ""
             has_children = (
                 _parse_bool(row[has_child_col])

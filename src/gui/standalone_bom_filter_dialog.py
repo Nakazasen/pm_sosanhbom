@@ -215,6 +215,8 @@ class StandaloneBOMFilterDialog(QDialog):
         self.detected_files: list[Path] = []
         self._selected_file_paths: list[Path] = []
         self.worker: Optional[StandalonePruneWorker] = None
+        from src.gui.async_scan import GenerationalScanController
+        self._scan_ctrl = GenerationalScanController(self)
 
         self._init_ui()
         self._apply_theme()
@@ -444,6 +446,7 @@ class StandaloneBOMFilterDialog(QDialog):
 
         self.log_view = QPlainTextEdit()
         self.log_view.setReadOnly(True)
+        self.log_view.setMaximumBlockCount(2000)
         self.log_view.setFont(QFont("Consolas", 9))
         l_layout.addWidget(self.log_view)
         mid_splitter.addWidget(log_container)
@@ -739,20 +742,68 @@ class StandaloneBOMFilterDialog(QDialog):
             )
             return
 
-        pattern = "PLM_*.xls*" if self.chk_prefix_plm_only.isChecked() else "*.xls*"
-        iterator = d_p.rglob(pattern) if self.chk_recursive.isChecked() else d_p.glob(pattern)
+        recursive = self.chk_recursive.isChecked()
+        plm_only = self.chk_prefix_plm_only.isChecked()
+        from src.gui.async_scan import should_run_async
 
-        files: list[Path] = []
-        for f in iterator:
-            if not f.is_file():
-                continue
-            if should_skip_bom_discovery_path(f, root_dir=d_p):
-                continue
-            files.append(f)
+        def _collect_files(is_cancelled: Any = None) -> list[Path]:
+            import os
 
-        files.sort(key=lambda p: (p.name.lower(), str(p).lower()))
-        self.detected_files = files
-        self._populate_table()
+            found: list[Path] = []
+            max_depth = 6 if recursive else 1
+
+            def _walk(curr: Path, depth: int) -> None:
+                if is_cancelled is not None and is_cancelled():
+                    return
+                try:
+                    with os.scandir(curr) as it:
+                        for entry in it:
+                            if is_cancelled is not None and is_cancelled():
+                                return
+                            name = entry.name
+                            if name.startswith(("~$", ".~")):
+                                continue
+                            try:
+                                if entry.is_dir(follow_symlinks=False):
+                                    if depth < max_depth:
+                                        sub_p = Path(entry.path)
+                                        # Probe with a file name: the helper judges files, and a bare folder has no Excel suffix
+                                        if not should_skip_bom_discovery_path(sub_p / "PLM_probe.xlsx", root_dir=d_p):
+                                            _walk(sub_p, depth + 1)
+                                    continue
+                                if not entry.is_file(follow_symlinks=False):
+                                    continue
+                            except OSError:
+                                continue
+                            low = name.lower()
+                            if not (low.endswith(".xlsx") or low.endswith(".xlsm") or low.endswith(".xls")):
+                                continue
+                            if plm_only and not name.upper().startswith("PLM_"):
+                                continue
+                            f_p = Path(entry.path)
+                            if should_skip_bom_discovery_path(f_p, root_dir=d_p):
+                                continue
+                            found.append(f_p)
+                except OSError:
+                    pass
+
+            _walk(d_p, 1)
+            found.sort(key=lambda p: (p.name.lower(), str(p).lower()))
+            return found
+
+        def _apply_found(files: list[Path]) -> None:
+            self.detected_files = files
+            self._populate_table()
+
+        if should_run_async():
+            self.btn_start.setEnabled(False)
+            self._scan_ctrl.submit_cancellable(
+                _collect_files,
+                on_result=_apply_found,
+                on_error=lambda msg: (_apply_found([]), self._on_worker_log(sanitize_error_for_user(msg))),
+            )
+        else:
+            _apply_found(_collect_files())
 
     def _load_selected_files(self, paths: list[Path]) -> None:
         """Load an explicit list of files into table."""
@@ -851,6 +902,11 @@ class StandaloneBOMFilterDialog(QDialog):
             if reply != QMessageBox.StandardButton.Yes:
                 return
 
+        from src.gui.rule_set_confirm_dialog import confirm_rule_sets
+
+        if not confirm_rule_sets(self, [m for _, _, m in worker_files], self.filter_manager):
+            return
+
         # Clear logs & reset progress
         self.log_view.clear()
         self.progress_bar.setValue(0)
@@ -864,22 +920,42 @@ class StandaloneBOMFilterDialog(QDialog):
         self.btn_rescan.setEnabled(False)
         self.btn_close.setEnabled(False)
 
+        from src.gui.async_scan import is_qthread_running
+
+        if is_qthread_running(self.worker):
+            return
+
         # Launch worker thread
-        self.worker = StandalonePruneWorker(
+        worker = StandalonePruneWorker(
             files=worker_files,
             filter_manager=self.filter_manager,
             create_backup=self.chk_backup.isChecked(),
             output_as_new=self.rb_save_new.isChecked(),
         )
-        self.worker.progress_signal.connect(self._on_worker_progress)
-        self.worker.log_signal.connect(self._on_worker_log)
-        self.worker.file_finished_signal.connect(self._on_worker_file_finished)
-        self.worker.all_finished_signal.connect(self._on_worker_all_finished)
-        self.worker.start()
+        self.worker = worker
+        worker.progress_signal.connect(self._on_worker_progress)
+        worker.log_signal.connect(self._on_worker_log)
+        worker.file_finished_signal.connect(self._on_worker_file_finished)
+        worker.all_finished_signal.connect(self._on_worker_all_finished)
+
+        def _cleanup_prune_worker(w: QThread = worker) -> None:
+            if self.worker is w:
+                self.worker = None
+            try:
+                w.deleteLater()
+            except RuntimeError:
+                pass
+
+        worker.finished.connect(_cleanup_prune_worker)
+        worker.start()
 
     def _on_stop_pruning(self) -> None:
         """Request worker thread to cancel."""
-        if self.worker and self.worker.isRunning():
+        from src.gui.async_scan import is_qthread_running
+
+        if self.worker is not None and (
+            is_qthread_running(self.worker) if isinstance(self.worker, QThread) else bool(self.worker.isRunning())
+        ):
             self.lbl_progress_status.setText(t("standalone_filter.status_stopping"))
             self.worker.cancel()
 
@@ -972,6 +1048,33 @@ class StandaloneBOMFilterDialog(QDialog):
         except Exception as ex:
             logger.error("Could not open directory: %s", ex)
 
+    def _cleanup_resources(self) -> None:
+        if hasattr(self, "_scan_ctrl"):
+            self._scan_ctrl.dispose()
+        wk = getattr(self, "worker", None)
+        if wk is not None:
+            if isinstance(wk, QThread):
+                self.worker = None
+                from src.gui.async_scan import detach_running_qthread
+
+                detach_running_qthread(
+                    wk,
+                    cancel_fn=wk.cancel,
+                    wait_ms=1500,
+                    signals=(
+                        wk.progress_signal,
+                        wk.log_signal,
+                        wk.file_finished_signal,
+                        wk.all_finished_signal,
+                    ),
+                )
+            elif getattr(wk, "isRunning", None) and wk.isRunning():
+                if hasattr(wk, "cancel"):
+                    wk.cancel()
+                if hasattr(wk, "wait"):
+                    wk.wait(1500)
+        self._unsubscribe_i18n()
+
     def reject(self) -> None:
         """Handle dialog close/escape request."""
         if self.worker and self.worker.isRunning():
@@ -984,8 +1087,7 @@ class StandaloneBOMFilterDialog(QDialog):
             )
             if reply != QMessageBox.StandardButton.Yes:
                 return
-            self.worker.cancel()
-            self.worker.wait(3000)
+        self._cleanup_resources()
         super().reject()
 
     def closeEvent(self, event: Any) -> None:
@@ -999,13 +1101,11 @@ class StandaloneBOMFilterDialog(QDialog):
                 QMessageBox.StandardButton.No,
             )
             if reply == QMessageBox.StandardButton.Yes:
-                self.worker.cancel()
-                self.worker.wait(3000)
                 event.accept()
             else:
                 event.ignore()
                 return
-        self._unsubscribe_i18n()
+        self._cleanup_resources()
         super().closeEvent(event)
 
     def _unsubscribe_i18n(self) -> None:
@@ -1015,5 +1115,5 @@ class StandaloneBOMFilterDialog(QDialog):
             pass
 
     def done(self, result: int) -> None:
-        self._unsubscribe_i18n()
+        self._cleanup_resources()
         super().done(result)

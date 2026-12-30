@@ -78,6 +78,11 @@ class I18nManager:
                 logger.warning("Locale file not found: %s", json_file)
                 self._catalogs[lang_code] = {}
 
+    @property
+    def catalogs(self) -> Dict[str, Dict[str, str]]:
+        """Every loaded translation as {language: {key: text}}."""
+        return self._catalogs
+
     def reload_catalogs(self) -> None:
         """Reload JSON translation catalogs from disk."""
         self._load_catalogs()
@@ -213,6 +218,9 @@ class I18nManager:
                     self._retired_qt_translators.append(old_tr)
                 except Exception:
                     pass
+            # Bound retired translator ring buffer so repeated language toggles never leak memory
+            if len(self._retired_qt_translators) > 4:
+                del self._retired_qt_translators[:-4]
             self._qt_translators.clear()
 
             locale_map = {

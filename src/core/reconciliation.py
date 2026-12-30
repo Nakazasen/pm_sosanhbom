@@ -17,6 +17,7 @@ from typing import Any
 import pandas as pd
 
 from src.core.models import BOMTree
+from src.core.number_utils import normalize_part_code_str, parse_quantity
 
 
 @dataclass
@@ -40,21 +41,21 @@ class ReconciliationResult:
 
 def _clean_part_code(val: Any) -> str:
     """Normalize part code by converting to string, stripping whitespace, and uppercasing."""
-    if val is None or pd.isna(val):
-        return ""
-    return str(val).strip().upper()
+    return normalize_part_code_str(val)
 
 
 def _to_float(val: Any) -> float:
-    """Safely convert value to float, defaulting to 0.0 if invalid or NaN."""
-    if val is None or pd.isna(val):
-        return 0.0
-    if isinstance(val, str):
-        val = val.strip().replace(",", ".")
-    try:
-        return float(val)
-    except (ValueError, TypeError):
-        return 0.0
+    """Safely convert value to finite float, defaulting to 0.0 if invalid or NaN."""
+    return parse_quantity(val, default=0.0)
+
+
+def _first_non_empty(series: pd.Series) -> str:
+    """Return the first non-empty string in a grouped pandas Series."""
+    for val in series:
+        s = str(val or "").strip()
+        if s and s.lower() not in ("nan", "none"):
+            return s
+    return ""
 
 
 def _normalize_rev(val: Any) -> str:
@@ -202,10 +203,10 @@ def _extract_plm_summary(plm_data: Any) -> pd.DataFrame:
     else:
         df_plm["_clean_rev"] = ""
 
-    # Group by normalized code
+    # Group by normalized code (prefer first non-empty revision)
     summary = df_plm.groupby("_norm_code", as_index=False).agg(
         plm_qty=("_clean_qty", "sum"),
-        plm_rev=("_clean_rev", "first"),
+        plm_rev=("_clean_rev", _first_non_empty),
     )
     summary.rename(columns={"_norm_code": "part_code"}, inplace=True)
     return summary
@@ -227,28 +228,74 @@ def _extract_r3_summary(r3_data: Any) -> pd.DataFrame:
     if df_r3.empty:
         return pd.DataFrame(columns=["part_code", "r3_qty", "r3_rev"])
 
-    # Resolve part code column
-    code_col = None
-    for candidate in ["part_code", "MÃ LINH KIỆN", "item_id", "material", "Material", "Part Code"]:
-        if candidate in df_r3.columns:
-            code_col = candidate
-            break
+    col_lookup = {str(c).strip().lower(): c for c in df_r3.columns}
+
+    def _find_col(exact_candidates: tuple[str, ...], substr_candidates: tuple[str, ...] = ()) -> Any:
+        for cand in exact_candidates:
+            if cand in col_lookup:
+                return col_lookup[cand]
+        for sub in substr_candidates:
+            for col_low, col_orig in col_lookup.items():
+                if sub in col_low:
+                    return col_orig
+        return None
+
+    # Resolve part code column (case-insensitive, fail-closed instead of blindly taking col 0 'Level')
+    code_col = _find_col(
+        (
+            "part_code",
+            "mã linh kiện",
+            "mã lk",
+            "item_id",
+            "material",
+            "part code",
+            "component (material)",
+            "component number",
+            "component no.",
+            "component no",
+            "component",
+        ),
+        ("component (material)", "component number", "component no", "mã linh kiện", "part code"),
+    )
     if code_col is None:
-        code_col = df_r3.columns[0]
+        # Only fall back to col 0 when it is NOT clearly a hierarchy level/index column
+        first_col = df_r3.columns[0]
+        first_low = str(first_col).strip().lower()
+        if first_low in ("level", "lev", "stt", "no", "no.", "item", "unnamed: 0") or first_low.startswith("dynamic list"):
+            return pd.DataFrame(columns=["part_code", "r3_qty", "r3_rev"])
+        code_col = first_col
 
     # Resolve quantity column
-    qty_col = None
-    for candidate in ["r3_total_qty", "quantity", "SỐ LƯỢNG", "qty", "r3_qty", "Quantity"]:
-        if candidate in df_r3.columns:
-            qty_col = candidate
-            break
+    qty_col = _find_col(
+        (
+            "r3_total_qty",
+            "quantity",
+            "số lượng",
+            "qty",
+            "q.ty",
+            "r3_qty",
+            "component quantity",
+            "comp. qty",
+            "comp. qty (c)",
+            "qty (r3)",
+        ),
+        ("component quantity", "quantity", "số lượng"),
+    )
 
     # Resolve revision column
-    rev_col = None
-    for candidate in ["revision", "rev_r3", "Rev R3", "rev", "Revision"]:
-        if candidate in df_r3.columns:
-            rev_col = candidate
-            break
+    rev_col = _find_col(
+        (
+            "revision",
+            "rev_r3",
+            "rev r3",
+            "rev",
+            "revlev",
+            "revision level",
+            "revision level (revlev)",
+            "rev. level",
+        ),
+        ("revlev", "revision level", "rev r3"),
+    )
 
     df_r3["_norm_code"] = df_r3[code_col].apply(_clean_part_code)
     df_r3 = df_r3[df_r3["_norm_code"] != ""]
@@ -265,7 +312,7 @@ def _extract_r3_summary(r3_data: Any) -> pd.DataFrame:
 
     summary = df_r3.groupby("_norm_code", as_index=False).agg(
         r3_qty=("_clean_qty", "sum"),
-        r3_rev=("_clean_rev", "first"),
+        r3_rev=("_clean_rev", _first_non_empty),
     )
     summary.rename(columns={"_norm_code": "part_code"}, inplace=True)
     return summary
@@ -698,8 +745,12 @@ def migrate_annotations(
     old_copy["_pt"] = old_copy[pic_col].fillna("") if pic_col else ""
     old_copy["_ql"] = old_copy[chk_col].fillna("") if chk_col else ""
 
-    # Deduplicate old annotations by key
-    old_annotations = old_copy[["_clean_key", "_gt", "_pt", "_ql"]].drop_duplicates(subset=["_clean_key"])
+    # Deduplicate old annotations by key, preferring the first non-empty value per column
+    old_annotations = old_copy.groupby("_clean_key", as_index=False).agg(
+        _gt=("_gt", _first_non_empty),
+        _pt=("_pt", _first_non_empty),
+        _ql=("_ql", _first_non_empty),
+    )
 
     new_copy = df_new_plm.copy()
     new_copy["_clean_key"] = new_copy[new_key].apply(_clean_part_code)

@@ -48,6 +48,7 @@ from PyQt6.QtWidgets import (
 )
 
 from src.core.msi_engine import FixSerialMaster, MSIEngine, evaluate_msi_branch
+from src.core.number_utils import parse_quantity
 from src.core.path_utils import get_app_base_dir, safe_dialog_start_dir
 from src.core.reconciliation import (
     ReconciliationEngine,
@@ -144,7 +145,6 @@ class MemberWorkflowStepper(QFrame):
         self._step_labels: list[QLabel] = []
         self._icon_labels: list[QLabel] = []
         self._init_ui()
-        get_i18n().subscribe(self.retranslate_ui)
 
     def _init_ui(self) -> None:
         layout = QHBoxLayout(self)
@@ -305,6 +305,13 @@ class MemberWorkspaceView(QWidget):
         self._init_ui()
         self._populate_canonical_msi_table()
         get_i18n().subscribe(self.retranslate_ui)
+
+    def closeEvent(self, event: Any) -> None:
+        try:
+            get_i18n().unsubscribe(self.retranslate_ui)
+        except Exception:
+            pass
+        super().closeEvent(event)
 
     # =========================================================================
     # UI Layout Construction
@@ -1514,10 +1521,7 @@ class MemberWorkspaceView(QWidget):
                 page = cols[0]
                 code = cols[1]
                 name = cols[2]
-                try:
-                    qty = float(cols[3].replace(",", "."))
-                except (ValueError, TypeError):
-                    qty = 1.0
+                qty = parse_quantity(cols[3], default=1.0)
                 if len(cols) >= 5:
                     exp = cols[4]
 
@@ -1546,10 +1550,7 @@ class MemberWorkspaceView(QWidget):
             # Resilient numeric parsing
             qty_item = self.cttt_table.item(r, 3)
             qty_text = qty_item.text().strip() if qty_item else "0.0"
-            try:
-                qty = float(qty_text.replace(",", "."))
-            except (ValueError, TypeError):
-                qty = 0.0
+            qty = parse_quantity(qty_text, default=0.0)
 
             explanation = self.cttt_table.item(r, 6).text().strip() if self.cttt_table.item(r, 6) else ""
             status = self.cttt_table.item(r, 7).text().strip() if self.cttt_table.item(r, 7) else "OK"
@@ -1786,7 +1787,10 @@ class MemberWorkspaceView(QWidget):
         from src.gui.bom_update_dialog import BOMUpdateDialog
 
         dlg = BOMUpdateDialog(parent=self, initial_dir=self.current_machine_dir)
-        dlg.exec()
+        try:
+            dlg.exec()
+        finally:
+            dlg.deleteLater()
 
     def _resolve_active_bom_file(self) -> Path | None:
         """Locate active BOM_<machine_code>.xlsm inside the member's machine folder."""
@@ -1817,7 +1821,10 @@ class MemberWorkspaceView(QWidget):
             initial_member_filter=author_filter or None,
             parent=self,
         )
-        dlg.exec()
+        try:
+            dlg.exec()
+        finally:
+            dlg.deleteLater()
 
     def _open_rev_list_compare(self) -> None:
         """Open DMT/PMT Design Rev List comparison & sheet injection dialog."""
@@ -1827,7 +1834,10 @@ class MemberWorkspaceView(QWidget):
             bom_path=self._resolve_active_bom_file(),
             parent=self,
         )
-        dlg.exec()
+        try:
+            dlg.exec()
+        finally:
+            dlg.deleteLater()
 
     def set_reference_data(
         self,
@@ -1882,10 +1892,7 @@ class MemberWorkspaceView(QWidget):
             if mat_col and qty_col:
                 for rr in self.r3_data.to_dict(orient="records"):
                     code = str(rr.get(mat_col, "")).strip().upper()
-                    try:
-                        q = float(rr.get(qty_col, 0.0))
-                    except (ValueError, TypeError):
-                        q = 0.0
+                    q = parse_quantity(rr.get(qty_col), default=0.0)
                     r_val = str(rr[rev_col]).strip() if rev_col and pd.notna(rr.get(rev_col)) else "A"
                     prev_q, _ = r3_dict.get(code, (0.0, r_val))
                     r3_dict[code] = (prev_q + q, r_val)
@@ -1897,11 +1904,8 @@ class MemberWorkspaceView(QWidget):
         for r_idx in range(row_count):
             item_code_obj = self.cttt_table.item(r_idx, 1)
             p_code = item_code_obj.text().strip().upper() if item_code_obj else ""
-            try:
-                qty_item = self.cttt_table.item(r_idx, 3)
-                cttt_q = float(qty_item.text().strip().replace(",", ".")) if qty_item else 0.0
-            except (ValueError, TypeError, AttributeError):
-                cttt_q = 0.0
+            qty_item = self.cttt_table.item(r_idx, 3)
+            cttt_q = parse_quantity(qty_item.text() if qty_item else None, default=0.0)
 
             has_plm_source = bool(plm_dict)
             has_r3_source = bool(r3_dict)
@@ -2141,9 +2145,22 @@ class MemberWorkspaceView(QWidget):
                     ws_cttt["Q2"].font = Font(name="Calibri", size=11, bold=True, color="006100")
 
                     # Write rows into ws_cttt starting at row 3 (skip merged cells; keep template
-                    # VLOOKUP/IF formulas in cols G..N on unused trailing rows intact)
+                    # VLOOKUP/IF formulas in cols G..N on unused trailing rows intact; stop early
+                    # after 50 consecutive empty data rows to avoid scanning inflated ws.max_row).
                     max_r = max(ws_cttt.max_row or 2, len(rows) + 2)
+                    empty_tail = 0
                     for r_idx in range(3, max_r + 1):
+                        if r_idx > len(rows) + 2:
+                            has_any_val = any(
+                                ws_cttt.cell(row=r_idx, column=c_i).value is not None
+                                for c_i in (1, 2, 3, 4, 5, 6, 15)
+                            )
+                            if not has_any_val:
+                                empty_tail += 1
+                                if empty_tail >= 50:
+                                    break
+                                continue
+                            empty_tail = 0
                         for c_idx in range(1, 16):
                             _clear_cell_safe(
                                 ws_cttt.cell(row=r_idx, column=c_idx),

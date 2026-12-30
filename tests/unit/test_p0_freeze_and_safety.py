@@ -215,7 +215,7 @@ class TestP01PathUtilsAndDialogs:
                     ctx = "\n".join(lines[max(0, i - 7) : min(len(lines), i + 6)])
                     if "safe_dialog_start_dir" not in ctx:
                         unwrapped.append(f"{p.name}:{i}")
-        assert total == 34
+        assert total == 35
         assert unwrapped == []
 
         leader_lines = (gui_root / "leader_view.py").read_text(encoding="utf-8").splitlines()

@@ -42,8 +42,8 @@ _PART_CODE_HEADERS = (
     "ITEM ID",
     "MÃ LINH KIỆN",
 )
-_MACHINE_COL_RE = re.compile(r"^(?:T10|110|120)[A-Z0-9]{6,10}$")
-_MACHINE_EXTRACT_RE = re.compile(r"(?:110|T10|120)[A-Z0-9]{6,10}")
+_MACHINE_COL_RE = re.compile(r"^(?:T10|T20|110|120)[A-Z0-9]{6,10}$")
+_MACHINE_EXTRACT_RE = re.compile(r"(?:110|120|T10|T20)[A-Z0-9]{6,10}")
 
 
 # ---------------------------------------------------------------------------
@@ -53,7 +53,20 @@ _MACHINE_EXTRACT_RE = re.compile(r"(?:110|T10|120)[A-Z0-9]{6,10}")
 
 def normalize_part_code(val: Any) -> str:
     """Normalize part codes across Rev List, SAP R3, and CTTT sheets."""
-    return str(val or "").strip().upper()
+    from src.core.number_utils import normalize_part_code_str
+
+    return normalize_part_code_str(val)
+
+
+def _rev_max(rev_a: str, rev_b: str) -> str:
+    """Compare two normalized Rev strings numerically when both are digits ('100' > '99')."""
+    if not rev_a:
+        return rev_b
+    if not rev_b:
+        return rev_a
+    if rev_a.isdigit() and rev_b.isdigit():
+        return rev_a if int(rev_a) >= int(rev_b) else rev_b
+    return max(rev_a, rev_b)
 
 
 def normalize_rev_value(val: Any) -> str:
@@ -187,6 +200,8 @@ class RevListItem:
     rework_flag: str = ""
     notes: str = ""
     machine_qtys: dict[str, float] = field(default_factory=dict)
+    machine_revs: dict[str, tuple[str, str]] = field(default_factory=dict)
+    machine_rev_conflicts: dict[str, str] = field(default_factory=dict)
     has_rev_conflict: bool = False
     conflict_detail: str = ""
 
@@ -515,6 +530,11 @@ def parse_rev_list_workbook(
                         row_mach_qtys[m_code] = q
 
                 existing = items_by_code.get(part_code)
+                row_mach_revs = {
+                    m_code: (rev_pre, rev_main)
+                    for m_code, q in row_mach_qtys.items()
+                    if q > 0
+                }
                 if existing is None:
                     items_by_code[part_code] = RevListItem(
                         part_code=part_code,
@@ -528,14 +548,30 @@ def parse_rev_list_workbook(
                         rework_flag=rework,
                         notes=notes,
                         machine_qtys=row_mach_qtys,
+                        machine_revs=row_mach_revs,
                     )
                 else:
+                    # Record machine-scoped Revs & per-machine conflicts before merging across machines
+                    for m_code, (m_pre, m_main) in row_mach_revs.items():
+                        prev_m = existing.machine_revs.get(m_code)
+                        if prev_m is None:
+                            existing.machine_revs[m_code] = (m_pre, m_main)
+                        else:
+                            if prev_m[1] and m_main and prev_m[1] != m_main:
+                                existing.machine_rev_conflicts[m_code] = f"{prev_m[1]} / {m_main}"
+                            elif prev_m[0] and m_pre and prev_m[0] != m_pre:
+                                existing.machine_rev_conflicts.setdefault(m_code, f"{prev_m[0]} / {m_pre}")
+                            existing.machine_revs[m_code] = (
+                                _rev_max(prev_m[0], m_pre) if (prev_m[0] and m_pre) else (prev_m[0] or m_pre),
+                                _rev_max(prev_m[1], m_main) if (prev_m[1] and m_main) else (prev_m[1] or m_main),
+                            )
+
                     # Merge duplicate part_code occurrences:
                     # Prefer non-blank Rev over blank Rev; record genuine conflicts (e.g. 01 vs 02)
                     if existing.design_rev_main and rev_main and existing.design_rev_main != rev_main:
                         existing.has_rev_conflict = True
                         existing.conflict_detail = f"{existing.design_rev_main} / {rev_main}"
-                        existing.design_rev_main = max(existing.design_rev_main, rev_main)
+                        existing.design_rev_main = _rev_max(existing.design_rev_main, rev_main)
                     elif not existing.design_rev_main and rev_main:
                         existing.design_rev_main = rev_main
 
@@ -543,7 +579,7 @@ def parse_rev_list_workbook(
                         existing.has_rev_conflict = True
                         if not existing.conflict_detail:
                             existing.conflict_detail = f"{existing.design_rev_pre} / {rev_pre}"
-                        existing.design_rev_pre = max(existing.design_rev_pre, rev_pre)
+                        existing.design_rev_pre = _rev_max(existing.design_rev_pre, rev_pre)
                     elif not existing.design_rev_pre and rev_pre:
                         existing.design_rev_pre = rev_pre
 
@@ -798,14 +834,29 @@ def compare_r3_vs_rev_list(
 
     for item in scoped_items:
         seen_in_rev_list.add(item.part_code)
-        target_rev = item.rev_for_mode(mode)
+        eff_rev_pre = item.design_rev_pre
+        eff_rev_main = item.design_rev_main
+        if use_machine_filter and matched_col and matched_col in item.machine_revs:
+            m_pre, m_main = item.machine_revs[matched_col]
+            if m_pre or m_main:
+                eff_rev_pre = m_pre
+                eff_rev_main = m_main
+        eff_pre_diff = bool(eff_rev_pre and eff_rev_main and eff_rev_pre != eff_rev_main)
+        target_rev = (eff_rev_pre or eff_rev_main) if mode == "pre" else eff_rev_main
         r3_info = r3_map.get(item.part_code)
         mach_qty = item.machine_qtys.get(matched_col, None) if matched_col else None
         pics = ", ".join(cttt_members.get(item.part_code, []))
 
+        if use_machine_filter and matched_col:
+            eff_has_conflict = matched_col in item.machine_rev_conflicts
+            eff_conflict_detail = item.machine_rev_conflicts.get(matched_col, "")
+        else:
+            eff_has_conflict = item.has_rev_conflict
+            eff_conflict_detail = item.conflict_detail
+
         notes_parts = [item.notes] if item.notes else []
-        if item.has_rev_conflict and item.conflict_detail:
-            notes_parts.append(f"[Rev conflict: {item.conflict_detail}]")
+        if eff_has_conflict and eff_conflict_detail:
+            notes_parts.append(f"[Rev conflict: {eff_conflict_detail}]")
 
         if r3_info is None:
             status = "ONLY_IN_REV_LIST"
@@ -818,18 +869,24 @@ def compare_r3_vs_rev_list(
             if r3_info.multi_rev:
                 notes_parts.append(f"[R3 multi-Rev: {' / '.join(r3_info.all_revs)}]")
 
+            has_conflicting_r3_rev = r3_info.multi_rev and any(
+                rv != target_rev for rv in r3_info.all_revs
+            )
             if not target_rev:
                 status = "BLANK_DESIGN_REV"
                 delta_kind = "r3_multi_rev" if r3_info.multi_rev else ""
             elif not r3_rev:
                 status = "NG_R3_REV_BLANK"
                 delta_kind = "r3_blank"
+            elif has_conflicting_r3_rev:
+                status = "NG_REV_MISMATCH"
+                delta_kind = "r3_multi_rev"
             elif target_rev == r3_rev:
                 status = "OK"
-                delta_kind = "conflict" if item.has_rev_conflict else ("r3_multi_rev" if r3_info.multi_rev else "")
+                delta_kind = "conflict" if eff_has_conflict else ("r3_multi_rev" if r3_info.multi_rev else "")
             else:
                 status = "NG_REV_MISMATCH"
-                delta_kind = _classify_rev_delta(target_rev, r3_rev, item.has_rev_conflict, r3_info.multi_rev)
+                delta_kind = _classify_rev_delta(target_rev, r3_rev, eff_has_conflict, r3_info.multi_rev)
 
         rows.append(
             RevCompareRow(
@@ -837,10 +894,10 @@ def compare_r3_vs_rev_list(
                 part_name=item.part_name or (r3_info.part_name if r3_info else ""),
                 source_sheet=item.source_sheet,
                 unit=item.unit,
-                design_rev_pre=item.design_rev_pre,
-                design_rev_main=item.design_rev_main,
+                design_rev_pre=eff_rev_pre,
+                design_rev_main=eff_rev_main,
                 target_design_rev=target_rev,
-                pre_diff_main=item.pre_diff_main,
+                pre_diff_main=eff_pre_diff,
                 r3_rev=r3_rev,
                 r3_qty=r3_qty,
                 rev_list_machine_qty=mach_qty,
@@ -850,7 +907,7 @@ def compare_r3_vs_rev_list(
                 cttt_members=pics,
                 rework_flag=item.rework_flag,
                 notes="; ".join(p for p in notes_parts if p),
-                has_rev_conflict=item.has_rev_conflict,
+                has_rev_conflict=eff_has_conflict,
             )
         )
 
@@ -989,10 +1046,12 @@ def _build_sheet_formula_rows(report: RevCompareReport) -> list[list[Any]]:
             if report.rev_mode == "pre"
             else f"=H{xl_r}"
         )
+        # Type-agnostic MATCH handles both text ('302XC...') and numeric-stored ('36222250') codes in R3/CTTT
+        r3_match_expr = f"IFERROR(MATCH(D{xl_r},{code_rng},0),IFERROR(MATCH(VALUE(D{xl_r}),{code_rng},0),NA()))"
         formula_r3 = (
-            f'=IF(ISNA(MATCH(D{xl_r},{code_rng},0)),"N/A",'
-            f'IF(INDEX({rev_rng},MATCH(D{xl_r},{code_rng},0))="","",'
-            f'TEXT(INDEX({rev_rng},MATCH(D{xl_r},{code_rng},0)),"00")))'
+            f'=IF(ISNA({r3_match_expr}),"N/A",'
+            f'IF(INDEX({rev_rng},{r3_match_expr})="","",'
+            f'TEXT(INDEX({rev_rng},{r3_match_expr}),"00")))'
         )
         formula_cmp = (
             f'=IF(I{xl_r}="","Trống Rev TK",'
@@ -1001,9 +1060,10 @@ def _build_sheet_formula_rows(report: RevCompareReport) -> list[list[Any]]:
             f'IF(UPPER(TEXT(I{xl_r},"00"))=UPPER(TEXT(J{xl_r},"00")),"OK","NG (Lệch Rev)"))))'
         )
         if has_cttt:
+            ct_match_expr = f"IFERROR(MATCH(D{xl_r},{ct_code_rng},0),IFERROR(MATCH(VALUE(D{xl_r}),{ct_code_rng},0),NA()))"
             formula_pic: Any = (
-                f'=IFERROR(IF(INDEX({ct_pic_rng},MATCH(D{xl_r},{ct_code_rng},0))="","",'
-                f'INDEX({ct_pic_rng},MATCH(D{xl_r},{ct_code_rng},0))),"")'
+                f'=IFERROR(IF(INDEX({ct_pic_rng},{ct_match_expr})="","",'
+                f'INDEX({ct_pic_rng},{ct_match_expr})),"")'
             )
         else:
             formula_pic = row_obj.cttt_members
@@ -1035,11 +1095,7 @@ def _build_sheet_formula_rows(report: RevCompareReport) -> list[list[Any]]:
     return grid
 
 
-def _rgb_to_excel_bgr(rgb_hex: str) -> int:
-    """Convert RRGGBB hex string into Windows Excel COM's 24-bit BGR integer."""
-    h = rgb_hex.lstrip("#")
-    r, g, b = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
-    return (b << 16) | (g << 8) | r
+from src.core.excel_com import rgb_to_excel_bgr as _rgb_to_excel_bgr
 
 
 def _populate_rev_sheet_via_excel_com(
@@ -1225,7 +1281,8 @@ def _populate_rev_sheet_via_openpyxl(
         ws.row_dimensions[4].height = 28
 
         center_cols = {1, 4, 7, 8, 9, 10, 11, 13}
-        text_cols = {4, 7, 8, 9, 10}
+        # Never apply '@' text format to formula columns (I=9, J=10) — parity with Excel COM path
+        text_cols = {4, 7, 8}
         for r_offset, r_vals in enumerate(grid_rows, start=5):
             for c_i, val in enumerate(r_vals, start=1):
                 cell = ws.cell(row=r_offset, column=c_i, value=val)
@@ -1266,6 +1323,9 @@ def _populate_rev_sheet_via_openpyxl(
             ws.column_dimensions[get_column_letter(c_i)].width = w
 
         wb.save(str(report.bom_path))
+        from src.reporting.excel_generator import ensure_valid_xlsm_file
+
+        ensure_valid_xlsm_file(report.bom_path)
     finally:
         wb.close()
 

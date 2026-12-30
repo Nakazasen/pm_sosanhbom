@@ -93,9 +93,6 @@ class PCDSharePointDownloadWorker(QThread):
             self.error.emit(str(exc))
 
 
-_ORPHAN_PCD_WORKERS: list[PCDFolderCreateWorker] = []
-
-
 class PCDFolderCreateWorker(QThread):
     """Background worker that creates PCD project folders and copies missing engineer .xlsm files."""
 
@@ -239,32 +236,17 @@ class PCDPlanScanDialog(QDialog):
             get_i18n().unsubscribe(self.retranslate_ui)
         except Exception:
             pass
-        worker = getattr(self, "_create_worker", None)
-        if worker is not None:
-            self._create_worker = None
-            try:
-                worker.progress.disconnect(self._on_folder_create_progress)
-            except Exception:
-                pass
-            try:
-                worker.completed.disconnect(self._on_folder_create_finished)
-            except Exception:
-                pass
-            try:
-                if worker.isRunning():
-                    worker.requestInterruption()
-                    worker.wait(1000)
-                if worker.isRunning():
-                    # Detach from dialog so deleteLater() cannot destroy an active QThread.
-                    worker.setParent(None)
-                    _ORPHAN_PCD_WORKERS.append(worker)
-                    worker.finished.connect(
-                        lambda w=worker: _ORPHAN_PCD_WORKERS.remove(w)
-                        if w in _ORPHAN_PCD_WORKERS
-                        else None
-                    )
-            except Exception:
-                pass
+        from src.gui.async_scan import detach_running_qthread
+
+        for attr, sig_names in (
+            ("_create_worker", ("progress", "completed")),
+            ("_download_worker", ("progress", "finished", "error")),
+        ):
+            worker = getattr(self, attr, None)
+            if worker is not None:
+                setattr(self, attr, None)
+                sigs = [getattr(worker, s) for s in sig_names if hasattr(worker, s)]
+                detach_running_qthread(worker, wait_ms=800, signals=sigs)
 
     def done(self, result: int) -> None:
         self._cleanup_resources()
@@ -593,6 +575,11 @@ class PCDPlanScanDialog(QDialog):
 
     def _on_auto_download_clicked(self) -> None:
         """Trigger background browser automation to download plan from SharePoint."""
+        from src.gui.async_scan import is_qthread_running
+
+        if is_qthread_running(self._download_worker):
+            return
+
         year = self.spin_year.value()
         month = self.combo_month.currentData()
 
@@ -605,11 +592,22 @@ class PCDPlanScanDialog(QDialog):
         )
         self.lbl_download_status.setStyleSheet("color: #0F6CBD; font-weight: bold;")
 
-        self._download_worker = PCDSharePointDownloadWorker(year=year, month=month, parent=self)
-        self._download_worker.progress.connect(self._on_download_progress)
-        self._download_worker.finished.connect(self._on_download_finished)
-        self._download_worker.error.connect(self._on_download_error)
-        self._download_worker.start()
+        worker = PCDSharePointDownloadWorker(year=year, month=month, parent=self)
+        self._download_worker = worker
+        worker.progress.connect(self._on_download_progress)
+        worker.finished.connect(self._on_download_finished)
+        worker.error.connect(self._on_download_error)
+
+        def _cleanup_download_worker(w: QThread = worker) -> None:
+            if self._download_worker is w:
+                self._download_worker = None
+            try:
+                w.deleteLater()
+            except RuntimeError:
+                pass
+
+        QThread.finished.__get__(worker, QThread).connect(_cleanup_download_worker)
+        worker.start()
 
     def _on_download_progress(self, msg: str) -> None:
         """Update status label with current download step."""
@@ -890,7 +888,9 @@ class PCDPlanScanDialog(QDialog):
             QMessageBox.warning(self, t("msg.error.not_selected_title"), t("pcd_plan.msg_select_at_least_one"))
             return
 
-        if self._create_worker is not None and self._create_worker.isRunning():
+        from src.gui.async_scan import is_qthread_running
+
+        if is_qthread_running(self._create_worker):
             return
 
         # Prepare jobs on UI thread (prompt confirmations & read DB/i18n safely before entering worker thread)

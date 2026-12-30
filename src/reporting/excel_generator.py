@@ -53,23 +53,10 @@ def _safe_str(val: Any, default: str = "") -> str:
 
 
 def _safe_float(val: Any, default: float = 0.0) -> float:
-    """Convert cell/dict value to float safely, treating None/NaN/invalid as default."""
-    if val is None:
-        return default
-    try:
-        if pd.isna(val):
-            return default
-    except Exception:
-        pass
-    if isinstance(val, str):
-        val = val.strip().replace(",", ".")
-        if not val:
-            return default
-    try:
-        f = float(val)
-        return f if math.isfinite(f) else default
-    except (ValueError, TypeError):
-        return default
+    """Convert cell/dict value to finite float safely, handling locale separators and NaN/Inf."""
+    from src.core.number_utils import parse_quantity
+
+    return parse_quantity(val, default=default)
 
 
 def _first_val(record: dict[str, Any], keys: list[str], default: Any = "") -> Any:
@@ -303,7 +290,11 @@ class ExcelReportGenerator:
                     plm_totals=df_plm if not df_plm.empty else None,
                 )
 
-        overall_status = reconciliation.overall_status if reconciliation else self._compute_overall_status(df_cttt, df_msi, df_totals)
+        overall_status = (
+            reconciliation.overall_status
+            if reconciliation
+            else self._compute_overall_status(df_cttt, df_msi, df_totals, df_missing=df_missing)
+        )
 
         # Build Workbook
         wb = openpyxl.Workbook()
@@ -527,24 +518,13 @@ class ExcelReportGenerator:
                 for c in range(2, 8):
                     ws.cell(row=row, column=c).border = self.border_thin
                 row += 1
-        else:
-            # Provide standard baseline placeholder row
-            sample_jigs = [
-                ("JIG-001", "JIG CANH CHINH LSU", "1HN", "LSU", "Jig định vị laser"),
-                ("JIG-002", "JIG DO DIEN AP FUSER", "2NL", "FUSER", "Jig đo điện trở nhiệt"),
-            ]
-            for idx, (j_code, j_name, m_code, u_name, note) in enumerate(sample_jigs, start=1):
-                ws.cell(row=row, column=2, value=idx).alignment = self.align_center
-                ws.cell(row=row, column=3, value=j_code)
-                ws.cell(row=row, column=4, value=j_name)
-                ws.cell(row=row, column=5, value=m_code).alignment = self.align_center
-                ws.cell(row=row, column=6, value=u_name)
-                ws.cell(row=row, column=7, value=note)
-                for c in range(2, 8):
-                    ws.cell(row=row, column=c).border = self.border_thin
-                row += 1
 
         self._auto_fit_columns(ws, min_col=2, max_col=7)
+        min_jig_widths = {"B": 8.0, "C": 18.0, "D": 28.0, "E": 12.0, "F": 16.0, "G": 24.0}
+        for col_let, min_w in min_jig_widths.items():
+            curr_w = ws.column_dimensions[col_let].width or 0.0
+            if curr_w < min_w:
+                ws.column_dimensions[col_let].width = min_w
 
     def _build_sheet_msi(
         self,
@@ -583,24 +563,24 @@ class ExcelReportGenerator:
         row = 2
         if not df_msi.empty:
             for r in df_msi.to_dict(orient="records"):
-                ws.cell(row=row, column=1, value=str(r.get("barcode_part", r.get("Mã LK Barcode", ""))))
-                c_unit_code = ws.cell(row=row, column=2, value=str(r.get("unit_code", r.get("Mã UNIT/linh kiện bản mạch", ""))))
-                ws.cell(row=row, column=3, value=str(r.get("unit_name", r.get("Tên UNIT", ""))))
-                c_msi = ws.cell(row=row, column=4, value=str(r.get("member_code", r.get("3 ký tự MSI", ""))))
-                c_service = ws.cell(row=row, column=5, value=str(r.get("member_service", r.get("SEVICE", "-"))))
-                ws.cell(row=row, column=6, value=str(r.get("abs", r.get("ABS", "OK"))))
-                ws.cell(row=row, column=7, value=str(r.get("page", r.get("Trang CTTT", ""))))
-                ws.cell(row=row, column=8, value=str(r.get("voltage", r.get("Điện áp", ""))))
-                ws.cell(row=row, column=9, value=str(r.get("label_type", r.get("Loại Label", ""))))
-                ws.cell(row=row, column=10, value=str(r.get("person", r.get("Tên phụ trách", ""))))
+                ws.cell(row=row, column=1, value=_safe_str(_first_val(r, ["barcode_part", "MÃ LK BARCODE", "Mã LK Barcode", "barcode", "barcode_code"])))
+                c_unit_code = ws.cell(row=row, column=2, value=_safe_str(_first_val(r, ["unit_code", "MÃ UNIT", "Mã UNIT/linh kiện bản mạch", "Mã UNIT", "part_code"])))
+                ws.cell(row=row, column=3, value=_safe_str(_first_val(r, ["unit_name", "TÊN UNIT", "Tên UNIT", "item_name"])))
+                c_msi = ws.cell(row=row, column=4, value=_safe_str(_first_val(r, ["member_code", "3 KÝ TỰ MSI", "3 ký tự MSI", "msi_code"])))
+                c_service = ws.cell(row=row, column=5, value=_safe_str(_first_val(r, ["member_service", "SERVICE", "SEVICE", "service"], "-"), "-"))
+                ws.cell(row=row, column=6, value=_safe_str(_first_val(r, ["abs", "ABS"], ""), ""))
+                ws.cell(row=row, column=7, value=_safe_str(_first_val(r, ["page", "TRANG CTTT", "Trang CTTT"])))
+                ws.cell(row=row, column=8, value=_safe_str(_first_val(r, ["voltage", "ĐIỆN ÁP", "Điện áp"])))
+                ws.cell(row=row, column=9, value=_safe_str(_first_val(r, ["label_type", "LOẠI LABEL", "Loại Label"])))
+                ws.cell(row=row, column=10, value=_safe_str(_first_val(r, ["person", "TÊN PHỤ TRÁCH", "Tên phụ trách", "phu_trach"])))
 
                 # Status and lookups
-                status = str(r.get("status", r.get("Kết quả so sánh", "OK"))).upper()
+                status = _safe_str(_first_val(r, ["status", "KẾT QUẢ", "Kết quả so sánh"], "OK"), "OK").upper()
                 c_status = ws.cell(row=row, column=11, value=status)
-                ws.cell(row=row, column=12, value=str(r.get("reason", r.get("Ghi chú", ""))))
-                ws.cell(row=row, column=13, value=str(r.get("plm_part", r.get("Mã linh kiện trong PLM", ""))))
-                ws.cell(row=row, column=14, value=str(r.get("master_code", r.get("MSI trong File Fix Serial DLTool", ""))))
-                ws.cell(row=row, column=15, value=str(r.get("master_service", r.get("SERVICE (Master)", ""))))
+                ws.cell(row=row, column=12, value=_safe_str(_first_val(r, ["reason", "GHI CHÚ", "Ghi chú"])))
+                ws.cell(row=row, column=13, value=_safe_str(_first_val(r, ["plm_part", "MÃ TRONG PLM", "Mã linh kiện trong PLM"])))
+                ws.cell(row=row, column=14, value=_safe_str(_first_val(r, ["master_code", "MSI TRONG MASTER", "MSI trong File Fix Serial DLTool"])))
+                ws.cell(row=row, column=15, value=_safe_str(_first_val(r, ["master_service", "SERVICE TRONG MASTER", "SERVICE (Master)"])))
 
                 for c in range(1, 16):
                     ws.cell(row=row, column=c).border = self.border_thin
@@ -700,22 +680,22 @@ class ExcelReportGenerator:
                 ws.cell(row=row, column=4, value=str(r.get("TÊN LINH KIỆN", r.get("part_name", ""))))
 
                 # Quantities
-                c_qty = ws.cell(row=row, column=5, value=float(r.get("SỐ LƯỢNG", r.get("quantity", 0.0))))
+                c_qty = ws.cell(row=row, column=5, value=_safe_float(_first_val(r, ["SỐ LƯỢNG", "quantity", "qty"], 0.0)))
                 c_qty.alignment = self.align_right
 
-                ws.cell(row=row, column=6, value=str(r.get("PHỤ TRÁCH", r.get("person", ""))))
+                ws.cell(row=row, column=6, value=_safe_str(_first_val(r, ["PHỤ TRÁCH", "person", "phu_trach"])))
 
-                c_plm_qty = ws.cell(row=row, column=7, value=float(r.get("Q.ty (PLM)", r.get("plm_qty", 0.0))))
+                c_plm_qty = ws.cell(row=row, column=7, value=_safe_float(_first_val(r, ["Q.ty (PLM)", "plm_qty"], 0.0)))
                 c_plm_qty.alignment = self.align_right
 
-                comp_plm = str(r.get("Compare (PLM Qty)", r.get("comp_plm_qty", "OK"))).upper()
+                comp_plm = _safe_str(_first_val(r, ["Compare (PLM Qty)", "comp_plm_qty"], "OK"), "OK").upper()
                 c_comp_plm = ws.cell(row=row, column=8, value=comp_plm)
                 c_comp_plm.alignment = self.align_center
 
-                ws.cell(row=row, column=9, value=str(r.get("Rev PLM", r.get("plm_rev", ""))))
+                ws.cell(row=row, column=9, value=_safe_str(_first_val(r, ["Rev PLM", "plm_rev"])))
                 ws.cell(row=row, column=10, value="")
 
-                c_r3_qty = ws.cell(row=row, column=11, value=float(r.get("Qty (R3)", r.get("r3_qty", 0.0))))
+                c_r3_qty = ws.cell(row=row, column=11, value=_safe_float(_first_val(r, ["Qty (R3)", "r3_qty"], 0.0)))
                 c_r3_qty.alignment = self.align_right
 
                 comp_r3 = str(r.get("Compare (R3 Qty)", r.get("comp_r3_qty", "OK"))).upper()
@@ -811,8 +791,8 @@ class ExcelReportGenerator:
                 ws.cell(row=row, column=5, value=_safe_float(_first_val(r, ["quantity", "Quantity"], 1.0), 1.0)).alignment = self.align_right
                 ws.cell(row=row, column=6, value=_safe_str(_first_val(r, ["first_parts", "1st Parts"])))
                 ws.cell(row=row, column=7, value=_safe_str(_first_val(r, ["second_bom_flag", "2nd BOM Flag"])))
-                ws.cell(row=row, column=8, value=_safe_str(_first_val(r, ["occurrence_effectivities", "Occurrence Effectivities"])))
-                ws.cell(row=row, column=9, value=_safe_str(_first_val(r, ["item_revision_projects_list", "Item Revision Projects List", "Item Revision Project List"])))
+                ws.cell(row=row, column=8, value=_safe_str(_first_val(r, ["effectivity", "occurrence_effectivities", "Occurrence Effectivities"])))
+                ws.cell(row=row, column=9, value=_safe_str(_first_val(r, ["project_list", "item_revision_projects_list", "Item Revision Projects List", "Item Revision Project List"])))
                 ws.cell(row=row, column=10, value=_safe_str(_first_val(r, ["item_name", "Item Name", "part_name"])))
                 ws.cell(row=row, column=11, value=_safe_str(_first_val(r, ["notice_no", "Notice No"])))
                 ws.cell(row=row, column=12, value=_safe_str(_first_val(r, ["revision", "Revision"]))).alignment = self.align_center
@@ -1181,9 +1161,16 @@ class ExcelReportGenerator:
             if not p.exists() or not p.is_file():
                 return pd.DataFrame()
             try:
-                xl = pd.ExcelFile(p)
-                if "R3" in xl.sheet_names:
-                    return xl.parse("R3")
+                with pd.ExcelFile(p) as xl:
+                    if "R3" in xl.sheet_names:
+                        parsed_r3 = xl.parse("R3")
+                        cols_str = [str(c).strip().lower() for c in parsed_r3.columns]
+                        looks_like_cs12 = (
+                            any("dynamic list" in c for c in cols_str)
+                            or (len(cols_str) >= 3 and sum(c.startswith("unnamed:") for c in cols_str) >= len(cols_str) // 2)
+                        )
+                        if not looks_like_cs12:
+                            return parsed_r3
             except Exception:
                 pass
             try:
@@ -1205,11 +1192,14 @@ class ExcelReportGenerator:
         df_cttt: pd.DataFrame,
         df_msi: pd.DataFrame,
         df_totals: pd.DataFrame,
+        df_missing: pd.DataFrame | None = None,
     ) -> str:
         """Determine overall reconciliation status ('OK' or 'NG')."""
         if not df_cttt.empty and "Check" in df_cttt.columns:
             if (df_cttt["Check"] == "NG").any():
                 return "NG"
+        if df_missing is not None and not df_missing.empty:
+            return "NG"
         if not df_msi.empty:
             status_col = "KẾT QUẢ" if "KẾT QUẢ" in df_msi.columns else ("status" if "status" in df_msi.columns else None)
             if status_col and (df_msi[status_col] == "NG").any():

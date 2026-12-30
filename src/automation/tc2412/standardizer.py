@@ -384,7 +384,10 @@ def prune_mechanical_scope(raw_rows: List[List[Any]]) -> List[List[Any]]:
         r = raw_rows[idx]
         raw_lvl = r[lvl_col] if len(r) > lvl_col else None
         parsed_lvl = parse_tc24_level_int(raw_lvl)
-        lvl = parsed_lvl if parsed_lvl is not None else 0
+        if parsed_lvl is None:
+            # Skip blank / non-BOM spacer rows without resetting in_elec / in_accessories state
+            continue
+        lvl = parsed_lvl
 
         pid = str(r[pid_col] if len(r) > pid_col and r[pid_col] is not None else "").strip()
         pname = str(r[pname_col] if len(r) > pname_col and r[pname_col] is not None else "").strip()
@@ -614,12 +617,14 @@ def standardize_plm_file(
     src_file = Path(src_file).resolve()
     dest_file = Path(dest_file).resolve()
 
-    temp_created = None
+    temp_dir_obj = None
     if src_file.suffix.lower() not in (".xlsx", ".xlsm", ".xltx", ".xltm"):
-        temp_created = src_file.with_suffix(".xlsx")
         import shutil
-        shutil.copy2(src_file, temp_created)
-        actual_src = temp_created
+        import tempfile
+
+        temp_dir_obj = tempfile.TemporaryDirectory(prefix="ssbom_plm_std_")
+        actual_src = Path(temp_dir_obj.name) / f"{src_file.stem}.xlsx"
+        shutil.copy2(src_file, actual_src)
     else:
         actual_src = src_file
 
@@ -694,8 +699,8 @@ def standardize_plm_file(
         final_count = len(rows_14)
         return orig_count, final_count
     finally:
-        if temp_created and temp_created.exists():
+        if temp_dir_obj is not None:
             try:
-                temp_created.unlink()
+                temp_dir_obj.cleanup()
             except Exception:
                 pass

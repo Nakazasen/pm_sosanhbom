@@ -683,9 +683,12 @@ class MemberRosterDialog(QDialog):
         if not self.known_models:
             self.known_models = self.dict_service.get_model_names()
         dlg = SelectMachinesDialog(self.known_models, current_tokens, self)
-        if dlg.exec() == QDialog.DialogCode.Accepted:
-            selected = dlg.get_selected()
-            self.txt_machine_names.setText(normalize_machine_tokens(", ".join(selected)))
+        try:
+            if dlg.exec() == QDialog.DialogCode.Accepted:
+                selected = dlg.get_selected()
+                self.txt_machine_names.setText(normalize_machine_tokens(", ".join(selected)))
+        finally:
+            dlg.deleteLater()
 
     def _open_batch_machine_selector(self) -> None:
         """Open modal dialog to check/select multiple machine models for batch update."""
@@ -694,9 +697,12 @@ class MemberRosterDialog(QDialog):
         if not self.known_models:
             self.known_models = self.dict_service.get_model_names()
         dlg = SelectMachinesDialog(self.known_models, current_tokens, self)
-        if dlg.exec() == QDialog.DialogCode.Accepted:
-            selected = dlg.get_selected()
-            self.txt_batch_machines.setText(normalize_machine_tokens(", ".join(selected)))
+        try:
+            if dlg.exec() == QDialog.DialogCode.Accepted:
+                selected = dlg.get_selected()
+                self.txt_batch_machines.setText(normalize_machine_tokens(", ".join(selected)))
+        finally:
+            dlg.deleteLater()
 
     def _reload_departments(self) -> None:
         """Reload department lists in filter combo and form combo from database."""

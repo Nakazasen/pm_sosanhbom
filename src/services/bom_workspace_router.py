@@ -230,16 +230,17 @@ def _score_candidate_machine_dir(folder: Path) -> Tuple[int, str, int]:
             except Exception:
                 active_score = 1
 
-        for entry in os.scandir(folder):
-            if not entry.is_file() or is_ignored_temp_file(entry.name):
-                continue
-            up = entry.name.upper()
-            if entry.name.lower().endswith(EXCEL_SUFFIXES):
-                mtime_ns = max(mtime_ns, entry.stat().st_mtime_ns)
-                if not up.startswith(("PLM_", "R3_", "BOM_")) and "TONGHOP" not in up:
-                    active_score = max(active_score, 2)
-                elif active_score == 0:
-                    active_score = 1
+        with os.scandir(folder) as it:
+            for entry in it:
+                if not entry.is_file() or is_ignored_temp_file(entry.name):
+                    continue
+                up = entry.name.upper()
+                if entry.name.lower().endswith(EXCEL_SUFFIXES):
+                    mtime_ns = max(mtime_ns, entry.stat().st_mtime_ns)
+                    if not up.startswith(("PLM_", "R3_", "BOM_")) and "TONGHOP" not in up:
+                        active_score = max(active_score, 2)
+                    elif active_score == 0:
+                        active_score = 1
     except OSError:
         pass
 
@@ -439,7 +440,8 @@ class BOMWorkspaceRouter:
             if depth > max_depth:
                 return
             try:
-                entries = list(os.scandir(curr))
+                with os.scandir(curr) as it:
+                    entries = list(it)
             except OSError:
                 return
 
@@ -506,18 +508,19 @@ class BOMWorkspaceRouter:
                 if dest_code == code_up and dest_dir.name.strip().upper().startswith(code_up):
                     return dest_dir
                 direct_candidates: List[Path] = []
-                for entry in os.scandir(dest_dir):
-                    try:
-                        if not entry.is_dir(follow_symlinks=False):
+                with os.scandir(dest_dir) as it:
+                    for entry in it:
+                        try:
+                            if not entry.is_dir(follow_symlinks=False):
+                                continue
+                        except OSError:
                             continue
-                    except OSError:
-                        continue
-                    dlow = entry.name.lower()
-                    if dlow in SKIP_TRAVERSAL_DIRS or dlow.startswith("backup_before_") or entry.name.startswith("."):
-                        continue
-                    d_code = extract_part_code_from_text(entry.name)
-                    if d_code == code_up and entry.name.strip().upper().startswith(code_up):
-                        direct_candidates.append(Path(entry.path))
+                        dlow = entry.name.lower()
+                        if dlow in SKIP_TRAVERSAL_DIRS or dlow.startswith("backup_before_") or entry.name.startswith("."):
+                            continue
+                        d_code = extract_part_code_from_text(entry.name)
+                        if d_code == code_up and entry.name.strip().upper().startswith(code_up):
+                            direct_candidates.append(Path(entry.path))
                 if direct_candidates:
                     return (
                         direct_candidates[0]

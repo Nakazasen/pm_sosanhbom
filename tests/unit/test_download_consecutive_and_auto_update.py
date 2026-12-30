@@ -28,6 +28,12 @@ from src.gui.plm_download_dialog import (
 from src.services.update_delivery import UpdateCandidate
 
 
+@pytest.fixture(autouse=True)
+def _rule_sets_already_confirmed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These tests are about downloading; the one-time question has its own tests."""
+    monkeypatch.setattr("src.gui.rule_set_confirm_dialog.confirm_rule_sets", lambda *_a, **_k: True)
+
+
 class TestBug1ConsecutiveBOMDownload:
     """Verifies that downloading BOM, changing BOM code, and downloading again does not crash."""
 
@@ -124,7 +130,7 @@ class TestBug1ConsecutiveBOMDownload:
 
 
     def test_clean_up_thread_stuck_thread_safety(self, qapp: QApplication, tmp_path: Path) -> None:
-        """Stuck thread (wait returns False) is retained in _stale_threads to prevent Python GC crash."""
+        """Stuck thread (wait returns False) is kept referenced to prevent Python GC crash."""
         dlg = PLMDownloadDialog(default_dir=tmp_path, initial_model="Virgo")
 
         mock_thread = MagicMock()
@@ -133,9 +139,11 @@ class TestBug1ConsecutiveBOMDownload:
         dlg.thread = mock_thread
 
         dlg._clean_up_thread()
-        # Thread was retained in _stale_threads so GC doesn't delete it while running
-        assert hasattr(dlg, "_stale_threads")
-        assert mock_thread in dlg._stale_threads
+        # Still running after the wait: a module-level reference keeps Python GC from deleting it
+        from src.gui import async_scan
+
+        kept = async_scan._DETACHED_QTHREADS
+        assert any(mock_thread is item or mock_thread in (item if isinstance(item, tuple) else ()) for item in kept)
         assert dlg.thread is None
 
         dlg.close()

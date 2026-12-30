@@ -27,6 +27,23 @@ if os.environ.get("SSBOM_TEST_REAL_EXCEL") != "1":
     os.environ["SSBOM_DISABLE_EXCEL_COM"] = "1"
 
 
+@pytest.fixture(autouse=True)
+def _isolated_machine_dict_settings(monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory) -> None:
+    """Codes registered by one test must not make machine codes ambiguous in later tests or later runs."""
+    from src.services.machine_dict_service import MachineDictService
+
+    settings = tmp_path_factory.mktemp("machine_dict") / "settings.json"
+    monkeypatch.setattr(MachineDictService, "_get_local_settings_path", lambda self: settings)
+
+
+@pytest.fixture(autouse=True)
+def _no_blocking_rule_set_dialog(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The one-time rule-set question is modal; a test that reaches it unexpectedly must fail, not hang."""
+    from src.gui.rule_set_confirm_dialog import RuleSetConfirmDialog
+
+    monkeypatch.setattr(RuleSetConfirmDialog, "exec", lambda self: pytest.fail(f"asked for {list(self.combos)}"))
+
+
 # ============================================================================
 # Filesystem & Workspace Fixtures
 # ============================================================================

@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+<!-- Nhân viên ảo "So sánh BOM", cùng nét vẽ với staff_avatars.js của AIOS_WorkLens. Không dùng clipPath để Qt cũng vẽ đúng. -->
+<circle cx="50" cy="52" r="44" fill="#41a67c"/>
+<circle cx="53.5" cy="49.500" r="44" fill="none" stroke="#22704f" stroke-width="1.600"/>
+<path d="M14.800 78.500C19 70 29 67 40 66h18c11 1 21 4 27.200 12.500A44 44 0 0 1 14.800 78.500z" fill="#46546d"/>
+<path d="M40 66l9 13 9-13-3-3H43z" fill="#fff"/>
+<path d="M39 65l-4 6 12 11 2-3zM59 65l4 6-12 11-2-3z" fill="#323e54"/>
+<path d="M43 56h12v9c-2 5-10 5-12 0z" fill="#e3ae87"/>
+<circle cx="32.500" cy="44" r="4" fill="#e3ae87"/><circle cx="65.500" cy="44" r="4" fill="#e3ae87"/>
+<path d="M33 38c0-12 7-17 16-17s16 5 16 17c0 14-7 23-16 23s-16-9-16-23z" fill="#f6cfae"/>
+<circle cx="38.500" cy="50" r="3" fill="#f08a7a" opacity=".38"/><circle cx="59.500" cy="50" r="3" fill="#f08a7a" opacity=".38"/>
+<ellipse cx="42.500" cy="44" rx="1.900" ry="2.500" fill="#1d2433"/><ellipse cx="55.500" cy="44" rx="1.900" ry="2.500" fill="#1d2433"/>
+<path d="M39.500 38.500c1.500-1.300 4-1.300 5.500-.4M53 38.100c1.500-.9 4-.9 5.500 .4" stroke="#2a2430" stroke-width="1.500" stroke-linecap="round" fill="none"/>
+<path d="M44.500 52.500c2.500 2.800 6.500 2.800 9 0" stroke="#1d2433" stroke-width="1.700" stroke-linecap="round" fill="none"/>
+<path d="M32 42l1-12h4l-1 7zM66 42l-1-12h-4l1 7z" fill="#2a2430"/>
+<g fill="#fff" fill-opacity=".35" stroke="#1d2433" stroke-width="1.700"><circle cx="42" cy="44" r="5.600"/><circle cx="56" cy="44" r="5.600"/><path d="M47.600 43.500h2.800" fill="none"/></g>
+<path d="M31 31c0-11 8-17 18-17s18 6 18 17z" fill="#f3f6fa"/><path d="M29 31c9-4 31-4 45 1 2 1 1 4-1 4-14-3-29-3-43-1-2 0-3-3-1-4z" fill="#22704f"/><rect x="42" y="18.500" width="14" height="7" rx="1.500" fill="#41a67c"/>
+<path d="M45 22l2 2 4-4" stroke="#fff" stroke-width="1.600" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<g stroke="#1d2433" stroke-width="1.800" stroke-linejoin="round">
+<path d="M23 63l20-3 3 25-20 3z" fill="#fff"/><path d="M54 60l20 3-3 25-20-3z" fill="#fff"/></g>
+<g stroke-width="2" stroke-linecap="round" fill="none">
+<path d="M27.500 68l11-1.600M28.300 74l11-1.600M29 80l11-1.600" stroke="#9aa5b8"/>
+<path d="M58.500 66.400l11 1.600M57 78.400l11 1.600" stroke="#9aa5b8"/><path d="M57.700 72.400l11 1.600" stroke="#e0483f" stroke-width="3"/></g>
+<circle cx="24.500" cy="77" r="5" fill="#f6cfae" stroke="#e3ae87"/><circle cx="73" cy="77" r="5" fill="#f6cfae" stroke="#e3ae87"/>
+</svg>

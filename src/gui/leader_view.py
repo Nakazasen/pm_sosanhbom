@@ -57,7 +57,6 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from src.core.date_filter import DateFilter
 from src.core.model_pruner import ModelPruner
 from src.core.path_utils import (
     get_app_base_dir,
@@ -114,877 +113,36 @@ from src.services.bom_workspace_router import (
 from src.services.machine_dict_service import MachineDictService, get_machine_dict_service
 from src.ui.i18n import get_date_display_format, get_i18n, sanitize_error_for_user, t
 
+# Re-exported modular components for 100% backward compatibility
+from src.core.leader_models import (
+    CHECKLIST_18_POINTS,
+    DOS_RESERVED_DEVICE_NAMES,
+    JIG_MODELS,
+    ROSTER_MECHA_1,
+    ROSTER_MECHA_2,
+    ROSTER_MECHA_3,
+    DepartmentGroup,
+    LeaderSessionState,
+    MachineKanbanStatus,
+    MachineTarget,
+    MemberSubmissionStatus,
+    ProjectStage,
+    StaffAssignment,
+    _get_default_leader_base_dir,
+    _resolve_download_default_dir,
+    sanitize_machine_code,
+)
+from src.gui.leader_email_dialog import EmailPreviewDialog, RichEmailEditorWidget
+from src.gui.leader_widgets import (
+    BatchReconciliationWorker,
+    BomKanbanCardWidget,
+    KPICardWidget,
+    MachineBatchPickerDialog,
+    WizardStepHeader,
+)
+from src.gui.styles.widgets import NoScrollComboBox
+
 logger = logging.getLogger(__name__)
-
-
-# =============================================================================
-# UI Helper Components
-# =============================================================================
-
-class NoScrollComboBox(QComboBox):
-    """QComboBox subclass that ignores mouse wheel events to prevent accidental value changes during scrolling."""
-
-    def wheelEvent(self, e):
-        e.ignore()
-
-
-# =============================================================================
-# Constants & Roster Data
-# =============================================================================
-
-# Standard 38 engineers across Cơ 1, Cơ 2, Cơ 3 from Sheet tenphong_pt
-ROSTER_MECHA_1: list[str] = [
-    "Son_mecha1", "Duy_mecha1", "KhiemA_mecha1", "KhiemE_mecha1",
-    "Nghia_mecha1", "Quyen_mecha1", "Ly_mecha1", "Tuong_mecha1",
-    "Q.Anh_mecha1", "Ngoc_mecha1", "Hung_mecha1", "Long_mecha1",
-]
-
-ROSTER_MECHA_2: list[str] = [
-    "Loc_mecha2", "Hai_mecha2", "Dat_mecha2", "Nhung_mecha2",
-    "Hung_mecha2", "Quynh_mecha2", "HuuTu_mecha2", "Tuan_mecha2",
-    "XuanSon_mecha2", "Thuy_mecha2", "Canh_mecha2",
-]
-
-ROSTER_MECHA_3: list[str] = [
-    "LVThuan_mecha3", "V.Thuong_mecha3", "Vinh_mecha3", "Viet_mecha3",
-    "Nguyet_mecha3", "Thao_mecha3", "Trong_mecha3", "Minh_mecha3",
-    "Khai_mecha3", "V.Thanh_mecha3", "Do_mecha3", "NThuan_mecha3",
-    "Khang_mecha3", "HaiDang_mecha3", "KhacTu_mecha3",
-]
-
-# 15 Standard machine series for List JIG Master
-JIG_MODELS: list[str] = [
-    "6thA4", "Polaris", "6thA3", "Brazil", "Libra", "Libra2",
-    "Mebius", "Kairos", "Virgo", "Iris", "Sirius", "EH Iris",
-    "Spica", "DF Iris", "Pictor",
-]
-
-# 18 Pre-production inspection points for Tier 1 Outlook email
-CHECKLIST_18_POINTS: list[str] = [
-    "1. Kiểm tra mã máy và hướng xuất chính xác.",
-    "2. Đối chiếu số lượng CTTT với BOM PLM Teamcenter.",
-    "3. Đối chiếu số lượng CTTT với BOM SAP R3 CS12.",
-    "4. Kiểm tra Revision của từng linh kiện đồng bộ giữa PLM và R3.",
-    "5. Kiểm tra linh kiện thuộc đúng Unit/Assy phụ trách.",
-    "6. Phán định 3 ký tự cố định mã Barcode / MSI với Tool Master.",
-    "7. Kiểm tra nhãn dịch vụ LABEL_COMMENT (SERVICE).",
-    "8. Kiểm tra tem nhãn LCP 7980 (phần mềm).",
-    "9. Kiểm tra tem nhãn 7990 (cảnh báo an toàn).",
-    "10. Kiểm tra quy cách đóng gói và bao bì POLYBAG.",
-    "11. Xác nhận điện áp và thông số nguồn AC CORD / Low Voltage.",
-    "12. Rà soát danh mục linh kiện thay thế đợt này.",
-    "13. Kiểm tra linh kiện có hiệu lực ngày sản xuất (không dùng linh kiện hết hạn).",
-    "14. Rà soát giải trình cho tất cả linh kiện sai khác (cột O Sheet CTTT).",
-    "15. Xác nhận không còn mã linh kiện rỗng hoặc lỗi #N/A.",
-    "16. Tự đối soát sơ bộ tại chỗ (Self-Check).",
-    "17. Xác nhận với KTSX về các thay đổi 4M liên quan công đoạn.",
-    "18. Kiểm tra và xác nhận đóng dấu cờ Q2 = OK trong file CTTT.",
-]
-
-
-# =============================================================================
-# Session Models & State
-# =============================================================================
-
-class ProjectStage(str, Enum):
-    MA_T = "maT"  # Chế tạo thử DMT / PMT (Tiền tố mã máy T10...)
-    MA_1 = "ma1"  # Sản xuất thử nghiệm PP đến hàng loạt MP (Tiền tố mã máy 110...)
-
-
-class DepartmentGroup(str, Enum):
-    ALL = "Tất cả"
-    MECHA_1 = "Cơ 1"
-    MECHA_2 = "Cơ 2"
-    MECHA_3 = "Cơ 3"
-
-
-@dataclass
-class StaffAssignment:
-    """Staffing assignment mapping corresponding to Sheet Lichsu."""
-    engineer_name: str
-    department: str
-    is_applied: bool = True
-    machine_code: str = ""
-    sub_unit: str = "LSU"
-    assigned_file: Optional[Path] = None
-    full_name: str = ""
-    allowed_models: str = ""
-
-    @property
-    def machine_name(self) -> str:
-        return self.machine_code
-
-    @machine_name.setter
-    def machine_name(self, value: str) -> None:
-        self.machine_code = value
-
-
-@dataclass
-class MachineTarget:
-    """Target machine / export direction for BOM comparison."""
-    machine_code: str
-    model_name: str = ""
-    phase: str = "MP"
-    is_excluded: bool = False
-    folder_path: Optional[Path] = None
-    custom_date: Optional[str] = None
-    plm_file: Optional[Path] = None
-    r3_file: Optional[Path] = None
-    is_filtered: bool = False
-    bom_output_file: Optional[Path] = None
-
-
-@dataclass
-class MemberSubmissionStatus:
-    """Status of member submission workbook."""
-    machine_code: str
-    sub_unit: str
-    engineer_name: str
-    file_path: Optional[Path] = None
-    is_submitted_ok: bool = False
-    item_count: int = 0
-    msi_count: int = 0
-    label_count: int = 0
-    modified_time: Optional[datetime.datetime] = None
-    error_message: str = ""
-
-
-def _get_default_leader_base_dir() -> Path:
-    """Return normalized canonical cross-factory workspace root without blocking on offline UNC."""
-    return get_canonical_default_workspace_dir()
-
-
-def _resolve_download_default_dir(
-    base_dir: Path,
-    model_name: str | None = None,
-    active_models: Sequence[str] | None = None,
-) -> Path:
-    """Resolve the default project destination directory passed to PLMDownloadDialog.
-
-    Only appends ``/<model>`` when ``base_dir`` itself is the canonical multi-model root
-    (``SO SANH PLM-CTTT-R3``) and active machines target a single model. Never appends
-    ``/<model>`` onto an already-specific project folder (e.g. ``...\\LEO\\DMT_BOM``).
-    """
-    clean_base = Path(base_dir)
-    if not is_canonical_so_sanh_root(clean_base):
-        return clean_base
-
-    distinct: list[str] = []
-    seen_keys: set[str] = set()
-    for mod in active_models or ():
-        mc = str(mod or "").strip()
-        if not mc:
-            continue
-        mk = "".join(mc.split()).upper()
-        if mk not in seen_keys:
-            seen_keys.add(mk)
-            distinct.append(mc)
-
-    if len(distinct) == 1:
-        return clean_base / distinct[0]
-    if len(distinct) == 0:
-        fb_mod = str(model_name or "").strip()
-        if fb_mod:
-            return clean_base / fb_mod
-    return clean_base
-
-
-@dataclass
-class LeaderSessionState:
-    """Global session state for the 4-step sequential wizard."""
-    model_name: str = "Virgo"
-    stage: ProjectStage = ProjectStage.MA_1
-    base_dir: Path = field(default_factory=_get_default_leader_base_dir)
-
-    # Step 1
-    machines: list[MachineTarget] = field(default_factory=list)
-    staff_roster: list[StaffAssignment] = field(default_factory=list)
-    step1_completed: bool = False
-
-    # Step 2
-    date_mode_common: bool = True
-    common_target_date: str = field(default_factory=lambda: datetime.date.today().strftime("%Y/%m/%d"))
-    step2_completed: bool = False
-
-    # Step 3
-    submissions: list[MemberSubmissionStatus] = field(default_factory=list)
-    all_members_ok: bool = False
-    step3_completed: bool = False
-    consolidated_cttt: list[dict[str, Any]] = field(default_factory=list)
-    consolidated_msi: list[dict[str, Any]] = field(default_factory=list)
-    consolidated_labels: list[dict[str, Any]] = field(default_factory=list)
-
-    # Step 4
-    selected_jig_model: str = "Virgo"
-    has_4m_change: bool = False
-    evaluation_4m: str = "Chờ xác nhận"
-    ktsx_reviewer: str = ""
-    step4_completed: bool = False
-    last_bom_file: Optional[Path] = None
-
-    # Storage Hierarchy
-    use_date_hierarchy: bool = False
-    current_model_dir: Optional[Path] = None
-
-    def reset_in_place(self, *, base_dir: Optional[Path] = None) -> None:
-        """Reset all session fields in-place so shared widget references stay bound."""
-        fresh = LeaderSessionState(
-            base_dir=base_dir if base_dir is not None else _get_default_leader_base_dir()
-        )
-        self.model_name = fresh.model_name
-        self.stage = fresh.stage
-        self.base_dir = fresh.base_dir
-        self.machines.clear()
-        self.staff_roster.clear()
-        self.step1_completed = False
-        self.date_mode_common = fresh.date_mode_common
-        self.common_target_date = fresh.common_target_date
-        self.step2_completed = False
-        self.submissions.clear()
-        self.all_members_ok = False
-        self.step3_completed = False
-        self.consolidated_cttt.clear()
-        self.consolidated_msi.clear()
-        self.consolidated_labels.clear()
-        self.selected_jig_model = fresh.selected_jig_model
-        self.has_4m_change = False
-        self.evaluation_4m = fresh.evaluation_4m
-        self.ktsx_reviewer = ""
-        self.step4_completed = False
-        self.last_bom_file = None
-        self.use_date_hierarchy = False
-        self.current_model_dir = None
-
-
-# =============================================================================
-# Background Worker for Batch Reconciliation
-# =============================================================================
-
-class BatchReconciliationWorker(QObject):
-    """Executes multi-stage batch reconciliation in background thread."""
-
-    progress = pyqtSignal(int, str)  # percent, message
-    finished = pyqtSignal(object)    # ReconciliationResult
-    error = pyqtSignal(str)          # error message
-
-    def __init__(
-        self,
-        collected_cttt: list[dict[str, Any]],
-        plm_path: Path | None,
-        r3_path: Path | None,
-        model_name: str,
-    ) -> None:
-        super().__init__()
-        self.collected_cttt = collected_cttt
-        self.plm_path = plm_path
-        self.r3_path = r3_path
-        self.model_name = model_name
-
-    @pyqtSlot()
-    def run(self) -> None:
-        """Run batch reconciliation pipeline."""
-        try:
-            import pandas as pd
-            self.progress.emit(10, t("leader.worker.progress_cttt"))
-            df_cttt = pd.DataFrame(self.collected_cttt)
-
-            self.progress.emit(30, t("leader.worker.progress_plm"))
-            df_plm = pd.DataFrame()
-            if self.plm_path and self.plm_path.exists():
-                try:
-                    df_plm = ExcelReportGenerator._extract_plm_df(self.plm_path)
-                except Exception as ex:
-                    logger.warning("Error reading PLM file: %s", ex)
-
-            self.progress.emit(55, t("leader.worker.progress_r3"))
-            df_r3 = pd.DataFrame()
-            if self.r3_path and self.r3_path.exists():
-                try:
-                    from src.automation.sap.parser import parse_r3_cs12_file
-                    df_r3 = parse_r3_cs12_file(self.r3_path)
-                except Exception:
-                    try:
-                        df_r3 = pd.read_excel(self.r3_path)
-                    except Exception as ex:
-                        logger.warning("Error reading R3 file: %s", ex)
-
-            self.progress.emit(75, t("leader.worker.progress_reconcile"))
-            engine = ReconciliationEngine()
-            result = engine.run_full_reconciliation(
-                cttt_data=df_cttt,
-                plm_data=df_plm,
-                r3_data=df_r3,
-            )
-
-            self.progress.emit(100, t("leader.worker.progress_done", status=result.overall_status))
-            self.finished.emit(result)
-        except Exception as exc:
-            logger.error("Batch reconciliation error: %s", exc)
-            self.error.emit(sanitize_error_for_user(exc))
-
-
-# =============================================================================
-# Rich-Text Email Editor (Word / Outlook Style) & Email Preview Dialog
-# =============================================================================
-
-class RichEmailEditorWidget(QWidget):
-    """Word/Outlook-style rich-text HTML email editor with formatting toolbar."""
-
-    content_changed = pyqtSignal()
-
-    def __init__(
-        self,
-        parent: QWidget | None = None,
-        reset_callback: Any | None = None,
-        expand_callback: Any | None = None,
-        popup_callback: Any | None = None,
-    ) -> None:
-        super().__init__(parent)
-        self._reset_callback = reset_callback
-        self._expand_callback = expand_callback
-        self._popup_callback = popup_callback
-        self._is_expanded = False
-        self._template_html = ""
-        self._user_modified = False
-        self._is_setting_html = False
-        self._init_ui()
-        get_i18n().subscribe(self.retranslate_ui)
-
-    def _init_ui(self) -> None:
-        from PyQt6.QtWidgets import QColorDialog, QTextEdit
-        from PyQt6.QtGui import QTextCharFormat, QTextListFormat, QTextTableFormat
-
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(4)
-
-        # Formatting Toolbar
-        self.toolbar_frame = QFrame()
-        is_dark = get_theme_manager().is_dark()
-        tb_bg = "#1E293B" if is_dark else "#F1F5F9"
-        tb_bd = "#334155" if is_dark else "#CBD5E1"
-        self.toolbar_frame.setStyleSheet(
-            f"QFrame {{ background-color: {tb_bg}; border: 1px solid {tb_bd}; border-radius: 4px; }}"
-        )
-        tb = QHBoxLayout(self.toolbar_frame)
-        tb.setContentsMargins(6, 3, 6, 3)
-        tb.setSpacing(4)
-
-        self.combo_font = NoScrollComboBox()
-        self.combo_font.addItems(["Times New Roman", "Calibri", "Segoe UI", "Arial", "Tahoma"])
-        self.combo_font.setCurrentText("Times New Roman")
-        self.combo_font.setMinimumWidth(115)
-        self.combo_font.currentTextChanged.connect(self._on_font_family_changed)
-        tb.addWidget(self.combo_font)
-
-        self.combo_size = NoScrollComboBox()
-        self.combo_size.addItems(["9", "10", "11", "12", "13", "14", "16", "18", "20", "24"])
-        self.combo_size.setCurrentText("12")
-        self.combo_size.setMinimumWidth(52)
-        self.combo_size.currentTextChanged.connect(self._on_font_size_changed)
-        tb.addWidget(self.combo_size)
-
-        btn_style = (
-            "QPushButton { padding: 3px 7px; font-size: 11px; border: 1px solid #94A3B8; "
-            "border-radius: 3px; background-color: #FFFFFF; color: #0F172A; }"
-            "QPushButton:hover { background-color: #E2E8F0; }"
-            "QPushButton:checked { background-color: #BFDBFE; border-color: #2563EB; }"
-        )
-
-        self.btn_bold = QPushButton(t("leader.email_editor.btn_bold"))
-        self.btn_bold.setToolTip(t("leader.email_editor.tip_bold"))
-        self.btn_bold.setStyleSheet(btn_style + "QPushButton { font-weight: bold; }")
-        self.btn_bold.clicked.connect(self._toggle_bold)
-        tb.addWidget(self.btn_bold)
-
-        self.btn_italic = QPushButton(t("leader.email_editor.btn_italic"))
-        self.btn_italic.setToolTip(t("leader.email_editor.tip_italic"))
-        self.btn_italic.setStyleSheet(btn_style + "QPushButton { font-style: italic; }")
-        self.btn_italic.clicked.connect(self._toggle_italic)
-        tb.addWidget(self.btn_italic)
-
-        self.btn_underline = QPushButton(t("leader.email_editor.btn_underline"))
-        self.btn_underline.setToolTip(t("leader.email_editor.tip_underline"))
-        self.btn_underline.setStyleSheet(btn_style + "QPushButton { text-decoration: underline; }")
-        self.btn_underline.clicked.connect(self._toggle_underline)
-        tb.addWidget(self.btn_underline)
-
-        self.btn_color = QPushButton(t("leader.email_editor.btn_color"))
-        self.btn_color.setToolTip(t("leader.email_editor.tip_color"))
-        self.btn_color.setStyleSheet(btn_style + "QPushButton { color: #DC2626; font-weight: bold; }")
-        self.btn_color.clicked.connect(self._choose_text_color)
-        tb.addWidget(self.btn_color)
-
-        self.btn_highlight = QPushButton(t("leader.email_editor.btn_highlight"))
-        self.btn_highlight.setToolTip(t("leader.email_editor.tip_highlight"))
-        self.btn_highlight.setStyleSheet(
-            "QPushButton { padding: 3px 7px; font-size: 11px; border: 1px solid #CA8A04; "
-            "border-radius: 3px; background-color: #FFF176; color: #000000; font-weight: bold; }"
-            "QPushButton:hover { background-color: #FDE047; }"
-        )
-        self.btn_highlight.clicked.connect(self._apply_yellow_highlight)
-        tb.addWidget(self.btn_highlight)
-
-        self.btn_clear_hl = QPushButton(t("leader.email_editor.btn_clear_hl"))
-        self.btn_clear_hl.setToolTip(t("leader.email_editor.tip_clear_hl"))
-        self.btn_clear_hl.setStyleSheet(btn_style)
-        self.btn_clear_hl.clicked.connect(self._clear_highlight)
-        tb.addWidget(self.btn_clear_hl)
-
-        self.btn_align_left = QPushButton(t("leader.email_editor.btn_align_left"))
-        self.btn_align_left.setToolTip(t("leader.email_editor.tip_align_left"))
-        self.btn_align_left.setStyleSheet(btn_style)
-        self.btn_align_left.clicked.connect(lambda: self.editor.setAlignment(Qt.AlignmentFlag.AlignLeft))
-        tb.addWidget(self.btn_align_left)
-
-        self.btn_align_center = QPushButton(t("leader.email_editor.btn_align_center"))
-        self.btn_align_center.setToolTip(t("leader.email_editor.tip_align_center"))
-        self.btn_align_center.setStyleSheet(btn_style)
-        self.btn_align_center.clicked.connect(lambda: self.editor.setAlignment(Qt.AlignmentFlag.AlignCenter))
-        tb.addWidget(self.btn_align_center)
-
-        self.btn_align_right = QPushButton(t("leader.email_editor.btn_align_right"))
-        self.btn_align_right.setToolTip(t("leader.email_editor.tip_align_right"))
-        self.btn_align_right.setStyleSheet(btn_style)
-        self.btn_align_right.clicked.connect(lambda: self.editor.setAlignment(Qt.AlignmentFlag.AlignRight))
-        tb.addWidget(self.btn_align_right)
-
-        self.btn_bullet = QPushButton(t("leader.email_editor.btn_bullet"))
-        self.btn_bullet.setToolTip(t("leader.email_editor.tip_bullet"))
-        self.btn_bullet.setStyleSheet(btn_style)
-        self.btn_bullet.clicked.connect(self._insert_bullet_list)
-        tb.addWidget(self.btn_bullet)
-
-        self.btn_numbered = QPushButton(t("leader.email_editor.btn_numbered"))
-        self.btn_numbered.setToolTip(t("leader.email_editor.tip_numbered"))
-        self.btn_numbered.setStyleSheet(btn_style)
-        self.btn_numbered.clicked.connect(self._insert_numbered_list)
-        tb.addWidget(self.btn_numbered)
-
-        self.btn_table = QPushButton(t("leader.email_editor.btn_table"))
-        self.btn_table.setToolTip(t("leader.email_editor.tip_table"))
-        self.btn_table.setStyleSheet(btn_style)
-        self.btn_table.clicked.connect(self._insert_table)
-        tb.addWidget(self.btn_table)
-
-        tb.addStretch()
-
-        self.btn_reset = QPushButton(t("leader.email_editor.btn_reset_template"))
-        self.btn_reset.setToolTip(t("leader.email_editor.tip_reset_template"))
-        self.btn_reset.setStyleSheet(
-            "QPushButton { padding: 3px 8px; font-size: 11px; border: 1px solid #0284C7; "
-            "border-radius: 3px; background-color: #E0F2FE; color: #0369A1; font-weight: bold; }"
-            "QPushButton:hover { background-color: #BAE6FD; }"
-        )
-        self.btn_reset.clicked.connect(self.reset_to_template)
-        tb.addWidget(self.btn_reset)
-
-        self.btn_expand = QPushButton(t("leader.email_editor.btn_expand"))
-        self.btn_expand.setToolTip(t("leader.email_editor.tip_expand"))
-        self.btn_expand.setStyleSheet(
-            "QPushButton { padding: 3px 8px; font-size: 11px; border: 1px solid #7C3AED; "
-            "border-radius: 3px; background-color: #EDE9FE; color: #5B21B6; font-weight: bold; }"
-            "QPushButton:hover { background-color: #DDD6FE; }"
-        )
-        self.btn_expand.clicked.connect(self._on_expand_clicked)
-        self.btn_expand.setVisible(callable(self._expand_callback))
-        tb.addWidget(self.btn_expand)
-
-        self.btn_popup = QPushButton(t("leader.email_editor.btn_popup"))
-        self.btn_popup.setToolTip(t("leader.email_editor.tip_popup"))
-        self.btn_popup.setStyleSheet(
-            "QPushButton { padding: 3px 8px; font-size: 11px; border: 1px solid #059669; "
-            "border-radius: 3px; background-color: #D1FAE5; color: #065F46; font-weight: bold; }"
-            "QPushButton:hover { background-color: #A7F3D0; }"
-        )
-        self.btn_popup.clicked.connect(self._on_popup_clicked)
-        self.btn_popup.setVisible(callable(self._popup_callback))
-        tb.addWidget(self.btn_popup)
-
-        layout.addWidget(self.toolbar_frame)
-
-        # Editable Rich-Text Area
-        self.editor = QTextEdit()
-        self.editor.setAcceptRichText(True)
-        self.editor.setReadOnly(False)
-        self.apply_theme(is_dark)
-        self.editor.textChanged.connect(self._on_editor_text_changed)
-        layout.addWidget(self.editor, stretch=1)
-
-    def apply_theme(self, is_dark: bool | None = None) -> None:
-        if is_dark is None:
-            is_dark = get_theme_manager().is_dark()
-        tb_bg = "#1E293B" if is_dark else "#F1F5F9"
-        tb_bd = "#334155" if is_dark else "#CBD5E1"
-        self.toolbar_frame.setStyleSheet(
-            f"QFrame {{ background-color: {tb_bg}; border: 1px solid {tb_bd}; border-radius: 4px; }}"
-        )
-        bg = "#0F172A" if is_dark else "#FFFFFF"
-        fg = "#F8FAFC" if is_dark else "#1E293B"
-        bd = "#334155" if is_dark else "#CBD5E1"
-        qss = (
-            f"QTextEdit {{ background-color: {bg}; color: {fg}; "
-            f"border: 1px solid {bd}; border-radius: 6px; padding: 10px; "
-            f"font-family: 'Times New Roman', Times, serif; font-size: 13pt; }}"
-        )
-        self.editor.setStyleSheet(qss)
-        self.setStyleSheet(qss)
-
-    def _on_expand_clicked(self) -> None:
-        if callable(self._expand_callback):
-            expanded = bool(self._expand_callback())
-            self.set_expanded_state(expanded)
-
-    def _on_popup_clicked(self) -> None:
-        if callable(self._popup_callback):
-            self._popup_callback()
-
-    def set_expanded_state(self, expanded: bool) -> None:
-        self._is_expanded = expanded
-        self.btn_expand.setText(
-            t("leader.email_editor.btn_collapse") if expanded else t("leader.email_editor.btn_expand")
-        )
-
-    def retranslate_ui(self) -> None:
-        self.btn_bold.setText(t("leader.email_editor.btn_bold"))
-        self.btn_bold.setToolTip(t("leader.email_editor.tip_bold"))
-        self.btn_italic.setText(t("leader.email_editor.btn_italic"))
-        self.btn_italic.setToolTip(t("leader.email_editor.tip_italic"))
-        self.btn_underline.setText(t("leader.email_editor.btn_underline"))
-        self.btn_underline.setToolTip(t("leader.email_editor.tip_underline"))
-        self.btn_color.setText(t("leader.email_editor.btn_color"))
-        self.btn_color.setToolTip(t("leader.email_editor.tip_color"))
-        self.btn_highlight.setText(t("leader.email_editor.btn_highlight"))
-        self.btn_highlight.setToolTip(t("leader.email_editor.tip_highlight"))
-        self.btn_clear_hl.setText(t("leader.email_editor.btn_clear_hl"))
-        self.btn_clear_hl.setToolTip(t("leader.email_editor.tip_clear_hl"))
-        self.btn_align_left.setText(t("leader.email_editor.btn_align_left"))
-        self.btn_align_left.setToolTip(t("leader.email_editor.tip_align_left"))
-        self.btn_align_center.setText(t("leader.email_editor.btn_align_center"))
-        self.btn_align_center.setToolTip(t("leader.email_editor.tip_align_center"))
-        self.btn_align_right.setText(t("leader.email_editor.btn_align_right"))
-        self.btn_align_right.setToolTip(t("leader.email_editor.tip_align_right"))
-        self.btn_bullet.setText(t("leader.email_editor.btn_bullet"))
-        self.btn_bullet.setToolTip(t("leader.email_editor.tip_bullet"))
-        self.btn_numbered.setText(t("leader.email_editor.btn_numbered"))
-        self.btn_numbered.setToolTip(t("leader.email_editor.tip_numbered"))
-        self.btn_table.setText(t("leader.email_editor.btn_table"))
-        self.btn_table.setToolTip(t("leader.email_editor.tip_table"))
-        self.btn_reset.setText(t("leader.email_editor.btn_reset_template"))
-        self.btn_reset.setToolTip(t("leader.email_editor.tip_reset_template"))
-        self.btn_expand.setText(
-            t("leader.email_editor.btn_collapse") if self._is_expanded else t("leader.email_editor.btn_expand")
-        )
-        self.btn_expand.setToolTip(t("leader.email_editor.tip_expand"))
-        self.btn_popup.setText(t("leader.email_editor.btn_popup"))
-        self.btn_popup.setToolTip(t("leader.email_editor.tip_popup"))
-
-    def _on_editor_text_changed(self) -> None:
-        if not self._is_setting_html:
-            self._user_modified = True
-            self.content_changed.emit()
-
-    def _on_font_family_changed(self, family: str) -> None:
-        from PyQt6.QtGui import QTextCharFormat
-        fmt = QTextCharFormat()
-        fmt.setFontFamilies([family])
-        self._merge_format(fmt)
-
-    def _on_font_size_changed(self, size_str: str) -> None:
-        from PyQt6.QtGui import QTextCharFormat
-        try:
-            pts = float(size_str)
-            if pts > 0:
-                fmt = QTextCharFormat()
-                fmt.setFontPointSize(pts)
-                self._merge_format(fmt)
-        except ValueError:
-            pass
-
-    def _toggle_bold(self) -> None:
-        from PyQt6.QtGui import QTextCharFormat
-        cursor = self.editor.textCursor()
-        is_bold = cursor.charFormat().fontWeight() > QFont.Weight.Normal
-        fmt = QTextCharFormat()
-        fmt.setFontWeight(QFont.Weight.Normal if is_bold else QFont.Weight.Bold)
-        self._merge_format(fmt)
-
-    def _toggle_italic(self) -> None:
-        from PyQt6.QtGui import QTextCharFormat
-        cursor = self.editor.textCursor()
-        fmt = QTextCharFormat()
-        fmt.setFontItalic(not cursor.charFormat().fontItalic())
-        self._merge_format(fmt)
-
-    def _toggle_underline(self) -> None:
-        from PyQt6.QtGui import QTextCharFormat
-        cursor = self.editor.textCursor()
-        fmt = QTextCharFormat()
-        fmt.setFontUnderline(not cursor.charFormat().fontUnderline())
-        self._merge_format(fmt)
-
-    def _choose_text_color(self) -> None:
-        from PyQt6.QtWidgets import QColorDialog
-        from PyQt6.QtGui import QTextCharFormat
-        col = QColorDialog.getColor(QColor("#DC2626"), self)
-        if col.isValid():
-            fmt = QTextCharFormat()
-            fmt.setForeground(col)
-            self._merge_format(fmt)
-
-    def _apply_yellow_highlight(self) -> None:
-        from PyQt6.QtGui import QTextCharFormat
-        fmt = QTextCharFormat()
-        fmt.setBackground(QColor("#FFF176"))
-        fmt.setForeground(QColor("#000000"))
-        self._merge_format(fmt)
-
-    def _clear_highlight(self) -> None:
-        from PyQt6.QtGui import QTextCharFormat
-        fmt = QTextCharFormat()
-        fmt.clearBackground()
-        self._merge_format(fmt)
-
-    def _insert_bullet_list(self) -> None:
-        from PyQt6.QtGui import QTextListFormat
-        cursor = self.editor.textCursor()
-        cursor.insertList(QTextListFormat.Style.ListDisc)
-        self.editor.setFocus()
-
-    def _insert_numbered_list(self) -> None:
-        from PyQt6.QtGui import QTextListFormat
-        cursor = self.editor.textCursor()
-        cursor.insertList(QTextListFormat.Style.ListDecimal)
-        self.editor.setFocus()
-
-    def _insert_table(self) -> None:
-        from PyQt6.QtGui import QTextTableFormat
-        cursor = self.editor.textCursor()
-        tf = QTextTableFormat()
-        tf.setBorder(1.0)
-        tf.setCellPadding(4.0)
-        tf.setCellSpacing(0.0)
-        cursor.insertTable(3, 3, tf)
-        self.editor.setFocus()
-
-    def _merge_format(self, fmt: Any) -> None:
-        cursor = self.editor.textCursor()
-        if not cursor.hasSelection():
-            cursor.select(cursor.SelectionType.WordUnderCursor)
-        cursor.mergeCharFormat(fmt)
-        self.editor.mergeCurrentCharFormat(fmt)
-        self.editor.setFocus()
-
-    def setHtml(self, html: str, is_template: bool = True) -> None:
-        self._is_setting_html = True
-        try:
-            if is_template:
-                self._template_html = html
-                self._user_modified = False
-            self.editor.setHtml(html)
-        finally:
-            self._is_setting_html = False
-
-    def toHtml(self) -> str:
-        if not self._user_modified and self._template_html:
-            return self._template_html
-        return self.editor.toHtml()
-
-    def toPlainText(self) -> str:
-        return self.editor.toPlainText()
-
-    def setPlainText(self, text: str) -> None:
-        self._is_setting_html = True
-        try:
-            self.editor.setPlainText(text)
-            self._user_modified = False
-        finally:
-            self._is_setting_html = False
-
-    def setReadOnly(self, ro: bool) -> None:
-        self.editor.setReadOnly(ro)
-        self.toolbar_frame.setVisible(not ro)
-
-    def isReadOnly(self) -> bool:
-        return self.editor.isReadOnly()
-
-    def is_user_modified(self) -> bool:
-        return self._user_modified
-
-    def reset_to_template(self) -> None:
-        self._user_modified = False
-        if callable(self._reset_callback):
-            self._reset_callback()
-        elif self._template_html:
-            self.setHtml(self._template_html, is_template=True)
-
-
-class EmailPreviewDialog(QDialog):
-    """Dialog displaying editable rich-text HTML email preview with Send & Display triggers."""
-
-    def __init__(
-        self,
-        preview: EmailPreview,
-        mailer: OutlookMailer,
-        parent: QWidget | None = None,
-    ) -> None:
-        super().__init__(parent)
-        self.preview = preview
-        self.mailer = mailer
-        self._initial_html = preview.html_body
-        self.setWindowFlags(
-            self.windowFlags()
-            | Qt.WindowType.WindowMaximizeButtonHint
-            | Qt.WindowType.WindowMinimizeButtonHint
-        )
-        self.setWindowTitle(t("leader.email_dialog.title"))
-        self._init_ui()
-        self._is_compact = apply_smart_dialog_geometry(
-            self,
-            ideal_w=940,
-            ideal_h=700,
-            min_w=640,
-            min_h=420,
-            max_w_ratio=0.95,
-            max_h_ratio=0.90,
-            margin_bottom=20,
-        )
-        get_i18n().subscribe(self.retranslate_ui)
-
-    def showEvent(self, event: Any) -> None:
-        super().showEvent(event)
-        ensure_window_fits_screen(self, margin_bottom=20)
-
-    def _init_ui(self) -> None:
-        layout = QVBoxLayout(self)
-
-        self.meta_group = QGroupBox(t("leader.email_dialog.meta_group"))
-        meta_layout = QVBoxLayout(self.meta_group)
-
-        h_to = QHBoxLayout()
-        self.lbl_to = QLabel(t("leader.email_dialog.lbl_to"))
-        h_to.addWidget(self.lbl_to)
-        self.edit_to = QLineEdit(self.preview.to_string)
-        h_to.addWidget(self.edit_to)
-        meta_layout.addLayout(h_to)
-
-        h_cc = QHBoxLayout()
-        self.lbl_cc = QLabel(t("leader.email_dialog.lbl_cc"))
-        h_cc.addWidget(self.lbl_cc)
-        self.edit_cc = QLineEdit(self.preview.cc_string)
-        h_cc.addWidget(self.edit_cc)
-        meta_layout.addLayout(h_cc)
-
-        h_sub = QHBoxLayout()
-        self.lbl_sub = QLabel(t("leader.email_dialog.lbl_subject"))
-        h_sub.addWidget(self.lbl_sub)
-        self.edit_sub = QLineEdit(self.preview.subject)
-        h_sub.addWidget(self.edit_sub)
-        meta_layout.addLayout(h_sub)
-
-        att_text = ", ".join([p.name for p in self.preview.attachment_paths]) or t("leader.email_dialog.no_attachment")
-        self.lbl_att = QLabel(t("leader.email_dialog.lbl_attachment", files=att_text))
-        self.lbl_att.setStyleSheet("font-weight: bold; color: #1F497D;")
-        meta_layout.addWidget(self.lbl_att)
-
-        layout.addWidget(self.meta_group)
-
-        self.lbl_body = QLabel(t("leader.email_dialog.lbl_body"))
-        self.lbl_body.setStyleSheet("font-weight: bold;")
-        layout.addWidget(self.lbl_body)
-
-        self.browser = RichEmailEditorWidget(parent=self)
-        self.browser.setHtml(self.preview.html_body, is_template=True)
-        layout.addWidget(self.browser, stretch=1)
-
-        btn_layout = QHBoxLayout()
-        self.btn_display = QPushButton(t("leader.email_dialog.btn_display"))
-        self.btn_display.setStyleSheet("background-color: #0078D4; color: white; font-weight: bold; padding: 6px 14px;")
-        self.btn_display.clicked.connect(self._on_display_clicked)
-
-        self.btn_send = QPushButton(t("leader.email_dialog.btn_send"))
-        self.btn_send.setStyleSheet("background-color: #10B981; color: white; font-weight: bold; padding: 6px 14px;")
-        self.btn_send.clicked.connect(self._on_send_clicked)
-
-        self.btn_close = QPushButton(t("common.close"))
-        self.btn_close.clicked.connect(self.reject)
-
-        btn_layout.addWidget(self.btn_display)
-        btn_layout.addWidget(self.btn_send)
-        btn_layout.addStretch()
-        btn_layout.addWidget(self.btn_close)
-
-        layout.addLayout(btn_layout)
-
-    def retranslate_ui(self) -> None:
-        self.setWindowTitle(t("leader.email_dialog.title"))
-        self.meta_group.setTitle(t("leader.email_dialog.meta_group"))
-        self.lbl_to.setText(t("leader.email_dialog.lbl_to"))
-        self.lbl_cc.setText(t("leader.email_dialog.lbl_cc"))
-        self.lbl_sub.setText(t("leader.email_dialog.lbl_subject"))
-        att_text = ", ".join([p.name for p in self.preview.attachment_paths]) or t("leader.email_dialog.no_attachment")
-        self.lbl_att.setText(t("leader.email_dialog.lbl_attachment", files=att_text))
-        self.lbl_body.setText(t("leader.email_dialog.lbl_body"))
-        self.btn_display.setText(t("leader.email_dialog.btn_display"))
-        self.btn_send.setText(t("leader.email_dialog.btn_send"))
-        self.btn_close.setText(t("common.close"))
-
-    def _sync_preview_fields(self) -> None:
-        self.preview.recipients_to = [r.strip() for r in self.edit_to.text().split(";") if r.strip()]
-        self.preview.recipients_cc = [c.strip() for c in self.edit_cc.text().split(";") if c.strip()]
-        self.preview.subject = self.edit_sub.text().strip()
-        if self.browser.is_user_modified():
-            self.preview.html_body = self.browser.toHtml()
-
-    def _unsubscribe_i18n(self) -> None:
-        try:
-            get_i18n().unsubscribe(self.retranslate_ui)
-        except Exception:
-            pass
-        if hasattr(self, "browser") and hasattr(self.browser, "retranslate_ui"):
-            try:
-                get_i18n().unsubscribe(self.browser.retranslate_ui)
-            except Exception:
-                pass
-
-    def done(self, result: int) -> None:
-        self._unsubscribe_i18n()
-        super().done(result)
-
-    def reject(self) -> None:
-        self._sync_preview_fields()
-        super().reject()
-
-    def closeEvent(self, event: Any) -> None:
-        self._sync_preview_fields()
-        self._unsubscribe_i18n()
-        super().closeEvent(event)
-
-    def _on_display_clicked(self) -> None:
-        self._sync_preview_fields()
-        success = self.mailer.preview_in_outlook(self.preview)
-        if success:
-            QMessageBox.information(self, t("leader.email_dialog.msg_outlook_title"), t("leader.email_dialog.msg_display_ok"))
-            self.accept()
-        else:
-            QMessageBox.warning(
-                self,
-                t("leader.email_dialog.msg_outlook_err_title"),
-                t("leader.email_dialog.msg_display_err"),
-            )
-
-    def _on_send_clicked(self) -> None:
-        self._sync_preview_fields()
-        success = self.mailer.send_via_outlook(self.preview)
-        if success:
-            QMessageBox.information(self, t("leader.email_dialog.msg_outlook_title"), t("leader.email_dialog.msg_send_ok"))
-            self.accept()
-        else:
-            QMessageBox.warning(
-                self,
-                t("leader.email_dialog.msg_outlook_err_title"),
-                t("leader.email_dialog.msg_send_err"),
-            )
 
 
 # =============================================================================
@@ -3197,7 +2355,9 @@ class ResumeProjectDialog(QDialog):
             dlg.deleteLater()
 
         code = sanitize_machine_code(raw_code_txt).upper()
-        model = sanitize_folder_component(raw_mod_txt)
+        from src.gui.plm_download_dialog import sanitize_model_folder_name
+
+        model = sanitize_model_folder_name(raw_mod_txt) or "VIRGO2"
         stage = raw_stage_txt or ("DMT" if code.startswith("T10") else "MP")
         if not code:
             QMessageBox.warning(self, t("common.warning"), t("leader.resume_dlg.msg_add_empty_code"))
@@ -3446,128 +2606,6 @@ class ResumeProjectDialog(QDialog):
         self.selected_project_info = info
         self.selected_target_step = self._resolve_chosen_step(info)
         self.accept()
-
-
-# =============================================================================
-# Wizard Step Header (Breadcrumb Navigation)
-# =============================================================================
-
-class WizardStepHeader(QWidget):
-    """Visual 4-step progress header with breadcrumbs and state indicators."""
-
-    step_clicked = pyqtSignal(int)
-
-    STEP_NAMES = [
-        "1. Lập Dự Án && Phân Công",
-        "2. Tải && Xử Lý Nguồn BOM",
-        "3. Theo dõi tổng hợp file của phụ trách",
-        "4. So Sánh BOM Tổng && Báo Cáo",
-    ]
-    STEP_NAME_KEYS = [
-        "leader.wizard.step1",
-        "leader.wizard.step2",
-        "leader.wizard.step3",
-        "leader.wizard.step4",
-    ]
-
-    def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self.current_step = 0
-        self.step_completed_flags = [False, False, False, False]
-        self._buttons: list[QPushButton] = []
-        self._init_ui()
-        get_i18n().subscribe(self.retranslate_ui)
-
-    def _init_ui(self) -> None:
-        layout = QHBoxLayout(self)
-        layout.setContentsMargins(4, 4, 4, 4)
-        layout.setSpacing(6)
-
-        for idx, key in enumerate(self.STEP_NAME_KEYS):
-            btn = QPushButton(t(key))
-            btn.setFont(QFont("Calibri", 10, QFont.Weight.Bold))
-            btn.setMinimumHeight(34)
-            btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            btn.clicked.connect(lambda checked=False, i=idx: self._handle_step_click(i))
-            layout.addWidget(btn, stretch=1)
-            self._buttons.append(btn)
-
-        self._refresh_styles()
-
-    def retranslate_ui(self) -> None:
-        self._refresh_styles()
-
-    def set_active_step(self, step_idx: int) -> None:
-        """Set the active wizard step (0-indexed)."""
-        if 0 <= step_idx < len(self.STEP_NAMES):
-            self.current_step = step_idx
-            self._refresh_styles()
-
-    def set_step_completed(self, step_idx: int, completed: bool = True) -> None:
-        """Mark a step as completed."""
-        if 0 <= step_idx < len(self.STEP_NAMES):
-            self.step_completed_flags[step_idx] = completed
-            self._refresh_styles()
-
-    def _handle_step_click(self, step_idx: int) -> None:
-        # Allowed to click if step is current, completed, immediate next of a completed step,
-        # or Step 3 (index 2) once Step 1 (index 0) is completed
-        if (
-            step_idx <= self.current_step
-            or self.step_completed_flags[step_idx]
-            or (step_idx > 0 and self.step_completed_flags[step_idx - 1])
-            or (step_idx == 2 and self.step_completed_flags[0])
-        ):
-            self.step_clicked.emit(step_idx)
-
-    def _refresh_styles(self) -> None:
-        theme_mgr = get_theme_manager()
-        is_dark = theme_mgr.is_dark()
-        for idx, btn in enumerate(self._buttons):
-            title = t(self.STEP_NAME_KEYS[idx])
-            btn.setText(title)
-            if idx == self.current_step:
-                btn.setIcon(QIcon())
-                btn.setStyleSheet(
-                    "background-color: #0078D4; color: white; border: 2px solid #005A9E; "
-                    "border-radius: 4px; padding: 4px 8px; font-weight: bold;"
-                )
-            elif self.step_completed_flags[idx]:
-                done_fg = "#34D399" if is_dark else "#2E7D32"
-                done_bg = "#064E3B" if is_dark else "#E8F5E9"
-                done_bd = "#059669" if is_dark else "#A5D6A7"
-                btn.setIcon(theme_mgr.get_styled_icon("check-circle", color=done_fg))
-                btn.setStyleSheet(
-                    f"background-color: {done_bg}; color: {done_fg}; border: 1px solid {done_bd}; "
-                    "border-radius: 4px; padding: 4px 8px; font-weight: bold;"
-                )
-            else:
-                idle_bg = "#1E293B" if is_dark else "#F5F5F5"
-                idle_fg = "#94A3B8" if is_dark else "#757575"
-                idle_bd = "#334155" if is_dark else "#E0E0E0"
-                btn.setIcon(QIcon())
-                btn.setStyleSheet(
-                    f"background-color: {idle_bg}; color: {idle_fg}; border: 1px solid {idle_bd}; "
-                    "border-radius: 4px; padding: 4px 8px;"
-                )
-
-
-DOS_RESERVED_DEVICE_NAMES = {
-    "CON", "PRN", "AUX", "NUL",
-    "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
-    "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
-}
-
-
-def sanitize_machine_code(code: str) -> str:
-    """Sanitize machine code to remove path traversal and Windows forbidden characters."""
-    cleaned = re.sub(r'[\/\\:\*\?"<>|]', '', code)
-    cleaned = re.sub(r'\.{2,}', '', cleaned).strip()
-    if not cleaned:
-        cleaned = "DEFAULT_MACHINE"
-    if cleaned.upper() in DOS_RESERVED_DEVICE_NAMES:
-        cleaned = f"M_{cleaned}"
-    return cleaned
 
 
 # =============================================================================
@@ -6011,10 +5049,13 @@ class Step1ProjectSetupWidget(QWidget):
             current_stage=self.stage_combo.currentText().strip(),
             parent=self,
         )
-        dlg.model_selected.connect(self._on_model_selected_from_dialog)
-        dlg.stage_selected.connect(self._on_stage_selected_from_dialog)
-        dlg.populate_codes_requested.connect(self._on_populate_codes_from_dialog)
-        dlg.exec()
+        try:
+            dlg.model_selected.connect(self._on_model_selected_from_dialog)
+            dlg.stage_selected.connect(self._on_stage_selected_from_dialog)
+            dlg.populate_codes_requested.connect(self._on_populate_codes_from_dialog)
+            dlg.exec()
+        finally:
+            dlg.deleteLater()
         all_models = self.dict_service.get_model_names()
         current = self.model_combo.currentText().strip()
         self.model_combo.blockSignals(True)
@@ -6415,6 +5456,16 @@ class Step1ProjectSetupWidget(QWidget):
         if old_base is None or str(new_base) != str(old_base):
             self.state.base_dir = new_base
             self.state.current_model_dir = None
+            new_base_str = str(new_base).rstrip("\\/").lower()
+            for m in self.state.machines:
+                if m.folder_path is not None:
+                    fp_str = str(m.folder_path).rstrip("\\/").lower()
+                    if not (fp_str == new_base_str or fp_str.startswith(new_base_str + "\\") or fp_str.startswith(new_base_str + "/")):
+                        m.folder_path = None
+                        m.plm_file = None
+                        m.r3_file = None
+                        m.bom_output_file = None
+                        m.is_filtered = False
             if getattr(self.state, "step1_completed", False):
                 self.state.step1_completed = False
                 self.step_completed.emit(False)
@@ -7119,12 +6170,15 @@ class Step2DataSourcingWidget(QWidget):
         super().__init__(parent)
         self.state = state
         self._sourcing_scan_ctrl = GenerationalScanController(self)
+        self._filter_ctrl = GenerationalScanController(self)
         self._init_ui()
         get_i18n().subscribe(self.retranslate_ui)
 
     def closeEvent(self, event: Any) -> None:
         if hasattr(self, "_sourcing_scan_ctrl"):
             self._sourcing_scan_ctrl.dispose()
+        if hasattr(self, "_filter_ctrl"):
+            self._filter_ctrl.dispose()
         try:
             get_i18n().unsubscribe(self.retranslate_ui)
         except Exception:
@@ -8086,7 +7140,7 @@ class Step2DataSourcingWidget(QWidget):
         )
 
         if summary.inheritance_update_targets:
-            from src.gui.bom_update_dialog import BOMUpdateDialog
+            from src.gui.bom_batch_update_dialog import BOMBatchUpdateDialog
 
             seen_dirs: dict[str, Any] = {}
             for act in summary.inheritance_update_targets:
@@ -8115,69 +7169,118 @@ class Step2DataSourcingWidget(QWidget):
             msg_box.addButton(t("plm_download.btn_later"), QMessageBox.ButtonRole.RejectRole)
             msg_box.exec()
             if msg_box.clickedButton() == btn_open:
-                for act in unique_acts:
-                    upd_dlg = BOMUpdateDialog(
-                        parent=self,
-                        initial_dir=act.target_dir,
-                        initial_bom_file=act.existing_bom_output,
-                    )
+                upd_dlg = BOMBatchUpdateDialog(self, machine_dirs=[a.target_dir for a in unique_acts])
+                try:
                     upd_dlg.exec()
+                finally:
+                    upd_dlg.deleteLater()
 
     def execute_bom_filtering(self) -> None:
-        """Run DateFilter and ModelPruner on active PLM files with backup to backupTC14full/."""
+        """Filter every active PLM file with the rules of its own machine model, off the UI thread."""
+        if self._filter_ctrl.is_busy:
+            return
         self._auto_route_model_files_to_machine_dirs()
-        active_machines = [m for m in self.state.machines if not m.is_excluded]
         backup_dir = self.state.base_dir / "backupTC14full"
-        backup_dir.mkdir(parents=True, exist_ok=True)
+        jobs = [
+            (m, Path(m.plm_file), self._filter_model_for_machine(m))
+            for m in self.state.machines
+            if not m.is_excluded and m.plm_file and m.plm_file.exists()
+        ]
 
-        date_filter = DateFilter()
-        model_pruner = ModelPruner()
+        from src.gui.rule_set_confirm_dialog import confirm_rule_sets
 
-        filtered_count = 0
-        for m in active_machines:
-            if m.plm_file and m.plm_file.exists():
-                # 1. Backup raw file
-                ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-                backup_file = backup_dir / f"PLM_{m.machine_code}_{ts}{m.plm_file.suffix}"
-                shutil.copyfile(str(m.plm_file), str(backup_file))
+        if not confirm_rule_sets(self, [model for _m, _p, model in jobs]):
+            return
 
-                # 2. Execute date & model filtering if tree is loadable
-                try:
-                    from src.core.tree_parser import BOMTreeParser
-                    parser = BOMTreeParser()
-                    tree = parser.parse_file(m.plm_file)
-                    filtered_tree = date_filter.filter_tree(tree)
-                    pruned_tree = model_pruner.prune_tree(filtered_tree, model_name=self.state.model_name)
-                    # Also prune rows directly in Excel workbook
-                    try:
-                        model_pruner.prune_excel_file(
-                            input_path=m.plm_file,
-                            output_path=m.plm_file,
-                            model_name=self.state.model_name,
-                        )
-                    except Exception as p_ex:
-                        logger.warning("Could not prune rows directly in %s: %s", m.plm_file, p_ex)
-                    m.is_filtered = True
-                    filtered_count += 1
-                except Exception as ex:
-                    logger.warning("BOM filter notice for %s: %s (marked filtered)", m.machine_code, ex)
-                    m.is_filtered = True
-                    filtered_count += 1
-                if m.folder_path and m.folder_path.exists():
-                    save_machine_project_state(m.folder_path, {"is_filtered": True})
+        def _run() -> list[tuple[Any, str]]:
+            backup_dir.mkdir(parents=True, exist_ok=True)
+            pruner = ModelPruner()
+            results: list[tuple[Any, str]] = []
+            for machine, plm_file, model in jobs:
+                results.append((machine, self._filter_one_plm(pruner, plm_file, model, backup_dir)))
+            return results
 
-        self.refresh_sourcing_table()
-        QMessageBox.information(
-            self,
-            t("leader.step2.msg_filter_done_title"),
-            t("leader.step2.msg_filter_done_body", count=filtered_count, model=self.state.model_name),
-        )
+        def _apply(results: list[tuple[Any, str]]) -> None:
+            self.btn_filter_bom.setEnabled(True)
+            self.btn_filter_bom.setText(t("leader.step2.btn_filter_bom"))
+            failures: list[str] = []
+            for machine, error in results:
+                machine.is_filtered = not error
+                if error:
+                    failures.append(f"• {machine.machine_code}: {error}")
+                if machine.folder_path and machine.folder_path.exists():
+                    save_machine_project_state(machine.folder_path, {"is_filtered": machine.is_filtered})
+            self.refresh_sourcing_table()
+            body = t(
+                "leader.step2.msg_filter_done_body",
+                count=len(results) - len(failures),
+                model=", ".join(dict.fromkeys(model for _m, _p, model in jobs)) or self.state.model_name,
+            )
+            if failures:
+                QMessageBox.warning(
+                    self,
+                    t("leader.step2.msg_filter_done_title"),
+                    body + "\n\n" + t("leader.step2.msg_filter_failed", count=len(failures)) + "\n" + "\n".join(failures),
+                )
+            else:
+                QMessageBox.information(self, t("leader.step2.msg_filter_done_title"), body)
+
+        def _failed(message: str) -> None:
+            self.btn_filter_bom.setEnabled(True)
+            self.btn_filter_bom.setText(t("leader.step2.btn_filter_bom"))
+            QMessageBox.critical(self, t("leader.step2.msg_filter_done_title"), sanitize_error_for_user(message))
+
+        if not should_run_async():
+            _apply(_run())
+            return
+        self.btn_filter_bom.setEnabled(False)
+        self.btn_filter_bom.setText(t("leader.step2.filter_running", count=len(jobs)))
+        self._filter_ctrl.submit(_run, on_result=_apply, on_error=_failed)
+
+    def _filter_model_for_machine(self, machine: Any) -> str:
+        """Return the machine's own model; the project model is only a fallback (projects can mix models)."""
+        own = (getattr(machine, "model_name", "") or "").strip()
+        if own and not own.startswith("("):
+            return own
+        info = get_machine_dict_service().extract_and_lookup_material(machine.machine_code)
+        return info.machine_name if info and info.machine_name else self.state.model_name
+
+    @staticmethod
+    def _filter_one_plm(pruner: ModelPruner, plm_file: Path, model: str, backup_dir: Path) -> str:
+        """Back up and filter one PLM file. Returns an error text, or '' when rules were really applied."""
+        stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        backup = backup_dir / f"{plm_file.stem}_{stamp}{plm_file.suffix}"
+        try:
+            shutil.copyfile(plm_file, backup)
+        except OSError as exc:
+            logger.error("Cannot back up %s: %s", plm_file, exc)
+            return sanitize_error_for_user(exc)
+        try:
+            result = pruner.prune_file(plm_file, plm_file, model_name=model, create_backup=False)
+            from src.gui.plm_download_dialog import unfiltered_reason
+
+            error = "" if result["rules_count"] else unfiltered_reason(model)
+        except Exception as exc:
+            logger.error("BOM filter failed for %s: %s", plm_file, exc, exc_info=True)
+            error = sanitize_error_for_user(exc)
+        if error:
+            # Step 2 treats a file in backupTC14full as proof of filtering, so put the original back
+            # and drop the copy. If the restore fails, the copy stays as the only good version.
+            try:
+                shutil.copyfile(backup, plm_file)
+                backup.unlink()
+            except OSError as exc:
+                logger.error("Cannot restore %s from %s: %s", plm_file, backup, exc)
+        return error
 
     def open_bom_filter_dialog(self) -> None:
         """Open the BOM filter configuration dialog with the current model selected."""
         from src.gui.bom_filter_dialog import BOMFilterConfigDialog
         dlg = BOMFilterConfigDialog(initial_model=self.state.model_name, parent=self)
-        dlg.exec()
+        try:
+            dlg.exec()
+        finally:
+            dlg.deleteLater()
 
     def open_visual_bom_builder_dialog(self) -> None:
         """Open visual tree simulation dialog, auto-selecting PLM file of first active machine if present."""
@@ -8192,7 +7295,10 @@ class Step2DataSourcingWidget(QWidget):
             initial_file=initial_file,
             parent=self,
         )
-        dlg.exec()
+        try:
+            dlg.exec()
+        finally:
+            dlg.deleteLater()
         self.refresh_sourcing_table()
 
     def open_standalone_bom_filter_dialog(self) -> None:
@@ -8208,7 +7314,10 @@ class Step2DataSourcingWidget(QWidget):
             initial_path=initial_file or (self.state.base_dir / self.state.model_name if self.state.model_name else None),
             parent=self,
         )
-        dlg.exec()
+        try:
+            dlg.exec()
+        finally:
+            dlg.deleteLater()
         self.refresh_sourcing_table()
 
 
@@ -8216,327 +7325,6 @@ class Step2DataSourcingWidget(QWidget):
 # =============================================================================
 # Step 3 Widget: Theo Dõi & Tổng Hợp (Live Scan & Fail-Closed Gate)
 # =============================================================================
-
-class MachineBatchPickerDialog(QDialog):
-    """Fast searchable multi-machine picker supporting clipboard paste & status quick-filters."""
-
-    def __init__(
-        self,
-        rows: list[dict[str, Any]],
-        *,
-        preselected_codes: set[str] | None = None,
-        title: str | None = None,
-        confirm_label: str | None = None,
-        show_cttt_ok_filter: bool = False,
-        parent: QWidget | None = None,
-    ) -> None:
-        super().__init__(parent)
-        self._rows = list(rows)
-        self._preselected = {c.strip().upper() for c in (preselected_codes or set()) if c}
-        self._show_cttt_ok_filter = bool(show_cttt_ok_filter)
-        self._selected_result: list[str] = []
-
-        self.setWindowTitle(title or t("leader.picker_dlg.title"))
-        self._init_ui(confirm_label=confirm_label)
-        self._apply_theme()
-        get_theme_manager().theme_changed.connect(self._apply_theme)
-        apply_smart_dialog_geometry(
-            self,
-            ideal_w=860,
-            ideal_h=540,
-            min_w=640,
-            min_h=400,
-            max_w_ratio=0.92,
-            max_h_ratio=0.86,
-            margin_bottom=20,
-        )
-        self._populate_rows()
-
-    def _apply_theme(self, effective_theme: str | None = None) -> None:
-        is_dark = (
-            effective_theme == "dark"
-            if effective_theme is not None
-            else get_theme_manager().is_dark()
-        )
-        hint_color = "#CBD5E1" if is_dark else "#475569"
-        if hasattr(self, "lbl_hint"):
-            self.lbl_hint.setStyleSheet(f"font-size: 11px; color: {hint_color};")
-
-    def _disconnect_theme(self) -> None:
-        try:
-            get_theme_manager().theme_changed.disconnect(self._apply_theme)
-        except (TypeError, RuntimeError):
-            pass
-
-    def done(self, result: int) -> None:
-        self._disconnect_theme()
-        super().done(result)
-
-    def closeEvent(self, event: Any) -> None:
-        self._disconnect_theme()
-        super().closeEvent(event)
-
-    def _init_ui(self, *, confirm_label: str | None = None) -> None:
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(10, 10, 10, 10)
-        lay.setSpacing(8)
-
-        self.lbl_hint = QLabel(t("leader.picker_dlg.desc"))
-        self.lbl_hint.setWordWrap(True)
-        lay.addWidget(self.lbl_hint)
-
-        # Row 1: Search + Quick selection buttons
-        r1 = QHBoxLayout()
-        r1.setSpacing(6)
-        self.edit_search = QLineEdit()
-        self.edit_search.setClearButtonEnabled(True)
-        self.edit_search.setPlaceholderText(t("leader.picker_dlg.ph_search"))
-        self.edit_search.textChanged.connect(self._apply_search_filter)
-        r1.addWidget(self.edit_search, stretch=1)
-
-        self.btn_pick_all = QPushButton(t("leader.step4.btn_select_all"))
-        self.btn_pick_all.clicked.connect(lambda: self._bulk_set_checked(lambda _row: True))
-        r1.addWidget(self.btn_pick_all)
-
-        self.btn_pick_none = QPushButton(t("leader.step4.btn_deselect_all"))
-        self.btn_pick_none.clicked.connect(lambda: self._bulk_set_checked(lambda _row: False, visible_only=False))
-        r1.addWidget(self.btn_pick_none)
-
-        self.btn_pick_missing_bom = QPushButton(t("leader.step4.btn_select_missing"))
-        self.btn_pick_missing_bom.clicked.connect(
-            lambda: self._bulk_set_checked(lambda row: not bool(row.get("has_bom")))
-        )
-        r1.addWidget(self.btn_pick_missing_bom)
-
-        self.btn_pick_ready_src = QPushButton(t("leader.picker_dlg.btn_ready_sources"))
-        self.btn_pick_ready_src.clicked.connect(
-            lambda: self._bulk_set_checked(lambda row: bool(row.get("has_plm")) and bool(row.get("has_r3")))
-        )
-        r1.addWidget(self.btn_pick_ready_src)
-
-        if self._show_cttt_ok_filter:
-            self.btn_pick_cttt_ok = QPushButton(t("leader.picker_dlg.btn_cttt_ok"))
-            self.btn_pick_cttt_ok.clicked.connect(
-                lambda: self._bulk_set_checked(lambda row: bool(row.get("cttt_ready")))
-            )
-            r1.addWidget(self.btn_pick_cttt_ok)
-        lay.addLayout(r1)
-
-        # Row 2: Quick paste machine codes from Excel / Clipboard
-        r2 = QHBoxLayout()
-        r2.setSpacing(6)
-        self.edit_paste_codes = QLineEdit()
-        self.edit_paste_codes.setClearButtonEnabled(True)
-        self.edit_paste_codes.setPlaceholderText(t("leader.picker_dlg.ph_paste_codes"))
-        r2.addWidget(self.edit_paste_codes, stretch=1)
-
-        self.btn_apply_paste = QPushButton(t("leader.picker_dlg.btn_apply_paste"))
-        self.btn_apply_paste.setStyleSheet(
-            "background-color: #0284C7; color: white; font-weight: bold; padding: 4px 10px; border-radius: 4px;"
-        )
-        self.btn_apply_paste.clicked.connect(self._apply_pasted_codes)
-        r2.addWidget(self.btn_apply_paste)
-        lay.addLayout(r2)
-
-        self.lbl_paste_feedback = QLabel("")
-        self.lbl_paste_feedback.setStyleSheet("font-size: 11px; color: #0F766E;")
-        self.lbl_paste_feedback.setVisible(False)
-        lay.addWidget(self.lbl_paste_feedback)
-
-        # Table of machines
-        self.table = QTableWidget(0, 7)
-        self.table.setHorizontalHeaderLabels([
-            t("leader.picker_dlg.col_select"),
-            t("leader.picker_dlg.col_code"),
-            t("leader.picker_dlg.col_model"),
-            t("leader.picker_dlg.col_plm"),
-            t("leader.picker_dlg.col_r3"),
-            t("leader.picker_dlg.col_cttt"),
-            t("leader.picker_dlg.col_bom"),
-        ])
-        self.table.verticalHeader().setDefaultSectionSize(30)
-        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.table.setAlternatingRowColors(True)
-        setup_interactive_table(
-            self.table,
-            default_widths={0: 62, 1: 125, 2: 105, 3: 75, 4: 75, 5: 120, 6: 165},
-            min_widths={0: 54, 1: 100, 2: 80, 3: 60, 4: 60, 5: 90, 6: 120},
-            stretch_cols=[6],
-        )
-        lay.addWidget(self.table, stretch=1)
-
-        # Bottom summary + OK / Cancel
-        bottom = QHBoxLayout()
-        self.lbl_count = QLabel(t("leader.step4.lbl_selected_count", selected=0, total=len(self._rows)))
-        self.lbl_count.setStyleSheet("font-weight: bold;")
-        bottom.addWidget(self.lbl_count)
-        bottom.addStretch()
-
-        self.btn_cancel = QPushButton(t("common.cancel"))
-        self.btn_cancel.clicked.connect(self.reject)
-        bottom.addWidget(self.btn_cancel)
-
-        self.btn_confirm = QPushButton(confirm_label or t("leader.picker_dlg.btn_confirm"))
-        self.btn_confirm.setStyleSheet(
-            "background-color: #10B981; color: white; font-weight: bold; padding: 6px 16px; border-radius: 4px;"
-        )
-        self.btn_confirm.clicked.connect(self._on_confirm_clicked)
-        bottom.addWidget(self.btn_confirm)
-        lay.addLayout(bottom)
-
-    def _populate_rows(self) -> None:
-        self.table.setSortingEnabled(False)
-        self.table.setRowCount(0)
-        for row_data in self._rows:
-            code = str(row_data.get("code") or "").strip().upper()
-            if not code:
-                continue
-            r = self.table.rowCount()
-            self.table.insertRow(r)
-
-            chk = QCheckBox()
-            chk.setChecked(code in self._preselected)
-            chk.toggled.connect(self._update_selected_counter)
-            chk_host = QWidget()
-            chk_lay = QHBoxLayout(chk_host)
-            chk_lay.setContentsMargins(0, 0, 0, 0)
-            chk_lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            chk_lay.addWidget(chk)
-            self.table.setCellWidget(r, 0, chk_host)
-            it_chk = QTableWidgetItem("")
-            it_chk.setData(Qt.ItemDataRole.UserRole, code)
-            self.table.setItem(r, 0, it_chk)
-
-            it_code = QTableWidgetItem(code)
-            it_code.setData(Qt.ItemDataRole.UserRole, row_data)
-            it_code.setFont(QFont("Calibri", 10, QFont.Weight.Bold))
-            self.table.setItem(r, 1, it_code)
-
-            it_mod = QTableWidgetItem(str(row_data.get("model") or ""))
-            it_mod.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            self.table.setItem(r, 2, it_mod)
-
-            has_plm = bool(row_data.get("has_plm"))
-            it_plm = QTableWidgetItem("✓" if has_plm else "✗")
-            it_plm.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            it_plm.setForeground(QColor("#059669" if has_plm else "#DC2626"))
-            self.table.setItem(r, 3, it_plm)
-
-            has_r3 = bool(row_data.get("has_r3"))
-            it_r3 = QTableWidgetItem("✓" if has_r3 else "✗")
-            it_r3.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            it_r3.setForeground(QColor("#059669" if has_r3 else "#DC2626"))
-            self.table.setItem(r, 4, it_r3)
-
-            cttt_txt = str(row_data.get("cttt_text") or "-")
-            it_cttt = QTableWidgetItem(cttt_txt)
-            it_cttt.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            self.table.setItem(r, 5, it_cttt)
-
-            bom_txt = str(
-                row_data.get("bom_text")
-                or (
-                    t("leader.picker_dlg.bom_exists")
-                    if row_data.get("has_bom")
-                    else t("leader.picker_dlg.bom_missing")
-                )
-            )
-            it_bom = QTableWidgetItem(bom_txt)
-            it_bom.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            it_bom.setForeground(QColor("#059669" if row_data.get("has_bom") else "#D97706"))
-            self.table.setItem(r, 6, it_bom)
-
-        # Preserve initial priority order without Qt silently sorting Column 0
-        self.table.horizontalHeader().setSortIndicator(-1, Qt.SortOrder.AscendingOrder)
-        self.table.setSortingEnabled(True)
-        self._update_selected_counter()
-
-    def _row_checkbox(self, r: int) -> QCheckBox | None:
-        w = self.table.cellWidget(r, 0)
-        return w.findChild(QCheckBox) if w is not None else None
-
-    def _apply_search_filter(self, text: str = "") -> None:
-        q = (text or "").strip().lower()
-        for r in range(self.table.rowCount()):
-            it_c = self.table.item(r, 1)
-            it_m = self.table.item(r, 2)
-            c_txt = it_c.text().lower() if it_c else ""
-            m_txt = it_m.text().lower() if it_m else ""
-            self.table.setRowHidden(r, bool(q and q not in c_txt and q not in m_txt))
-
-    def _bulk_set_checked(self, predicate: Callable[[dict[str, Any]], bool], *, visible_only: bool = True) -> None:
-        for r in range(self.table.rowCount()):
-            if visible_only and self.table.isRowHidden(r):
-                continue
-            it_c = self.table.item(r, 1)
-            row_data = it_c.data(Qt.ItemDataRole.UserRole) if it_c else {}
-            chk = self._row_checkbox(r)
-            if chk is not None:
-                chk.blockSignals(True)
-                chk.setChecked(bool(predicate(row_data if isinstance(row_data, dict) else {})))
-                chk.blockSignals(False)
-        self._update_selected_counter()
-
-    def _apply_pasted_codes(self) -> None:
-        raw = self.edit_paste_codes.text() or ""
-        tokens_list = [tok.strip().upper() for tok in re.split(r"[\s,;|\t]+", raw) if tok.strip()]
-        if not tokens_list:
-            return
-        wanted = set(tokens_list)
-        matched: set[str] = set()
-        for r in range(self.table.rowCount()):
-            it_c = self.table.item(r, 1)
-            code = it_c.text().strip().upper() if it_c else ""
-            chk = self._row_checkbox(r)
-            is_hit = code in wanted
-            if is_hit:
-                matched.add(code)
-            if chk is not None:
-                chk.blockSignals(True)
-                chk.setChecked(is_hit)
-                chk.blockSignals(False)
-        missing = sorted(wanted - matched)
-        if missing:
-            self.lbl_paste_feedback.setText(
-                t(
-                    "leader.picker_dlg.paste_partial",
-                    matched=len(matched),
-                    missing=", ".join(missing[:8]) + (f" (+{len(missing) - 8})" if len(missing) > 8 else ""),
-                )
-            )
-            self.lbl_paste_feedback.setStyleSheet("font-size: 11px; color: #D97706;")
-        else:
-            self.lbl_paste_feedback.setText(t("leader.picker_dlg.paste_ok", matched=len(matched)))
-            self.lbl_paste_feedback.setStyleSheet("font-size: 11px; color: #059669;")
-        self.lbl_paste_feedback.setVisible(True)
-        self._update_selected_counter()
-
-    def _update_selected_counter(self) -> None:
-        sel = self.get_checked_codes()
-        total = self.table.rowCount()
-        self.lbl_count.setText(t("leader.step4.lbl_selected_count", selected=len(sel), total=total))
-
-    def get_checked_codes(self) -> list[str]:
-        out: list[str] = []
-        for r in range(self.table.rowCount()):
-            chk = self._row_checkbox(r)
-            if chk is not None and chk.isChecked():
-                it_c = self.table.item(r, 1)
-                if it_c and it_c.text().strip():
-                    out.append(it_c.text().strip().upper())
-        return out
-
-    def _on_confirm_clicked(self) -> None:
-        chosen = self.get_checked_codes()
-        if not chosen:
-            QMessageBox.warning(self, t("common.warning"), t("leader.picker_dlg.msg_none_selected"))
-            return
-        self._selected_result = chosen
-        self.accept()
-
-    def selected_codes(self) -> list[str]:
-        return list(self._selected_result)
 
 
 class Step3TrackingConsolidationWidget(QWidget):
@@ -9705,7 +8493,9 @@ class Step3TrackingConsolidationWidget(QWidget):
         sub_unit: str = "HONTAI",
         machine_code: str = "",
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
-        """Thread-safe pure extractor returning (cttt_rows, msi_rows, label_rows) via unified cache."""
+        """Thread-safe pure extractor returning (cttt_rows, msi_rows, label_rows) via unified parser & cache."""
+        from src.core.member_workbook_parser import parse_cttt_rows_from_grid
+
         cttt_out: list[dict[str, Any]] = []
         msi_out: list[dict[str, Any]] = []
         lbl_out: list[dict[str, Any]] = []
@@ -9716,36 +8506,12 @@ class Step3TrackingConsolidationWidget(QWidget):
             _, _, _, _, cttt_rows, msi_rows, lbl_rows = _inspect_member_workbook_cached(
                 file_path, is_legacy_unit=False
             )
-            for row in cttt_rows:
-                p_code = str(_at(row, 3) or "").strip().upper()
-                if p_code and p_code not in ("NONE", "MÃ LINH KIỆN", "PART NUMBER", "PARTS NO"):
-                    raw_sub = str(_at(row, 1) or "").strip()
-                    sub_val = raw_sub if raw_sub and raw_sub.upper() != "NONE" else sub_unit
-                    part_name = str(_at(row, 4) or "").strip()
-                    raw_qty = _at(row, 5)
-                    qty_val = 1.0
-                    try:
-                        if raw_qty is not None and str(raw_qty).strip() != "":
-                            qty_val = float(raw_qty)
-                    except (ValueError, TypeError):
-                        if not part_name:
-                            part_name = str(raw_qty or "").strip()
-                        try:
-                            alt_qty = _at(row, 7)
-                            if alt_qty is not None and str(alt_qty).strip() != "":
-                                qty_val = float(alt_qty)
-                        except (ValueError, TypeError):
-                            qty_val = 1.0
-                    cttt_out.append({
-                        "machine_code": machine_code,
-                        "SUB": sub_val,
-                        "TRANG CTTT": str(_at(row, 2) or "01"),
-                        "MÃ LINH KIỆN": p_code,
-                        "TÊN LINH KIỆN": part_name,
-                        "SỐ LƯỢNG": qty_val,
-                        "PHỤ TRÁCH": engineer_name,
-                        "Giải thích": str(_at(row, 15) or ""),
-                    })
+            cttt_out = parse_cttt_rows_from_grid(
+                cttt_rows,
+                machine_code=machine_code,
+                engineer_name=engineer_name,
+                default_sub=sub_unit,
+            )
             for row in msi_rows:
                 val_a = _at(row, 1)
                 if val_a:
@@ -9789,170 +8555,7 @@ class Step3TrackingConsolidationWidget(QWidget):
 # =============================================================================
 
 
-@dataclass
-class MachineKanbanStatus:
-    """Snapshot of a machine's Master BOM and source data readiness for Step 4 Kanban."""
-
-    machine_code: str
-    model_name: str
-    folder_path: Path
-    bom_file: Path | None = None
-    has_master_bom: bool = False
-    bom_size_kb: int = 0
-    bom_mtime_str: str = ""
-    has_plm: bool = False
-    has_r3: bool = False
-    plm_file: Path | None = None
-    r3_file: Path | None = None
-    member_count: int = 0
-
-
-class BomKanbanCardWidget(QFrame):
-    """Interactive Kanban card representing a single machine BOM in Step 4."""
-
-    checked_changed = pyqtSignal(str, bool)
-    card_clicked = pyqtSignal(str)
-    open_bom_requested = pyqtSignal(str)
-    quick_inspect_requested = pyqtSignal(str)
-    open_folder_requested = pyqtSignal(str)
-    generate_bom_requested = pyqtSignal(str)
-
-    def __init__(
-        self,
-        status: MachineKanbanStatus,
-        is_checked: bool = False,
-        is_active: bool = False,
-        show_model_badge: bool = False,
-        parent: QWidget | None = None,
-    ) -> None:
-        super().__init__(parent)
-        self.status = status
-        self._is_active = is_active
-        self._show_model_badge = show_model_badge
-        self.setCursor(Qt.CursorShape.PointingHandCursor)
-
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(8, 6, 8, 6)
-        lay.setSpacing(3)
-
-        top_row = QHBoxLayout()
-        top_row.setSpacing(6)
-
-        title_txt = (
-            f"{status.machine_code}  [{status.model_name}]"
-            if show_model_badge and status.model_name
-            else status.machine_code
-        )
-        self.chk_select = QCheckBox(title_txt)
-        self.chk_select.setFont(QFont("Calibri", 10, QFont.Weight.Bold))
-        self.chk_select.setChecked(is_checked)
-        self.chk_select.toggled.connect(
-            lambda checked, code=status.machine_code: self.checked_changed.emit(code, checked)
-        )
-        top_row.addWidget(self.chk_select)
-        top_row.addStretch()
-
-        self.btn_card_generate_bom = QPushButton(t("leader.step4.card_btn_generate_bom"))
-        self.btn_card_generate_bom.setStyleSheet(
-            "background-color: #10B981; color: white; font-weight: bold; padding: 2px 7px; font-size: 11px; border-radius: 3px;"
-        )
-        self.btn_card_generate_bom.setToolTip(t("leader.step4.tip_card_generate_bom"))
-        self.btn_card_generate_bom.setVisible(not status.has_master_bom)
-        self.btn_card_generate_bom.clicked.connect(
-            lambda _=False, code=status.machine_code: self.generate_bom_requested.emit(code)
-        )
-        top_row.addWidget(self.btn_card_generate_bom)
-
-        self.btn_card_open_bom = QPushButton(t("leader.step4.card_btn_open_bom"))
-        self.btn_card_open_bom.setStyleSheet("padding: 2px 6px; font-size: 11px;")
-        self.btn_card_open_bom.setVisible(status.has_master_bom)
-        self.btn_card_open_bom.clicked.connect(
-            lambda _=False, code=status.machine_code: self.open_bom_requested.emit(code)
-        )
-        top_row.addWidget(self.btn_card_open_bom)
-
-        self.btn_card_quick_view = QPushButton(t("leader.step4.card_btn_quick_view"))
-        self.btn_card_quick_view.setStyleSheet(
-            "background-color: #0284C7; color: white; font-weight: bold; padding: 2px 6px; font-size: 11px; border-radius: 3px;"
-        )
-        self.btn_card_quick_view.setVisible(status.has_master_bom)
-        self.btn_card_quick_view.clicked.connect(
-            lambda _=False, code=status.machine_code: self.quick_inspect_requested.emit(code)
-        )
-        top_row.addWidget(self.btn_card_quick_view)
-
-        self.btn_card_open_folder = QPushButton(t("leader.step4.card_btn_open_folder"))
-        self.btn_card_open_folder.setStyleSheet("padding: 2px 6px; font-size: 11px;")
-        self.btn_card_open_folder.clicked.connect(
-            lambda _=False, code=status.machine_code: self.open_folder_requested.emit(code)
-        )
-        top_row.addWidget(self.btn_card_open_folder)
-        lay.addLayout(top_row)
-
-        if status.has_master_bom:
-            meta_txt = t(
-                "leader.step4.card_meta_created",
-                size=status.bom_size_kb,
-                mtime=status.bom_mtime_str or "-",
-                pt=status.member_count,
-            )
-        else:
-            meta_txt = t(
-                "leader.step4.card_meta_pending",
-                plm="✓" if status.has_plm else "✗",
-                r3="✓" if status.has_r3 else "✗",
-                pt=status.member_count,
-            )
-        self.lbl_meta = QLabel(meta_txt)
-        self.lbl_meta.setStyleSheet("font-size: 11px; color: #64748B;")
-        lay.addWidget(self.lbl_meta)
-
-        self.set_active_highlight(is_active)
-
-    def retranslate_labels(self) -> None:
-        """Update visible card labels from cached ``self.status`` (ZERO disk/SMB I/O)."""
-        if hasattr(self, "btn_card_generate_bom"):
-            self.btn_card_generate_bom.setText(t("leader.step4.card_btn_generate_bom"))
-            self.btn_card_generate_bom.setToolTip(t("leader.step4.tip_card_generate_bom"))
-        self.btn_card_open_bom.setText(t("leader.step4.card_btn_open_bom"))
-        self.btn_card_quick_view.setText(t("leader.step4.card_btn_quick_view"))
-        self.btn_card_open_folder.setText(t("leader.step4.card_btn_open_folder"))
-        st = self.status
-        if st.has_master_bom:
-            meta_txt = t(
-                "leader.step4.card_meta_created",
-                size=st.bom_size_kb,
-                mtime=st.bom_mtime_str or "-",
-                pt=st.member_count,
-            )
-        else:
-            meta_txt = t(
-                "leader.step4.card_meta_pending",
-                plm="✓" if st.has_plm else "✗",
-                r3="✓" if st.has_r3 else "✗",
-                pt=st.member_count,
-            )
-        self.lbl_meta.setText(meta_txt)
-
-    def set_active_highlight(self, is_active: bool) -> None:
-        self._is_active = is_active
-        is_dark = get_theme_manager().is_dark()
-        if is_active:
-            bg = "#1E3A5F" if is_dark else "#EFF6FF"
-            border = "2px solid #0078D4"
-        else:
-            bg = "#1E293B" if is_dark else "#FFFFFF"
-            border = "1px solid #334155" if is_dark else "1px solid #CBD5E1"
-        self.setStyleSheet(
-            f"BomKanbanCardWidget {{ background-color: {bg}; border: {border}; border-radius: 6px; }}"
-        )
-
-    def mousePressEvent(self, event: Any) -> None:
-        self.card_clicked.emit(self.status.machine_code)
-        super().mousePressEvent(event)
-
-
-_DETACHED_BATCH_WORKERS: set[QThread] = set()
+from src.gui.async_scan import _DETACHED_QTHREADS as _DETACHED_BATCH_WORKERS
 
 
 class BatchMasterBomWorker(QThread):
@@ -10222,6 +8825,8 @@ class Step4ComparisonReportingWidget(QWidget):
         self._batch_worker: BatchMasterBomWorker | None = None
         self._kanban_scan_ctrl = GenerationalScanController(self)
         self._batch_precheck_ctrl = GenerationalScanController(self)
+        self._workbook_ctrl = GenerationalScanController(self)
+        self._workbook_busy = False
         initial_base = getattr(state, "base_dir", None)
         self._initial_app_dir: Path | None = (
             Path(initial_base) if (initial_base and not is_unc_path(initial_base)) else None
@@ -10248,31 +8853,29 @@ class Step4ComparisonReportingWidget(QWidget):
         if worker is None:
             return
         self._batch_worker = None
-        for sig, slot in (
-            (worker.progress, self._on_batch_progress),
-            (worker.machine_done, self._on_batch_machine_done),
-            (worker.machine_bom_meta, self._on_batch_machine_bom_meta),
-            (worker.pickup_locked, self._on_batch_pickup_locked),
-            (worker.batch_finished, self._on_batch_worker_finished),
-        ):
-            try:
-                sig.disconnect(slot)
-            except (TypeError, RuntimeError):
-                pass
-        if worker.isRunning():
-            try:
-                worker.request_cancel()
-            except Exception:
-                pass
-            worker.wait(wait_ms)
-            if worker.isRunning():
-                _DETACHED_BATCH_WORKERS.add(worker)
+        setattr(worker, "_detached_by_shutdown", True)
+        from src.gui.async_scan import detach_running_qthread
+
+        detach_running_qthread(
+            worker,
+            cancel_fn=worker.request_cancel,
+            wait_ms=wait_ms,
+            signals=(
+                worker.progress,
+                worker.machine_done,
+                worker.machine_bom_meta,
+                worker.pickup_locked,
+                worker.batch_finished,
+            ),
+        )
 
     def closeEvent(self, event: Any) -> None:
         if hasattr(self, "_kanban_scan_ctrl"):
             self._kanban_scan_ctrl.dispose()
         if hasattr(self, "_batch_precheck_ctrl"):
             self._batch_precheck_ctrl.dispose()
+        if hasattr(self, "_workbook_ctrl"):
+            self._workbook_ctrl.dispose()
         self.shutdown_worker()
         try:
             get_i18n().unsubscribe(self.retranslate_ui)
@@ -11812,37 +10415,16 @@ class Step4ComparisonReportingWidget(QWidget):
         fallback_cttt: list[dict[str, Any]],
         fallback_msi: list[dict[str, Any]],
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-        """Thread-safe CTTT/MSI extractor reusing unified workbook cache (ZERO UI/state access)."""
+        """Thread-safe CTTT/MSI extractor merging phutrach/ + root by stem via unified parser."""
+        from src.core.member_workbook_parser import (
+            discover_member_workbooks,
+            parse_cttt_rows_from_grid,
+        )
+
         cttt_rows: list[dict[str, Any]] = []
         msi_rows: list[dict[str, Any]] = []
 
-        def _list_member_excels(folder: Path) -> list[Path]:
-            out: list[Path] = []
-            if not safe_is_dir(folder):
-                return out
-            try:
-                with os.scandir(folder) as it:
-                    for entry in it:
-                        name = entry.name
-                        if name.startswith(("~$", ".~")):
-                            continue
-                        try:
-                            if not entry.is_file(follow_symlinks=False):
-                                continue
-                        except OSError:
-                            continue
-                        if not Path(name).suffix.lower().startswith(".xls"):
-                            continue
-                        if any(k in name for k in ("tonghop", "BOM", "R3", "PLM")):
-                            continue
-                        out.append(Path(entry.path))
-            except OSError:
-                pass
-            return sorted(out, key=lambda p: p.name.lower())
-
-        member_files = _list_member_excels(m_dir)
-        if not member_files:
-            member_files = _list_member_excels(m_dir / "phutrach")
+        member_files = discover_member_workbooks(m_dir)
 
         def _at(row: tuple[Any, ...], col: int) -> Any:
             return row[col - 1] if len(row) >= col else None
@@ -11854,36 +10436,14 @@ class Step4ComparisonReportingWidget(QWidget):
                 _, _, _, _, raw_cttt, raw_msi, _ = _inspect_member_workbook_cached(
                     f_path, is_legacy_unit=False
                 )
-                for row in raw_cttt:
-                    p_code = str(_at(row, 3) or "").strip().upper()
-                    if p_code and p_code not in ("NONE", "MÃ LINH KIỆN", "PART NUMBER", "PARTS NO"):
-                        raw_sub = str(_at(row, 1) or "").strip()
-                        sub_val = raw_sub if raw_sub and raw_sub.upper() != "NONE" else sub_unit
-                        part_name = str(_at(row, 4) or "").strip()
-                        raw_qty = _at(row, 5)
-                        qty_val = 1.0
-                        try:
-                            if raw_qty is not None and str(raw_qty).strip() != "":
-                                qty_val = float(raw_qty)
-                        except (ValueError, TypeError):
-                            if not part_name:
-                                part_name = str(raw_qty or "").strip()
-                            try:
-                                alt_qty = _at(row, 7)
-                                if alt_qty is not None and str(alt_qty).strip() != "":
-                                    qty_val = float(alt_qty)
-                            except (ValueError, TypeError):
-                                qty_val = 1.0
-                        cttt_rows.append({
-                            "machine_code": m_code,
-                            "SUB": sub_val,
-                            "TRANG CTTT": str(_at(row, 2) or "01"),
-                            "MÃ LINH KIỆN": p_code,
-                            "TÊN LINH KIỆN": part_name,
-                            "SỐ LƯỢNG": qty_val,
-                            "PHỤ TRÁCH": eng_name,
-                            "Giải thích": str(_at(row, 15) or ""),
-                        })
+                cttt_rows.extend(
+                    parse_cttt_rows_from_grid(
+                        raw_cttt,
+                        machine_code=m_code,
+                        engineer_name=eng_name,
+                        default_sub=sub_unit,
+                    )
+                )
                 for row in raw_msi:
                     val_a = _at(row, 1)
                     if val_a and str(val_a).strip().upper() not in ("NONE", "MODEL"):
@@ -12046,7 +10606,9 @@ class Step4ComparisonReportingWidget(QWidget):
         run_async: bool,
         prechecked_statuses: dict[str, MachineKanbanStatus] | None = None,
     ) -> dict[str, Any] | None:
-        if self._batch_worker is not None and self._batch_worker.isRunning():
+        from src.gui.async_scan import is_qthread_running
+
+        if is_qthread_running(self._batch_worker):
             return None
 
         existing_codes: list[str] = []
@@ -12222,11 +10784,15 @@ class Step4ComparisonReportingWidget(QWidget):
             return final_summary
 
         self._batch_worker = worker
-        _DETACHED_BATCH_WORKERS.add(worker)
 
         def _cleanup_finished_worker(w: QThread = worker) -> None:
-            _DETACHED_BATCH_WORKERS.discard(w)
-            w.deleteLater()
+            if self._batch_worker is w:
+                self._batch_worker = None
+            if not getattr(w, "_detached_by_shutdown", False):
+                try:
+                    w.deleteLater()
+                except RuntimeError:
+                    pass
 
         worker.finished.connect(_cleanup_finished_worker)
 
@@ -12371,7 +10937,6 @@ class Step4ComparisonReportingWidget(QWidget):
             self.btn_cancel_batch.setVisible(False)
             self.btn_cancel_batch.setEnabled(True)
         self.batch_progress_bar.setVisible(False)
-        self._batch_worker = None
         self._finalize_batch_summary(summary)
 
     def _finalize_batch_summary(self, summary: dict[str, Any]) -> None:
@@ -12586,10 +11151,14 @@ class Step4ComparisonReportingWidget(QWidget):
             default_browse_dir=self.state.base_dir,
             parent=self,
         )
-        if dlg.exec() == QDialog.DialogCode.Accepted and dlg.undo_result is not None:
-            self._finalize_undo_result(dlg.undo_result)
-            return dlg.undo_result
-        return None
+        try:
+            if dlg.exec() == QDialog.DialogCode.Accepted and dlg.undo_result is not None:
+                res_obj = dlg.undo_result
+                self._finalize_undo_result(res_obj)
+                return res_obj
+            return None
+        finally:
+            dlg.deleteLater()
 
     def _on_undo_external_folder_clicked(
         self, chosen_dir: Path | None = None
@@ -12623,10 +11192,14 @@ class Step4ComparisonReportingWidget(QWidget):
             default_browse_dir=chosen_dir,
             parent=self,
         )
-        if dlg.exec() == QDialog.DialogCode.Accepted and dlg.undo_result is not None:
-            self._finalize_undo_result(dlg.undo_result)
-            return dlg.undo_result
-        return None
+        try:
+            if dlg.exec() == QDialog.DialogCode.Accepted and dlg.undo_result is not None:
+                res_obj = dlg.undo_result
+                self._finalize_undo_result(res_obj)
+                return res_obj
+            return None
+        finally:
+            dlg.deleteLater()
 
     def _finalize_undo_result(self, res: UndoBatchResult) -> None:
         """Synchronize session paths, Kanban status, and display Undo completion summary."""
@@ -12687,75 +11260,60 @@ class Step4ComparisonReportingWidget(QWidget):
 
     def _on_update_plm_clicked(self) -> None:
         """Update PLM sheet in BOM comparison workbook with annotation inheritance."""
-        m_code, m_target, model, m_dir, bom_file = self._get_active_machine_context()
-        del model
-        if not bom_file.exists():
-            reply = QMessageBox.question(
-                self,
-                t("leader.step4.msg_no_bom_title"),
-                t("leader.step4.msg_no_bom_confirm_body", name=bom_file.name),
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            )
-            if reply == QMessageBox.StandardButton.Yes:
-                res = self.generate_master_bom_file()
-                if not res:
-                    return
-                bom_file = res
-            else:
-                return
-
-        plm_preferred = m_target.plm_file if m_target else None
-        plm_file = self._find_or_browse_file(
-            "*PLM*.*", m_dir, t("leader.step4.dlg_choose_plm_title", code=m_code), plm_preferred
-        )
-        if not plm_file or not plm_file.exists():
-            QMessageBox.warning(
-                self,
-                t("leader.step4.msg_plm_not_found_title"),
-                t("leader.step4.msg_plm_not_found_body", path=m_dir),
-            )
-            return
-
-        try:
-            from src.core.inheritance_engine import InheritanceEngine
-            engine = InheritanceEngine()
-            summary = engine.update_workbook_with_inheritance(
-                workbook_path=bom_file,
-                new_plm_data=plm_file,
-                source_raw_file=plm_file,
-            )
-            self.refresh_kanban_board()
-            self.lbl_bom_status.setText(
-                t(
-                    "leader.step4.lbl_bom_status_plm_updated",
-                    inherited=summary.inherited_count,
-                    sheet=summary.archived_sheet_name,
-                )
-            )
-            self.lbl_bom_status.setStyleSheet("color: #2563EB; font-weight: bold;")
-            QMessageBox.information(
-                self,
-                t("leader.step4.msg_plm_updated_title"),
-                t(
-                    "leader.step4.msg_plm_updated_body",
-                    name=bom_file.name,
-                    total=summary.total_new_parts,
-                    inherited=summary.inherited_count,
-                    sheet=summary.archived_sheet_name,
-                ),
-            )
-        except Exception as exc:
-            logger.error("Error updating PLM in workbook: %s", exc)
-            QMessageBox.critical(
-                self,
-                t("leader.step4.msg_plm_update_err_title"),
-                t("leader.step4.msg_plm_update_err_body", error=sanitize_error_for_user(exc)),
-            )
+        self._update_bom_source("plm")
 
     def _on_update_r3_clicked(self) -> None:
         """Update R3 sheet in BOM comparison workbook and refresh Pivot Table."""
-        m_code, m_target, model, m_dir, bom_file = self._get_active_machine_context()
-        del model
+        self._update_bom_source("r3")
+
+    def _on_update_both_clicked(self) -> None:
+        """Update PLM, then R3, into the BOM comparison workbook."""
+        self._update_bom_source("plm", then=lambda: self._update_bom_source("r3"))
+
+    def _set_workbook_busy(self, busy: bool) -> None:
+        """Lock the workbook actions while a background task writes the BOM file."""
+        self._workbook_busy = busy
+        for name in ("btn_update_plm", "btn_update_r3", "btn_update_both", "btn_filter_discrepancies"):
+            btn = getattr(self, name, None)
+            if btn is not None:
+                btn.setEnabled(not busy)
+        if busy:
+            self.lbl_bom_status.setText(t("leader.step4.workbook_busy"))
+            self.lbl_bom_status.setStyleSheet("color: #2563EB; font-weight: bold;")
+
+    def _run_workbook_task(
+        self,
+        task: Callable[[], Any],
+        on_result: Callable[[Any], None],
+        on_error: Callable[[Any], None],
+    ) -> None:
+        """Run a slow Excel task off the UI thread (inline under pytest)."""
+        if not should_run_async():
+            try:
+                result = task()
+            except Exception as exc:
+                on_error(exc)
+                return
+            on_result(result)
+            return
+
+        def _finish(callback: Callable[[Any], None], value: Any) -> None:
+            self._set_workbook_busy(False)
+            callback(value)
+
+        self._set_workbook_busy(True)
+        self._workbook_ctrl.submit(
+            task,
+            on_result=lambda value: _finish(on_result, value),
+            on_error=lambda message: _finish(on_error, message),
+        )
+
+    def _update_bom_source(self, kind: str, then: Callable[[], None] | None = None) -> None:
+        """Write the new PLM or R3 file of the active machine into its BOM, then call ``then``."""
+        if self._workbook_busy:
+            return
+        finish = then or (lambda: None)
+        m_code, m_target, _model, m_dir, bom_file = self._get_active_machine_context()
         if not bom_file.exists():
             reply = QMessageBox.question(
                 self,
@@ -12763,65 +11321,77 @@ class Step4ComparisonReportingWidget(QWidget):
                 t("leader.step4.msg_no_bom_confirm_body", name=bom_file.name),
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             )
-            if reply == QMessageBox.StandardButton.Yes:
-                res = self.generate_master_bom_file()
-                if not res:
-                    return
-                bom_file = res
-            else:
+            if reply != QMessageBox.StandardButton.Yes:
                 return
+            created = self.generate_master_bom_file()
+            if not created:
+                return
+            bom_file = created
 
-        r3_preferred = m_target.r3_file if m_target else None
-        r3_file = self._find_or_browse_file(
-            "*R3*.*", m_dir, t("leader.step4.dlg_choose_r3_title", code=m_code), r3_preferred
+        source = self._find_or_browse_file(
+            f"*{kind.upper()}*.*",
+            m_dir,
+            t(f"leader.step4.dlg_choose_{kind}_title", code=m_code),
+            getattr(m_target, f"{kind}_file") if m_target else None,
         )
-        if not r3_file or not r3_file.exists():
+        if not source or not source.exists():
             QMessageBox.warning(
                 self,
-                t("leader.step4.msg_r3_not_found_title"),
-                t("leader.step4.msg_r3_not_found_body", path=m_dir),
+                t(f"leader.step4.msg_{kind}_not_found_title"),
+                t(f"leader.step4.msg_{kind}_not_found_body", path=m_dir),
             )
+            finish()
             return
 
-        try:
+        def _task() -> Any:
             from src.core.inheritance_engine import InheritanceEngine
+
             engine = InheritanceEngine()
-            summary = engine.update_r3_in_workbook(
-                workbook_path=bom_file,
-                new_r3_data=r3_file,
-                source_raw_file=r3_file,
-            )
-            self.refresh_kanban_board()
-            self.lbl_bom_status.setText(
-                t(
-                    "leader.step4.lbl_bom_status_r3_updated",
-                    total=summary.total_new_parts,
-                    sheet=summary.archived_sheet_name,
+            if kind == "plm":
+                return engine.update_workbook_with_inheritance(
+                    workbook_path=bom_file, new_plm_data=source, source_raw_file=source
                 )
-            )
-            self.lbl_bom_status.setStyleSheet("color: #D97706; font-weight: bold;")
-            QMessageBox.information(
-                self,
-                t("leader.step4.msg_r3_updated_title"),
-                t(
-                    "leader.step4.msg_r3_updated_body",
-                    name=bom_file.name,
-                    total=summary.total_new_parts,
-                    sheet=summary.archived_sheet_name,
-                ),
-            )
-        except Exception as exc:
-            logger.error("Error updating R3 in workbook: %s", exc)
-            QMessageBox.critical(
-                self,
-                t("leader.step4.msg_r3_update_err_title"),
-                t("leader.step4.msg_r3_update_err_body", error=sanitize_error_for_user(exc)),
+            return engine.update_r3_in_workbook(
+                workbook_path=bom_file, new_r3_data=source, source_raw_file=source
             )
 
-    def _on_update_both_clicked(self) -> None:
-        """Update both PLM and R3 into BOM comparison workbook in a single workflow."""
-        self._on_update_plm_clicked()
-        self._on_update_r3_clicked()
+        def _done(summary: Any) -> None:
+            if not summary.success:
+                error_text = t(
+                    f"leader.step4.msg_{kind}_update_err_body",
+                    error=summary.message or t("common.unknown_error"),
+                )
+                self.lbl_bom_status.setText(error_text)
+                self.lbl_bom_status.setStyleSheet("color: #DC2626; font-weight: bold;")
+                QMessageBox.warning(self, t(f"leader.step4.msg_{kind}_update_err_title"), error_text)
+                finish()
+                return
+            self.refresh_kanban_board()
+            info = {
+                "name": bom_file.name,
+                "total": summary.total_new_parts,
+                "inherited": summary.inherited_count,
+                "sheet": summary.archived_sheet_name,
+            }
+            self.lbl_bom_status.setText(t(f"leader.step4.lbl_bom_status_{kind}_updated", **info))
+            color = "#2563EB" if kind == "plm" else "#D97706"
+            self.lbl_bom_status.setStyleSheet(f"color: {color}; font-weight: bold;")
+            QMessageBox.information(
+                self,
+                t(f"leader.step4.msg_{kind}_updated_title"),
+                t(f"leader.step4.msg_{kind}_updated_body", **info),
+            )
+            finish()
+
+        def _failed(exc: Any) -> None:
+            logger.error("Error updating %s in workbook: %s", kind.upper(), exc)
+            error_text = t(f"leader.step4.msg_{kind}_update_err_body", error=sanitize_error_for_user(exc))
+            self.lbl_bom_status.setText(error_text)
+            self.lbl_bom_status.setStyleSheet("color: #DC2626; font-weight: bold;")
+            QMessageBox.critical(self, t(f"leader.step4.msg_{kind}_update_err_title"), error_text)
+            finish()
+
+        self._run_workbook_task(_task, _done, _failed)
 
     def _on_filter_discrepancies_clicked(self) -> None:
         """Filter BOM comparison workbook to show only discrepancy rows (NG / #N/A) matching legacy locdl_ss."""
@@ -12835,9 +11405,12 @@ class Step4ComparisonReportingWidget(QWidget):
             )
             return
 
-        try:
+        def _task() -> dict[str, int]:
             from src.core.inheritance_engine import filter_discrepancies_in_workbook
-            counts = filter_discrepancies_in_workbook(bom_file)
+
+            return filter_discrepancies_in_workbook(bom_file)
+
+        def _done(counts: dict[str, int]) -> None:
             msg = t(
                 "leader.step4.msg_discrepancies_filtered_body",
                 name=bom_file.name,
@@ -12845,17 +11418,18 @@ class Step4ComparisonReportingWidget(QWidget):
                 plm=counts["PLM"],
                 cttt_total=counts["CTTT_Total"],
             )
-            summary_line = msg.splitlines()[0] if msg else bom_file.name
-            self.lbl_bom_status.setText(summary_line)
+            self.lbl_bom_status.setText(msg.splitlines()[0] if msg else bom_file.name)
             self.lbl_bom_status.setStyleSheet("color: #0284C7; font-weight: bold;")
             QMessageBox.information(self, t("leader.step4.msg_discrepancies_filtered_title"), msg)
-        except Exception as exc:
+
+        def _failed(exc: Any) -> None:
             logger.error("Error filtering discrepancies: %s", exc)
-            QMessageBox.critical(
-                self,
-                t("leader.step4.msg_discrepancies_err_title"),
-                t("leader.step4.msg_discrepancies_err_body", error=sanitize_error_for_user(exc)),
-            )
+            error_text = t("leader.step4.msg_discrepancies_err_body", error=sanitize_error_for_user(exc))
+            self.lbl_bom_status.setText(error_text)
+            self.lbl_bom_status.setStyleSheet("color: #DC2626; font-weight: bold;")
+            QMessageBox.critical(self, t("leader.step4.msg_discrepancies_err_title"), error_text)
+
+        self._run_workbook_task(_task, _done, _failed)
 
     def _launch_os_path(self, target_path: Path) -> None:
         try:
@@ -12940,7 +11514,10 @@ class Step4ComparisonReportingWidget(QWidget):
             initial_machine=initial_machine,
             parent=self,
         )
-        dlg.exec()
+        try:
+            dlg.exec()
+        finally:
+            dlg.deleteLater()
 
     def _on_open_rev_list_compare(self, m_code: str | None = None) -> None:
         """Open DMT/PMT Design Rev List comparison & `Rev_List` sheet injection dialog."""
@@ -12953,7 +11530,10 @@ class Step4ComparisonReportingWidget(QWidget):
             initial_machine=initial_machine,
             parent=self,
         )
-        dlg.exec()
+        try:
+            dlg.exec()
+        finally:
+            dlg.deleteLater()
 
     def _open_machine_folder(self) -> None:
         m_code, m_target, model, m_dir, _ = self._get_active_machine_context()
@@ -13169,109 +11749,6 @@ class Step4ComparisonReportingWidget(QWidget):
 
 # =============================================================================
 # =============================================================================
-# Compact KPI Cards (Data-Dense Dashboard Header)
-# =============================================================================
-
-class KPICardWidget(QFrame):
-    """Compact KPI metric card adhering to Data-Dense Enterprise Dashboard standard."""
-
-    def __init__(
-        self,
-        title: str,
-        initial_value: str = "0",
-        subtitle: str = "",
-        icon_name: str | None = None,
-        parent: QWidget | None = None,
-    ) -> None:
-        super().__init__(parent)
-        self.setObjectName("kpi_card")
-        self.setFrameShape(QFrame.Shape.StyledPanel)
-        self.setMinimumHeight(56)
-        self.setMaximumHeight(62)
-        self._icon_name = icon_name
-
-        layout = QHBoxLayout(self)
-        layout.setContentsMargins(8, 4, 8, 4)
-        layout.setSpacing(6)
-
-        # Icon
-        self.icon_label = QLabel(self)
-        self.icon_label.setFixedSize(22, 22)
-        self.icon_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        layout.addWidget(self.icon_label)
-
-        # Texts
-        text_layout = QVBoxLayout()
-        text_layout.setContentsMargins(0, 0, 0, 0)
-        text_layout.setSpacing(1)
-
-        self.title_label = QLabel(title, self)
-        self.title_label.setFont(QFont("Segoe UI", 9, QFont.Weight.Medium))
-        text_layout.addWidget(self.title_label)
-
-        self.value_label = QLabel(initial_value, self)
-        self.value_label.setFont(QFont("Segoe UI", 12, QFont.Weight.Bold))
-        text_layout.addWidget(self.value_label)
-
-        if subtitle:
-            self.subtitle_label = QLabel(subtitle, self)
-            self.subtitle_label.setFont(QFont("Segoe UI", 8))
-            text_layout.addWidget(self.subtitle_label)
-        else:
-            self.subtitle_label = None
-
-        layout.addLayout(text_layout)
-        layout.addStretch()
-
-        self.update_theme()
-
-    def update_theme(self, is_dark: bool | None = None) -> None:
-        """Dynamically style KPI card according to theme mode."""
-        if is_dark is None:
-            is_dark = get_theme_manager().is_dark()
-        if is_dark:
-            self.setStyleSheet(
-                "QFrame#kpi_card {"
-                "  background-color: #1A2436;"
-                "  border: 1px solid #2A374A;"
-                "  border-radius: 6px;"
-                "  padding: 1px 4px;"
-                "}"
-            )
-            self.title_label.setStyleSheet("color: #94A3B8; font-size: 11px; font-weight: 600; margin: 0; padding: 0;")
-            self.value_label.setStyleSheet("color: #F8FAFC; font-size: 15px; font-weight: bold; margin: 0; padding: 0;")
-            if self.subtitle_label:
-                self.subtitle_label.setStyleSheet("color: #64748B; font-size: 10px; margin: 0; padding: 0;")
-            if self._icon_name:
-                pix = get_theme_manager().get_styled_icon(self._icon_name, color="#60A5FA").pixmap(22, 22)
-                self.icon_label.setPixmap(pix)
-        else:
-            self.setStyleSheet(
-                "QFrame#kpi_card {"
-                "  background-color: #FFFFFF;"
-                "  border: 1px solid #CBD5E1;"
-                "  border-radius: 6px;"
-                "  padding: 1px 4px;"
-                "}"
-            )
-            self.title_label.setStyleSheet("color: #475569; font-size: 11px; font-weight: 600; margin: 0; padding: 0;")
-            self.value_label.setStyleSheet("color: #0F172A; font-size: 15px; font-weight: bold; margin: 0; padding: 0;")
-            if self.subtitle_label:
-                self.subtitle_label.setStyleSheet("color: #64748B; font-size: 10px; margin: 0; padding: 0;")
-            if self._icon_name:
-                pix = get_theme_manager().get_styled_icon(self._icon_name, color="#2563EB").pixmap(22, 22)
-                self.icon_label.setPixmap(pix)
-
-    def set_value(self, val: str) -> None:
-        self.value_label.setText(val)
-
-    def set_texts(self, title: str, subtitle: str = "") -> None:
-        self.title_label.setText(title)
-        if self.subtitle_label and subtitle:
-            self.subtitle_label.setText(subtitle)
-
-
-# =============================================================================
 # Master Leader Workspace View (Sequential 4-Step Wizard)
 # =============================================================================
 
@@ -13448,6 +11925,20 @@ class LeaderWorkspaceView(QWidget):
     def closeEvent(self, event: Any) -> None:
         self._step_meta_save_ctrl.dispose()
         self._nav_check_ctrl.dispose()
+        if getattr(self, "thread", None) is not None:
+            from src.gui.async_scan import detach_running_qthread
+
+            t_ref = self.thread
+            w_ref = getattr(self, "worker", None)
+            self.thread = None
+            self.worker = None
+            sigs = [getattr(w_ref, s) for s in ("progress", "finished", "error") if w_ref is not None and hasattr(w_ref, s)]
+            detach_running_qthread(
+                t_ref,
+                wait_ms=1000,
+                signals=sigs,
+                keepalive_objects=(w_ref,) if w_ref is not None else (),
+            )
         for attr in ("step1_widget", "step2_widget", "step3_widget", "step4_widget"):
             w = getattr(self, attr, None)
             if w is not None:
@@ -13472,6 +11963,13 @@ class LeaderWorkspaceView(QWidget):
                         w.shutdown_worker()
                     except Exception:
                         pass
+                for child_attr in ("t1_browser", "t2_browser"):
+                    child_w = getattr(w, child_attr, None)
+                    if child_w is not None and hasattr(child_w, "retranslate_ui"):
+                        try:
+                            get_i18n().unsubscribe(child_w.retranslate_ui)
+                        except Exception:
+                            pass
                 try:
                     get_i18n().unsubscribe(w.retranslate_ui)
                 except Exception:

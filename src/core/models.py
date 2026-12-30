@@ -243,11 +243,18 @@ class ModelRule(BaseModel):
             p_id = parent.item_id.strip().lower()
             target_p_id = self.parent_part_code.strip().lower()
             if p_id != target_p_id:
-                # When exact part_code is specified on the rule, allow matching across
-                # sibling machine variants where the parent unit's variant code differs
+                # Only allow sibling variant parents from the same functional unit family
                 # (e.g. 3VC1TPXM20 vs 3VC0LPXM20, 3VC0LM2510 vs 3VC0LM2520, TVC1TZ0030 vs TVC0LZ0020),
-                # unless the parent has the exact same item_id as the child (self-nested cable/cord).
+                # never unrelated assemblies or self-nested cords.
                 if not has_part_code or p_id == (node.item_id or "").strip().lower():
+                    return False
+                same_len = len(p_id) == len(target_p_id) and len(p_id) >= 8
+                is_sibling_variant = same_len and (
+                    p_id[5:] == target_p_id[5:]
+                    or p_id[:7] == target_p_id[:7]
+                    or (p_id[1:3] == target_p_id[1:3] == "vc" and p_id[5:8] == target_p_id[5:8] == "z00")
+                )
+                if not is_sibling_variant:
                     return False
 
         # 1. Explicit Part_code mode: match by part_code (or item_name fallback if part_code is empty)

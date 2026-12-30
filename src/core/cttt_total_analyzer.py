@@ -454,18 +454,23 @@ def _read_r3_sheet(
 
     for idx, row in enumerate(ws.iter_rows(min_row=1, max_row=14, max_col=21, values_only=True), start=1):
         row_upper = [str(v or "").strip().upper() for v in row]
-        if any("COMPONENT NO" in c for c in row_upper) or (len(row_upper) >= 20 and row_upper[19] == "PART CODE"):
+        if (
+            any("COMPONENT NO" in c or "COMPONENT NUMBER" in c or "EXPLOSION LEVEL" in c for c in row_upper)
+            or (len(row_upper) >= 20 and row_upper[19] == "PART CODE")
+        ):
             is_cs12 = True
             start_row = idx + 1
             lev_col, code_col, desc_col, qty_col, alt_qty_col = 3, 5, 8, 10, 9
             # Adjust if header names sit in nearby columns
             for c_i, cell_u in enumerate(row_upper, start=1):
-                if cell_u == "LEV":
+                if cell_u in ("LEV", "LEVEL") or "EXPLOSION LEVEL" in cell_u:
                     lev_col = c_i
-                elif "COMPONENT" in cell_u:
+                elif "COMPONENT" in cell_u and "QTY" not in cell_u and "QUANTITY" not in cell_u:
                     code_col = c_i
                 elif "OBJECT DESCRIPTION" in cell_u:
                     desc_col = c_i
+                elif cell_u in ("QUANTITY", "COMP. QTY", "COMP. QTY (C)", "COMPONENT QUANTITY", "QTY"):
+                    qty_col = c_i
             if start_row < 12:
                 start_row = 12
             break
@@ -907,12 +912,19 @@ def analyze_bom_cttt_total(
         _resolve_occurrence_owners(occs, plm_l2_map, plm_l3_map)
 
     all_codes_ordered = list(cttt_qty_map.keys())
-    extra_missing_codes = sorted(
-        (set(r3_qty_map.keys()) | set(plm_qty_map.keys())) - set(cttt_qty_map.keys())
-    )
-    all_codes = all_codes_ordered + [
-        c for c in extra_missing_codes if r3_qty_map.get(c, 0.0) > _TOLERANCE or plm_qty_map.get(c, 0.0) > _TOLERANCE
-    ]
+    if ref_mode == "r3":
+        ref_missing_pool = set(r3_qty_map.keys()) - set(cttt_qty_map.keys())
+        extra_missing_codes = [c for c in sorted(ref_missing_pool) if r3_qty_map.get(c, 0.0) > _TOLERANCE]
+    elif ref_mode == "plm":
+        ref_missing_pool = set(plm_qty_map.keys()) - set(cttt_qty_map.keys())
+        extra_missing_codes = [c for c in sorted(ref_missing_pool) if plm_qty_map.get(c, 0.0) > _TOLERANCE]
+    else:
+        ref_missing_pool = (set(r3_qty_map.keys()) | set(plm_qty_map.keys())) - set(cttt_qty_map.keys())
+        extra_missing_codes = [
+            c for c in sorted(ref_missing_pool)
+            if r3_qty_map.get(c, 0.0) > _TOLERANCE or plm_qty_map.get(c, 0.0) > _TOLERANCE
+        ]
+    all_codes = all_codes_ordered + extra_missing_codes
 
     rows: list[CtttTotalPartRow] = []
     for code in all_codes:
@@ -1384,10 +1396,13 @@ def _write_col_k_via_openpyxl(
                         cell.value = None
                     else:
                         cell.value = val
-                        if val.startswith("="):
+                        if val[0] in ("=", "+", "-", "@"):
                             cell.data_type = "s"
 
             wb.save(str(bom_p))
+            from src.reporting.excel_generator import ensure_valid_xlsm_file
+
+            ensure_valid_xlsm_file(bom_p)
 
         return CtttColKWriteResult(
             bom_path=bom_p,

@@ -136,6 +136,14 @@ class BOMUpdateWorker(QThread):
                     source_raw_file=self.plm_file if self.archive_raw_files else None,
                 )
                 results["plm"] = summary
+                if not summary.success:
+                    err_msg = t(
+                        "bom_update.log.plm_failed",
+                        error=summary.message or t("common.unknown_error"),
+                    )
+                    self.log_signal.emit(t("bom_update.log.error_line", error=err_msg))
+                    self.finished_signal.emit(False, err_msg, results)
+                    return
                 self.log_signal.emit(t("bom_update.log.plm_inherited", count=summary.inherited_count))
                 self.log_signal.emit(t("bom_update.log.plm_total_new", count=summary.total_new_parts))
                 self.log_signal.emit(t("bom_update.log.archived_sheet", sheet=summary.archived_sheet_name))
@@ -173,6 +181,14 @@ class BOMUpdateWorker(QThread):
                     source_raw_file=self.r3_file if self.archive_raw_files else None,
                 )
                 results["r3"] = summary_r3
+                if not summary_r3.success:
+                    err_msg = t(
+                        "bom_update.log.r3_failed",
+                        error=summary_r3.message or t("common.unknown_error"),
+                    )
+                    self.log_signal.emit(t("bom_update.log.error_line", error=err_msg))
+                    self.finished_signal.emit(False, err_msg, results)
+                    return
                 self.log_signal.emit(t("bom_update.log.r3_updated", count=summary_r3.total_new_parts))
                 self.log_signal.emit(t("bom_update.log.archived_sheet", sheet=summary_r3.archived_sheet_name))
                 if summary_r3.archived_files:
@@ -252,6 +268,16 @@ class BOMUpdateDialog(QDialog):
             self._folder_debounce_timer.stop()
         if hasattr(self, "_scan_ctrl"):
             self._scan_ctrl.dispose()
+        worker = getattr(self, "_worker", None)
+        if worker is not None:
+            self._worker = None
+            from src.gui.async_scan import detach_running_qthread
+
+            detach_running_qthread(
+                worker,
+                wait_ms=1000,
+                signals=(worker.progress_signal, worker.log_signal, worker.finished_signal),
+            )
         try:
             self.theme_mgr.theme_changed.disconnect(self._apply_theme_styles)
         except Exception:
@@ -437,6 +463,7 @@ class BOMUpdateDialog(QDialog):
         log_layout.setContentsMargins(8, 8, 8, 8)
         self.txt_log = QPlainTextEdit(self)
         self.txt_log.setReadOnly(True)
+        self.txt_log.setMaximumBlockCount(2000)
         self.txt_log.setFont(QFont("Consolas", 10))
         self.txt_log.setMinimumHeight(90)
         self.txt_log.setMaximumHeight(180)
@@ -464,6 +491,12 @@ class BOMUpdateDialog(QDialog):
         self.btn_open_archive_folder.setMinimumHeight(32)
         self.btn_open_archive_folder.clicked.connect(self._open_archive_folder)
         h_bot.addWidget(self.btn_open_archive_folder)
+
+        self.btn_batch = QPushButton(t("bom_batch.open"), bottom_frame)
+        self.btn_batch.setIcon(self.theme_mgr.get_styled_icon("layers"))
+        self.btn_batch.setMinimumHeight(32)
+        self.btn_batch.clicked.connect(self._open_batch_update)
+        h_bot.addWidget(self.btn_batch)
 
         h_bot.addStretch()
 
@@ -510,6 +543,7 @@ class BOMUpdateDialog(QDialog):
         self.btn_open_target_folder.setText(t("bom_update.btn_open_target"))
         self.btn_open_archive_folder.setText(t("bom_update.btn_open_archive"))
         self.btn_close.setText(t("common.close"))
+        self.btn_batch.setText(t("bom_batch.open"))
 
     def _apply_theme_styles(self) -> None:
         """Apply high-contrast theme styling across all widgets, buttons, and status cards."""
@@ -1026,7 +1060,7 @@ class BOMUpdateDialog(QDialog):
         self.btn_run_both.setEnabled(False)
         self.progress_bar.setValue(10)
 
-        self._worker = BOMUpdateWorker(
+        wk = BOMUpdateWorker(
             bom_file=self.current_bom_file,
             plm_file=self.current_plm_file if do_plm else None,
             r3_file=self.current_r3_file if do_r3 else None,
@@ -1035,10 +1069,13 @@ class BOMUpdateDialog(QDialog):
             archive_raw_files=self.chk_archive_old.isChecked(),
             parent=self,
         )
-        self._worker.progress_signal.connect(self._on_progress)
-        self._worker.log_signal.connect(self._on_log)
-        self._worker.finished_signal.connect(self._on_finished)
-        self._worker.start()
+        self._worker = wk
+        wk.progress_signal.connect(self._on_progress)
+        wk.log_signal.connect(self._on_log)
+        wk.finished_signal.connect(self._on_finished)
+        wk.finished.connect(lambda w=wk: setattr(self, "_worker", None) if getattr(self, "_worker", None) is w else None)
+        wk.finished.connect(wk.deleteLater)
+        wk.start()
 
     @pyqtSlot(int, str)
     def _on_progress(self, val: int, msg: str) -> None:
@@ -1109,6 +1146,21 @@ class BOMUpdateDialog(QDialog):
                 t("bom_update.msg.no_folder_title"),
                 t("bom_update.msg.no_folder_body"),
             )
+
+    def _open_batch_update(self) -> None:
+        """Update many BOMs at once, starting from the folder that contains the current machine."""
+        from src.gui.bom_batch_update_dialog import BOMBatchUpdateDialog
+
+        root = self.current_dir
+        if root is not None and self.current_bom_file is not None:
+            root = root.parent
+        dlg = BOMBatchUpdateDialog(self, root_dir=root)
+        try:
+            dlg.exec()
+        finally:
+            dlg.deleteLater()
+        if self.current_dir:
+            self._scan_folder(self.current_dir)
 
     def _open_archive_folder(self) -> None:
         folder = self.current_dir or (self.current_bom_file.parent if self.current_bom_file else None)

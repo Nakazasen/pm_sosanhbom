@@ -34,6 +34,9 @@ import openpyxl
 from openpyxl.worksheet.worksheet import Worksheet
 import pandas as pd
 
+from src.core.excel_com import start_private_excel
+from src.core.number_utils import normalize_part_code_str, parse_quantity
+
 logger = logging.getLogger(__name__)
 
 
@@ -107,7 +110,7 @@ def excel_com_update_sheet(
     try:
         try:
             # DispatchEx: private instance, never attaches to / quits the user's open Excel.
-            excel = win32com.client.DispatchEx("Excel.Application")
+            excel = start_private_excel()
         except Exception as exc:
             logger.info("Excel COM unavailable (%s); falling back to openpyxl", exc)
             return False
@@ -164,6 +167,23 @@ def excel_com_update_sheet(
             data = [tuple("" if v is None else v for v in r) for r in rows]
             ws.Range(f"A2:{last_col}{len(rows) + 1}").Value = data
             if sheet_name == "PLM":
+                if len(rows) + 1 > 5619:
+                    try:
+                        ws.Range("N5619").AutoFill(
+                            Destination=ws.Range(f"N5619:N{len(rows) + 1}")
+                        )
+                        ws.Range("R5619:S5619").AutoFill(
+                            Destination=ws.Range(f"R5619:S{len(rows) + 1}")
+                        )
+                        pt_plm = ws.PivotTables("pivot_table_plm")
+                        pc_plm_new = wb.PivotCaches().Create(
+                            SourceType=1,
+                            SourceData=f"PLM!R1C18:R{len(rows) + 1}C19",
+                            Version=6,
+                        )
+                        pt_plm.ChangePivotCache(pc_plm_new)
+                    except Exception as pv_err:
+                        logger.warning("Could not expand PLM PivotCache beyond 5619 rows: %s", pv_err)
                 for col_let in ("C", "E", "L"):
                     try:
                         ws.Range(f"{col_let}2:{col_let}{len(rows) + 1}").TextToColumns(
@@ -179,8 +199,8 @@ def excel_com_update_sheet(
                             FieldInfo=[(1, 1)],
                             TrailingMinusNumbers=True,
                         )
-                    except Exception:
-                        pass
+                    except Exception as ttc_err:
+                        logger.debug("PLM TextToColumns skipped for col %s: %s", col_let, ttc_err)
 
         if had_filter:
             try:
@@ -237,23 +257,31 @@ class InheritanceEngine:
         preserve_reverse_vlookup: bool = False,
     ) -> tuple[list[list[Any]], int, int]:
         """Build PLM rows A..S (19 cols). Returns (rows, inherited_count, new_unannotated_count)."""
-        from src.reporting.form_ssbom_builder import coerce_excel_general_value
+        from src.core.excel_com import coerce_excel_general_value
+        from src.core.number_utils import parse_quantity
 
         rows: list[list[Any]] = []
         inherited = unannotated = 0
         for i, (_, rd) in enumerate(df_inherited.iterrows()):
             r = i + 2
-            try:
-                qty_val: Any = float(rd.get("quantity", 1.0))
-            except (ValueError, TypeError):
-                qty_val = 1.0
+            qty_val: Any = parse_quantity(rd.get("quantity", 1.0), default=1.0)
             raw_code: Any = str(rd.get("item_id", "")).strip()
             raw_rev: Any = rd.get("revision", "")
+            raw_level = rd.get("level", 1)
+            try:
+                lvl_int = int(float(raw_level))
+            except (ValueError, TypeError):
+                lvl_int = 1
             if preserve_reverse_vlookup:
                 raw_code = coerce_excel_general_value(raw_code)
                 qty_val = coerce_excel_general_value(qty_val)
                 raw_rev = coerce_excel_general_value(raw_rev)
-            col_n_val = f"=VLOOKUP(C{r},CTTT!C:E,3,0)" if preserve_reverse_vlookup else None
+            # Keep Row 2 (Level 0 root machine) Col N blank to match form_ssbom.xlsm and avoid false #N/A
+            col_n_val = (
+                f"=VLOOKUP(C{r},CTTT!C:E,3,0)"
+                if (preserve_reverse_vlookup and not (r == 2 and lvl_int == 0))
+                else None
+            )
             exp_val = str(rd.get("giai_thich", "")).strip()
             pic_val = str(rd.get("phu_trach", "")).strip()
             mgr_val = str(rd.get("quan_ly_check", "")).strip()
@@ -379,6 +407,27 @@ class InheritanceEngine:
                 for c, v in enumerate(row, start=1):
                     if v is not None:
                         ws.cell(row=i + 2, column=c).value = v
+
+            # Recompute headless PLM pivot summary in T:U (cols 20..21) so CTTT!G VLOOKUP never reads stale PLM quantities
+            if sheet_name == "PLM":
+                from src.core.number_utils import parse_quantity
+
+                for (r_k, c_k), cell in list(ws._cells.items()):
+                    if c_k in (20, 21) and cell.value is not None:
+                        cell.value = None
+                plm_totals: dict[Any, float] = {}
+                for r_vals in rows:
+                    if len(r_vals) >= 5:
+                        code_v = r_vals[2]
+                        if code_v is not None and str(code_v).strip() != "":
+                            q_num = parse_quantity(r_vals[4], default=0.0)
+                            plm_totals[code_v] = plm_totals.get(code_v, 0.0) + q_num
+                ws.cell(row=1, column=20, value="Row Labels")
+                ws.cell(row=1, column=21, value="Sum of Q.TY")
+                for p_idx, (k_code, q_sum) in enumerate(plm_totals.items(), start=2):
+                    ws.cell(row=p_idx, column=20, value=k_code)
+                    ws.cell(row=p_idx, column=21, value=int(q_sum) if float(q_sum).is_integer() else q_sum)
+
             wb.save(wb_path)
             from src.reporting.excel_generator import ensure_valid_xlsm_file
             ensure_valid_xlsm_file(wb_path)
@@ -434,7 +483,7 @@ class InheritanceEngine:
             )
 
         # Build list of normalized search keys directly (avoid mutating/dropping columns)
-        search_keys = [str(x).strip().upper() for x in df_res[actual_new_key]]
+        search_keys = [normalize_part_code_str(x) for x in df_res[actual_new_key]]
 
         # If df_old is empty, populate empty strings for all rows
         if df_old is None or df_old.empty:
@@ -521,18 +570,11 @@ class InheritanceEngine:
             None,
         )
 
-        # Build lookup table of first occurrences (matching MATCH(..., 0))
+        # Build lookup table preferring first non-empty annotation per part_code
         lookup: dict[str, tuple[str, str, str]] = {}
         for _, row in df_old.iterrows():
-            raw_k = row[old_key_col]
-            if pd.isna(raw_k):
-                continue
-            k = str(raw_k).strip().upper()
-            if not k or k in ("NAN", "NONE"):
-                continue
-
-            # First match wins (standard MATCH behavior)
-            if k in lookup:
+            k = normalize_part_code_str(row[old_key_col])
+            if not k:
                 continue
 
             exp = ""
@@ -553,7 +595,11 @@ class InheritanceEngine:
                 if s_val.lower() not in ("nan", "none"):
                     mgr = s_val
 
-            lookup[k] = (exp, pic, mgr)
+            if k not in lookup:
+                lookup[k] = (exp, pic, mgr)
+            else:
+                prev_exp, prev_pic, prev_mgr = lookup[k]
+                lookup[k] = (prev_exp or exp, prev_pic or pic, prev_mgr or mgr)
 
         explanations: list[str] = []
         persons: list[str] = []
@@ -821,19 +867,45 @@ class InheritanceEngine:
         finally:
             wb.close()
 
+        # Fail-closed guard: never wipe existing R3 sheet if new R3 source has 0 parts
+        if is_legacy_cs12_r3:
+            r3_rows_17 = self._build_legacy_cs12_r3_rows(new_r3_data, df_new)
+            r3_part_count = sum(
+                1 for r in r3_rows_17[11:] if len(r) >= 5 and r[4] is not None and str(r[4]).strip() != ""
+            )
+            if r3_part_count == 0:
+                return InheritanceSummary(
+                    total_new_parts=0,
+                    inherited_count=0,
+                    new_unannotated_count=0,
+                    archived_sheet_name="",
+                    archived_files=[],
+                    success=False,
+                    message="Dữ liệu R3 mới rỗng (0 linh kiện) — đã hủy cập nhật để bảo vệ Sheet 'R3' hiện tại.",
+                )
+        else:
+            if df_new.empty:
+                return InheritanceSummary(
+                    total_new_parts=0,
+                    inherited_count=0,
+                    new_unannotated_count=0,
+                    archived_sheet_name="",
+                    archived_files=[],
+                    success=False,
+                    message="Dữ liệu R3 mới rỗng (0 linh kiện) — đã hủy cập nhật để bảo vệ Sheet 'R3' hiện tại.",
+                )
+            r3_rows_17 = []
+            r3_part_count = len(df_new)
+
         target_archive_dir = Path(archive_dir) if archive_dir else (wb_path.parent / "capnhat" / "old")
         backup_workbook(wb_path, target_archive_dir)
 
         if is_legacy_cs12_r3:
-            r3_rows_17 = self._build_legacy_cs12_r3_rows(new_r3_data, df_new)
             written_by_excel = self._excel_com_update_legacy_r3(
                 wb_path, archive_sheet_name, r3_rows_17, raw_r3_path=Path(source_raw_file) if source_raw_file else None
             )
             if not written_by_excel:
                 self._openpyxl_update_legacy_r3(wb_path, archive_sheet_name, r3_rows_17)
-            r3_part_count = sum(
-                1 for r in r3_rows_17[11:] if len(r) >= 5 and r[4] is not None and str(r[4]).strip() != ""
-            )
         else:
             rows = self._build_r3_rows(df_new)
             written_by_excel = excel_com_update_sheet(
@@ -843,7 +915,6 @@ class InheritanceEngine:
                 self._write_rows_openpyxl(
                     wb_path, "R3", archive_sheet_name, rows, n_cols=21, headers=self.R3_HEADERS
                 )
-            r3_part_count = len(df_new)
 
         # Archive superseded raw file to capnhat\old\
         archived_files: list[Path] = []
@@ -945,7 +1016,7 @@ class InheritanceEngine:
         wb = None
         try:
             try:
-                excel = win32com.client.DispatchEx("Excel.Application")
+                excel = start_private_excel()
             except Exception:
                 return False
 
@@ -1068,6 +1139,12 @@ class InheritanceEngine:
                             q_num = 0.0
                         r3_totals[code_v] = r3_totals.get(code_v, 0.0) + q_num
 
+            # Extend helper formulas T2521:U<N> when CS12 R3 exceeds template 2520 rows
+            if len(r3_rows_17) > 2520:
+                for extra_r in range(2521, len(r3_rows_17) + 1):
+                    ws_r3.cell(row=extra_r, column=20, value=f'=IF(E{extra_r}="","",E{extra_r})')
+                    ws_r3.cell(row=extra_r, column=21, value=f'=IF(J{extra_r}="","",J{extra_r})')
+
             ws_r3.cell(row=1, column=23, value="Row Labels")
             ws_r3.cell(row=1, column=24, value="Sum of Q.TY")
             for p_idx, (k_code, q_sum) in enumerate(r3_totals.items(), start=2):
@@ -1105,7 +1182,7 @@ class InheritanceEngine:
 
             import win32com.client
 
-            excel = win32com.client.DispatchEx("Excel.Application")
+            excel = start_private_excel()
             excel.DisplayAlerts = False
             excel.Visible = False
 
@@ -1197,14 +1274,11 @@ class InheritanceEngine:
 
             last_part_row = 2
             for r in range(2, ws_tot.max_row + 1):
-                raw_code = str(ws_tot.cell(row=r, column=1).value or "").strip().upper()
+                raw_code = normalize_part_code_str(ws_tot.cell(row=r, column=1).value)
                 if not raw_code or raw_code == "GRAND TOTAL":
                     continue
                 last_part_row = r
-                try:
-                    cttt_qty = float(ws_tot.cell(row=r, column=2).value or 0.0)
-                except (ValueError, TypeError):
-                    cttt_qty = 0.0
+                cttt_qty = parse_quantity(ws_tot.cell(row=r, column=2).value, default=0.0)
 
                 if has_r3_rows:
                     if raw_code in r3_map:
@@ -1268,18 +1342,17 @@ def _extract_sheet_qty_map(ws: Any, code_col: int, qty_col: int, min_row: int = 
             if empty_streak >= 500:
                 break
             continue
-        code = str(raw_code).strip().upper()
-        if not code or code == "NAN" or code.startswith("="):
+        from src.core.number_utils import normalize_part_code_str, parse_quantity
+
+        code = normalize_part_code_str(raw_code)
+        if not code or code.startswith("="):
             empty_streak += 1
             if empty_streak >= 500:
                 break
             continue
         empty_streak = 0
         raw_qty = row[qty_col - 1]
-        try:
-            qty = float(str(raw_qty).strip().replace(",", ".")) if raw_qty is not None else 0.0
-        except (ValueError, TypeError):
-            qty = 0.0
+        qty = parse_quantity(raw_qty, default=0.0)
         totals[code] = totals.get(code, 0.0) + qty
     return totals
 
@@ -1365,7 +1438,7 @@ def _excel_com_filter_discrepancies(wb_path: Path) -> dict[str, int] | None:
     wb = None
     try:
         try:
-            excel = win32com.client.DispatchEx("Excel.Application")
+            excel = start_private_excel()
         except Exception:
             return None
 
@@ -1415,9 +1488,9 @@ def _excel_com_filter_discrepancies(wb_path: Path) -> dict[str, int] | None:
                 )
                 vals = ws_cttt.Range(f"C{data_start}:R{lr_c}").Value
                 if vals:
-                    rows_seq = [vals] if lr_c == data_start else vals
+                    rows_seq = vals if (isinstance(vals, tuple) and vals and isinstance(vals[0], tuple)) else (vals,)
                     for r_tup in rows_seq:
-                        if r_tup and r_tup[0] and str(r_tup[15] or "").strip().upper() not in ("", "OK"):
+                        if r_tup and len(r_tup) >= 16 and r_tup[0] and str(r_tup[15] or "").strip().upper() not in ("", "OK"):
                             counts["CTTT"] += 1
 
         # 2. Sheet PLM (active 'PLM' only, never 'PLM_old*')
@@ -1444,13 +1517,11 @@ def _excel_com_filter_discrepancies(wb_path: Path) -> dict[str, int] | None:
                 )
             vals_p = ws_plm.Range(f"C2:N{lr_p}").Value
             if vals_p:
-                rows_seq = [vals_p] if lr_p == 2 else vals_p
+                rows_seq = vals_p if (isinstance(vals_p, tuple) and vals_p and isinstance(vals_p[0], tuple)) else (vals_p,)
                 for r_tup in rows_seq:
-                    if r_tup and r_tup[0]:
-                        st_p = str(ws_plm.Cells(2, 14).Text if lr_p == 2 else "").strip().upper() if lr_p == 2 else ""
-                        if not st_p:
-                            raw_n = r_tup[11]
-                            st_p = "#N/A" if isinstance(raw_n, int) and raw_n < 0 else str(raw_n or "").strip().upper()
+                    if r_tup and len(r_tup) >= 12 and r_tup[0]:
+                        raw_n = r_tup[11]
+                        st_p = "#N/A" if isinstance(raw_n, int) and raw_n < 0 else str(raw_n or "").strip().upper()
                         if "#N/A" in st_p or "NG" in st_p or "THIẾU" in st_p:
                             counts["PLM"] += 1
 
@@ -1474,13 +1545,26 @@ def _excel_com_filter_discrepancies(wb_path: Path) -> dict[str, int] | None:
             )
             if lr_a >= 2:
                 check_col_idx = 4 if hdr_d == "CHECK" else 6
-                for r_i in range(2, lr_a + 1):
-                    p_txt = str(ws_tot.Cells(r_i, 1).Text or "").strip().upper()
-                    if not p_txt or p_txt == "GRAND TOTAL":
-                        continue
-                    chk_txt = str(ws_tot.Cells(r_i, check_col_idx).Text or "").strip().upper()
-                    if chk_txt != "OK":
-                        counts["CTTT_Total"] += 1
+                # Single bulk COM Range.Value read instead of O(N) per-cell .Text IPC calls
+                end_col_let = openpyxl.utils.get_column_letter(check_col_idx)
+                tot_vals = ws_tot.Range(f"A2:{end_col_let}{lr_a}").Value
+                if tot_vals:
+                    tot_seq = (
+                        tot_vals
+                        if (isinstance(tot_vals, tuple) and tot_vals and isinstance(tot_vals[0], tuple))
+                        else (tot_vals,)
+                    )
+                    chk_offset = check_col_idx - 1
+                    for r_tup in tot_seq:
+                        if not r_tup or len(r_tup) <= chk_offset:
+                            continue
+                        p_txt = str(r_tup[0] or "").strip().upper()
+                        if not p_txt or p_txt in ("GRAND TOTAL", "(BLANK)"):
+                            continue
+                        raw_chk = r_tup[chk_offset]
+                        chk_txt = "#N/A" if isinstance(raw_chk, int) and raw_chk < 0 else str(raw_chk or "").strip().upper()
+                        if chk_txt != "OK":
+                            counts["CTTT_Total"] += 1
 
         wb.Save()
         return counts
@@ -1650,21 +1734,18 @@ def filter_discrepancies_in_workbook(workbook_path: str | Path) -> dict[str, int
             scan_limit_tot = min(ws.max_row, max(len(cached_tot) + 50, 2005))
             for r in range(2, scan_limit_tot + 1):
                 part_code = _cell_str(ws, cached_tot, r, 1).strip()
-                norm_code = part_code.upper()
+                norm_code = normalize_part_code_str(part_code)
                 if not norm_code:
                     if r >= 3 and ws.cell(row=r, column=3).value is not None:
                         ws.row_dimensions[r].hidden = True
                     continue
-                if norm_code == "GRAND TOTAL":
+                if norm_code in ("GRAND TOTAL", "(BLANK)"):
                     last_part_row = max(last_part_row, r)
                     continue
 
                 last_part_row = max(last_part_row, r)
                 qty_str = _cell_str(ws, cached_tot, r, 2) or _cell_str(ws, cached_tot, r, 3)
-                try:
-                    cttt_qty = float(qty_str.replace(",", ".")) if qty_str else 0.0
-                except (ValueError, TypeError):
-                    cttt_qty = 0.0
+                cttt_qty = parse_quantity(qty_str, default=0.0) if qty_str else 0.0
 
                 chk_val = _cell_str(ws, cached_tot, r, check_col).upper() if check_col else ""
                 r3_val = _cell_str(ws, cached_tot, r, r3_status_col).upper() if r3_status_col else ""
@@ -1691,12 +1772,11 @@ def filter_discrepancies_in_workbook(workbook_path: str | Path) -> dict[str, int
 
             af_end_row = max(last_part_row, 2000 if ws.max_row >= 2000 else last_part_row, 2)
             ws.auto_filter.ref = f"C1:K{af_end_row}"
+        wb.save(wb_path)
+        ensure_valid_xlsm_file(wb_path)
     finally:
         wb_val.close()
-
-    wb.save(wb_path)
-    ensure_valid_xlsm_file(wb_path)
-    wb.close()
+        wb.close()
     return counts
 
 
@@ -1708,9 +1788,11 @@ def unhide_all_rows_in_workbook(workbook_path: str | Path) -> None:
     from src.reporting.excel_generator import ensure_valid_xlsm_file
 
     wb = load_workbook_preserving(wb_path)
-    for ws in wb.worksheets:
-        for rd in ws.row_dimensions.values():
-            rd.hidden = False
-    wb.save(wb_path)
-    ensure_valid_xlsm_file(wb_path)
-    wb.close()
+    try:
+        for ws in wb.worksheets:
+            for rd in ws.row_dimensions.values():
+                rd.hidden = False
+        wb.save(wb_path)
+        ensure_valid_xlsm_file(wb_path)
+    finally:
+        wb.close()

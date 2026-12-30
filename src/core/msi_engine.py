@@ -85,8 +85,8 @@ def evaluate_msi_branch(
         dict with status ('OK'/'NG'), service_warning (bool), reason (str),
         branch (int), highlight_green (list), highlight_red (list).
     """
-    m_code = _clean_str(member_code)
-    mst_code = _clean_str(master_code)
+    m_code = _clean_str(member_code).upper()
+    mst_code = _clean_str(master_code).upper()
 
     # Branch 2: Normalize empty service field to '-'
     raw_member_srv = _clean_str(member_service)
@@ -244,10 +244,10 @@ class FixSerialMaster:
         if clean_full in self.subunit_map:
             return self.subunit_map[clean_full]
 
-        # Fuzzy substring scan across registered keys - require at least 3 characters
-        if len(clean_full) >= 3:
+        # Fuzzy substring scan across registered keys - require >= 6 chars to avoid header/prefix collisions
+        if len(clean_full) >= 6:
             for k, val in self.subunit_map.items():
-                if (len(prefix9) >= 3 and prefix9 in k) or (len(k) >= 3 and k in clean_full):
+                if len(k) >= 6 and ((len(prefix9) >= 6 and prefix9 in k) or (k in clean_full)):
                     return val
 
         return ("", "")
@@ -268,9 +268,9 @@ class FixSerialMaster:
         if clean_full in self.machine_map:
             return self.machine_map[clean_full]
 
-        if len(clean_full) >= 3:
+        if len(clean_full) >= 6:
             for k, val in self.machine_map.items():
-                if (len(prefix10) >= 3 and prefix10 in k) or (len(k) >= 3 and k in clean_full):
+                if len(k) >= 6 and ((len(prefix10) >= 6 and prefix10 in k) or (k in clean_full)):
                     return val
 
         return ("", "")
@@ -292,29 +292,36 @@ class FixSerialMaster:
         except Exception:
             return False
 
+        _header_code_tokens = {
+            "UNIT", "UNIT CODE", "MACHINE", "MACHINE CODE", "PART CODE", "CODE",
+            "MÃ UNIT", "MÃ MÁY", "MÃ LINH KIỆN", "STT", "NO", "NO.",
+        }
+        _header_msi_tokens = {"MSI", "MSI CODE", "3 KÝ TỰ MSI", "FIXED CODE", "SERIAL"}
+
         # Parse Sheet UNIT
         unit_sheet_name = next((s for s in excel_data if s.upper() == "UNIT"), None)
         if unit_sheet_name:
             df_unit = excel_data[unit_sheet_name]
-            for _, row in df_unit.iterrows():
-                # Col 0 (Col A): Unit Code
-                # Col 5 (Col F): MSI Code
-                # Col 7 (Col H): Service
+            for r_pos, (_, row) in enumerate(df_unit.iterrows()):
                 if len(row) > 0 and pd.notna(row.iloc[0]):
                     code = str(row.iloc[0]).strip()
                     msi = str(row.iloc[5]).strip() if len(row) > 5 and pd.notna(row.iloc[5]) else ""
                     srv = str(row.iloc[7]).strip() if len(row) > 7 and pd.notna(row.iloc[7]) else ""
+                    if r_pos <= 2 and (code.upper() in _header_code_tokens or msi.upper() in _header_msi_tokens):
+                        continue
                     self.add_subunit(code, msi, srv)
 
         # Parse Sheet MACHINE
         machine_sheet_name = next((s for s in excel_data if s.upper() == "MACHINE"), None)
         if machine_sheet_name:
             df_mach = excel_data[machine_sheet_name]
-            for _, row in df_mach.iterrows():
+            for r_pos, (_, row) in enumerate(df_mach.iterrows()):
                 if len(row) > 0 and pd.notna(row.iloc[0]):
                     code = str(row.iloc[0]).strip()
                     msi = str(row.iloc[5]).strip() if len(row) > 5 and pd.notna(row.iloc[5]) else ""
                     srv = str(row.iloc[7]).strip() if len(row) > 7 and pd.notna(row.iloc[7]) else ""
+                    if r_pos <= 2 and (code.upper() in _header_code_tokens or msi.upper() in _header_msi_tokens):
+                        continue
                     self.add_machine(code, msi, srv)
 
         return True
@@ -373,13 +380,16 @@ class MSIEngine:
 
         # Check if in PLM
         plm_set = {str(c).strip().upper() for c in plm_part_codes if pd.notna(c) and str(c).strip()}
-        # In PLM if exact match or substring in PLM set (matching VBA Criteria1:='*' & code & '*')
+        # In PLM if exact match or meaningful substring (>= 6 chars) in PLM set
         in_plm = False
         if clean_unit:
             if clean_unit in plm_set:
                 in_plm = True
-            else:
-                in_plm = any(p and (clean_unit in p or p in clean_unit) for p in plm_set)
+            elif len(clean_unit) >= 6:
+                in_plm = any(
+                    p and (clean_unit in p or (len(p) >= 6 and p in clean_unit))
+                    for p in plm_set
+                )
 
 
         # Lookup in master
@@ -476,8 +486,13 @@ class MSIEngine:
             if "is_hontai" in row and pd.notna(row["is_hontai"]) and bool(row["is_hontai"]):
                 is_hontai = True
             elif idx == 34 or idx == 35 or idx == (num_rows - 1):
-                unit_name_str = str(row[name_col]).lower() if name_col and name_col in row and pd.notna(row[name_col]) else ""
-                if "hontai" in unit_name_str or "machine" in unit_name_str or "main" in unit_name_str:
+                unit_name_str = str(row[name_col]).strip().lower() if name_col and name_col in row and pd.notna(row[name_col]) else ""
+                if (
+                    "hontai" in unit_name_str
+                    or "main body" in unit_name_str
+                    or "machine" in unit_name_str
+                    or unit_name_str == "main"
+                ):
                     is_hontai = True
 
             raw_unit = str(row[code_col]).strip() if code_col in row and pd.notna(row[code_col]) else ""
@@ -522,6 +537,8 @@ class MSIEngine:
                 "reason": res.reason,
                 "branch": res.branch,
                 "service_warning": res.service_warning,
+                "highlight_red": list(res.highlight_red),
+                "highlight_green": list(res.highlight_green),
             }
             rows_out.append(row_dict)
 

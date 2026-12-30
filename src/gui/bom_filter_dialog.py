@@ -346,6 +346,11 @@ class BOMFilterConfigDialog(QDialog):
         self.btn_reset_default.clicked.connect(self._on_reset_default)
         bottom_bar.addWidget(self.btn_reset_default)
 
+        self.btn_rule_sets = QPushButton(t("rule_set.manage"))
+        self.btn_rule_sets.setToolTip(t("rule_set.manage_tooltip"))
+        self.btn_rule_sets.clicked.connect(self._on_manage_rule_sets)
+        bottom_bar.addWidget(self.btn_rule_sets)
+
         bottom_bar.addStretch()
 
         self.btn_close = QPushButton(t("common.close"))
@@ -361,6 +366,9 @@ class BOMFilterConfigDialog(QDialog):
             btn.setDefault(False)
 
     def retranslate_ui(self, _lang: str | None = None) -> None:
+        if hasattr(self, "btn_rule_sets"):
+            self.btn_rule_sets.setText(t("rule_set.manage"))
+            self.btn_rule_sets.setToolTip(t("rule_set.manage_tooltip"))
         self.setWindowTitle(t("bom_filter.title"))
         self.title_lbl.setText(t("bom_filter.header_title"))
         self.sub_lbl.setText(t("bom_filter.header_subtitle"))
@@ -605,13 +613,15 @@ class BOMFilterConfigDialog(QDialog):
         """Load distinct machine models from DB into left list widget."""
         self.model_list.clear()
         models = self.filter_manager.get_all_models()
+        rule_counts = self.filter_manager.get_model_rule_counts(active_only=True)
         snapshot_map = self.filter_manager.get_snapshot_metadata_map()
 
         selected_row = -1
         for idx, model_name in enumerate(models):
-            rules = self.filter_manager.get_rules_for_model(model_name)
-            label_text = t("bom_filter.model_item_count", model=model_name, count=len(rules))
-            snap_meta = snapshot_map.get(re.sub(r"\s+", "", model_name.strip()).lower())
+            norm_key = re.sub(r"\s+", "", model_name.strip()).lower()
+            count_val = rule_counts.get(norm_key, 0)
+            label_text = t("bom_filter.model_item_count", model=model_name, count=count_val)
+            snap_meta = snapshot_map.get(norm_key)
             if snap_meta:
                 label_text = f"{label_text}  🌳"
             item = QListWidgetItem(label_text)
@@ -937,6 +947,12 @@ class BOMFilterConfigDialog(QDialog):
             self.filter_manager.delete_model(self.current_model)
             self._load_models()
 
+    def _on_manage_rule_sets(self) -> None:
+        """Review or change which rule set each machine model uses."""
+        from src.gui.rule_set_confirm_dialog import manage_rule_sets
+
+        manage_rule_sets(self, self.filter_manager)
+
     def _on_reset_default(self) -> None:
         """Reset current model back to factory defaults."""
         if not self.current_model:
@@ -1045,9 +1061,12 @@ class BOMFilterConfigDialog(QDialog):
             initial_model=self.current_model,
             parent=self,
         )
-        dlg.rules_saved.connect(self._on_visual_rules_saved)
-        dlg.exec()
-        target_model = dlg.current_model or self.current_model
+        try:
+            dlg.rules_saved.connect(self._on_visual_rules_saved)
+            dlg.exec()
+            target_model = dlg.current_model or self.current_model
+        finally:
+            dlg.deleteLater()
         self.current_model = target_model
         self._load_models(select_model=target_model)
         self._refresh_rules_table()
@@ -1067,5 +1086,8 @@ class BOMFilterConfigDialog(QDialog):
             filter_manager=self.filter_manager,
             parent=self,
         )
-        dlg.exec()
+        try:
+            dlg.exec()
+        finally:
+            dlg.deleteLater()
 

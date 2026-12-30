@@ -13,9 +13,62 @@ import base64
 import json
 import html as html_lib
 import re
+import sys
 from pathlib import Path
 import markdown
 from markdown.extensions.toc import slugify_unicode
+
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from src.services.guide_topics import LANGS, ROLE_TITLES, load_locales, render_topics  # noqa: E402
+
+GUIDE_START, GUIDE_END = "<!-- GUIDE_TOPICS:START -->", "<!-- GUIDE_TOPICS:END -->"
+
+
+def topics_markdown(topics: list[dict], lang: str) -> str:
+    """One heading per job, one numbered line per button."""
+    lines: list[str] = []
+    for role in ("member", "leader", "everyone"):
+        lines += [f"**{ROLE_TITLES[role][lang]}**", ""]
+        for topic in (t for t in topics if t["role"] == role):
+            title = topic["title"][lang]
+            lines += [f"### {title}", ""]
+            lines += [f"{i}. {step[lang]}" for i, step in enumerate(topic["steps"], start=1)]
+            lines.append("")
+            if topic["image"]:
+                lines += [f"![{title}](images/{topic['image']})", ""]
+    return "\n".join(lines)
+
+
+def write_topics(doc_dir: Path, md_files: dict[str, Path]) -> list[dict]:
+    """Refresh the generated part of each guide and export the topics for other programs."""
+    topics = render_topics(load_locales(Path(__file__).resolve().parents[1] / "locales"))
+    for lang in LANGS:
+        path = md_files[lang]
+        text = path.read_text(encoding="utf-8")
+        head, rest = text.split(GUIDE_START, 1)
+        tail = rest.split(GUIDE_END, 1)[1]
+        path.write_text(
+            f"{head}{GUIDE_START}\n\n{topics_markdown(topics, lang)}\n{GUIDE_END}{tail}", encoding="utf-8"
+        )
+    (doc_dir / "guide_topics.json").write_text(
+        json.dumps(topics, ensure_ascii=False, indent=1) + "\n", encoding="utf-8"
+    )
+    print(f"[+] {len(topics)} step-by-step topics written to 3 guides and guide_topics.json")
+    return topics
+
+
+def search_index(topics: list[dict], bodies: dict[str, str]) -> str:
+    """[{lang, title, anchor, text}] for the search box; the text also matches words typed without accents."""
+    index = []
+    for lang, body in bodies.items():
+        for hid, inner in re.findall(r'<h[23] id="([^"]+)">(.*?)</h[23]>', body, flags=re.S):
+            title = html_lib.unescape(re.sub(r"<[^>]+>", "", inner)).strip()
+            topic = next((t for t in topics if t["title"][lang] == title), None)
+            words = " ".join([title, *topic["keys"], *(s[lang] for s in topic["steps"])]) if topic else title
+            index.append({"l": lang, "t": title, "a": hid, "k": words, "g": 1 if topic else 0})
+    return json.dumps(index, ensure_ascii=False).replace("</", "<\\/")
 
 
 def image_to_base64(img_path: Path) -> str:
@@ -108,10 +161,15 @@ def main() -> None:
     zh_md = doc_dir / "HUONG_DAN_SU_DUNG_ZH.md"
     html_file = doc_dir / "HUONG_DAN_SU_DUNG.html"
 
+    topics = write_topics(doc_dir, {"vi": vi_md, "ja": ja_md, "zh": zh_md})
+
     img_dir = doc_dir / "images"
     html_vi, nav_vi = convert_md_to_html(vi_md, None, "vi")
     html_ja, nav_ja = convert_md_to_html(ja_md, None, "ja")
     html_zh, nav_zh = convert_md_to_html(zh_md, None, "zh")
+
+    avatar_svg = (Path(__file__).resolve().parents[1] / "assets" / "staff_so_sanh_bom.svg").read_text(encoding="utf-8")
+    search_js = search_index(topics, {"vi": html_vi, "ja": html_ja, "zh": html_zh})
 
     # Embed strictly the screenshots referenced by at least one language guide
     referenced_imgs = set(re.findall(r'data-img="([^"]+)"', html_vi + html_ja + html_zh))
@@ -252,6 +310,41 @@ def main() -> None:
             align-items: center;
             gap: 14px;
         }}
+
+        .staff-avatar svg {{ width: 48px; height: 48px; display: block; }}
+        .search-box {{ position: relative; }}
+        .lang-btn {{ white-space: nowrap; }}
+        @media (max-width: 1250px) {{ #nav-title, #lbl-print {{ display: none; }} }}
+        .search-box input {{
+            width: 270px;
+            padding: 8px 12px;
+            border-radius: 6px;
+            border: 1px solid #475569;
+            font-size: 14px;
+        }}
+        #guide-results {{
+            position: absolute;
+            top: 42px;
+            right: 0;
+            width: 420px;
+            max-width: 90vw;
+            max-height: 60vh;
+            overflow-y: auto;
+            background: #FFFFFF;
+            border-radius: 6px;
+            box-shadow: 0 8px 24px rgba(0,0,0,0.25);
+        }}
+        #guide-results a {{
+            display: block;
+            padding: 10px 14px;
+            color: var(--dark);
+            text-decoration: none;
+            border-bottom: 1px solid var(--border);
+        }}
+        #guide-results a:hover, #guide-results a:focus {{ background: #F1F5F9; }}
+        #guide-results a.topic {{ font-weight: 700; }}
+        #guide-results p {{ padding: 10px 14px; margin: 0; color: var(--text-muted); }}
+        @media print {{ .search-box {{ display: none; }} }}
 
         .btn-print {{
             background-color: #334155;
@@ -512,6 +605,7 @@ def main() -> None:
 <body>
     <div class="top-navbar">
         <div class="logo-area">
+            <span class="staff-avatar">{avatar_svg}</span>
             <span class="logo-badge">KYOCERA</span>
             <span id="nav-title">SSBOM MANAGER - SỔ TAY HƯỚNG DẪN SỬ DỤNG</span>
         </div>
@@ -523,6 +617,10 @@ def main() -> None:
         </div>
 
         <div class="top-actions">
+            <div class="search-box">
+                <input id="guide-search" type="search" autocomplete="off" aria-label="Search">
+                <div id="guide-results"></div>
+            </div>
             <button class="btn-print" onclick="window.print()">🖨️ <span id="lbl-print">In PDF (Ctrl+P)</span></button>
         </div>
     </div>
@@ -559,7 +657,50 @@ def main() -> None:
             'zh': '打印PDF (Ctrl+P)'
         }};
 
+        const searchTexts = {{
+            'vi': ['Bạn cần làm gì? Ví dụ: cap nhat bom', 'Không tìm thấy. Thử từ khác ngắn hơn.'],
+            'ja': ['何をしたいですか？ 例: 更新', '見つかりません。短い言葉で試してください。'],
+            'zh': ['您想做什么？例如：更新', '未找到，请尝试更短的词。']
+        }};
+        const SEARCH = {search_js};
+        const fold = s => s.toLowerCase().normalize('NFD').replace(/[\\u0300-\\u036f]/g, '').replace(/đ/g, 'd').normalize('NFC');
+        let guideLang = 'vi';
+        SEARCH.forEach(e => {{ e.k = fold(e.k); e.f = fold(e.t); }});
+        function runSearch() {{
+            const box = document.getElementById('guide-results');
+            const q = fold(document.getElementById('guide-search').value.trim());
+            box.textContent = '';
+            if (!q) return;
+            const words = q.split(/\\s+/);
+            const hits = SEARCH.filter(e => e.l === guideLang && words.every(w => e.k.includes(w)))
+                .map(e => [(e.f.includes(q) ? 4 : 0) + (e.k.includes(q) ? 2 : 0) + e.g, e])
+                .sort((a, b) => b[0] - a[0]).slice(0, 8);
+            hits.forEach(([, e]) => {{
+                const a = document.createElement('a');
+                a.href = '#' + e.a;
+                a.textContent = e.t;
+                if (e.g) a.className = 'topic';
+                a.onclick = () => {{ box.textContent = ''; }};
+                box.appendChild(a);
+            }});
+            if (!hits.length) {{
+                const p = document.createElement('p');
+                p.textContent = searchTexts[guideLang][1];
+                box.appendChild(p);
+            }}
+        }}
+        document.getElementById('guide-search').addEventListener('input', runSearch);
+        document.getElementById('guide-search').addEventListener('keydown', ev => {{
+            const first = document.querySelector('#guide-results a');
+            if (ev.key === 'Enter' && first) first.click();
+            if (ev.key === 'Escape') {{ ev.target.value = ''; runSearch(); }}
+        }});
+        document.getElementById('guide-search').placeholder = searchTexts.vi[0];
+
         function switchLanguage(lang) {{
+            guideLang = lang;
+            document.getElementById('guide-search').placeholder = searchTexts[lang][0];
+            runSearch();
             document.querySelectorAll('.lang-section').forEach(el => el.classList.remove('active'));
             document.querySelectorAll('.lang-btn').forEach(el => el.classList.remove('active'));
 

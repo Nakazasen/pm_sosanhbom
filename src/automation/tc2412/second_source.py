@@ -268,13 +268,13 @@ def resolve_second_source_bolocbom_model(
     sub_up = (sub_item_name or "").upper()
 
     if "DLP" in combined:
-        if "(K" in combined or " K " in combined or sub_up.endswith(" K"):
+        if re.search(r"(?:\(\s*K\s*\)|(?<![A-Z0-9])K(?![A-Z0-9]))", sub_up) or re.search(r"(?:\(\s*K\s*\)|(?<![A-Z0-9])K(?![A-Z0-9]))", combined):
             return "DLPKCAO"
-        if "(M" in combined or " M " in combined or sub_up.endswith(" M"):
+        if re.search(r"(?:\(\s*M\s*\)|(?<![A-Z0-9])M(?![A-Z0-9]))", sub_up) or re.search(r"(?:\(\s*M\s*\)|(?<![A-Z0-9])M(?![A-Z0-9]))", combined):
             return "DLPMCAO"
-        if "(C" in combined or " C " in combined or sub_up.endswith(" C"):
+        if re.search(r"(?:\(\s*C\s*\)|(?<![A-Z0-9])C(?![A-Z0-9]))", sub_up) or re.search(r"(?:\(\s*C\s*\)|(?<![A-Z0-9])C(?![A-Z0-9]))", combined):
             return "DLPCCAO"
-        if "(Y" in combined or " Y " in combined or sub_up.endswith(" Y"):
+        if re.search(r"(?:\(\s*Y\s*\)|(?<![A-Z0-9])Y(?![A-Z0-9]))", sub_up) or re.search(r"(?:\(\s*Y\s*\)|(?<![A-Z0-9])Y(?![A-Z0-9]))", combined):
             return "DLPY"
 
     if "LSU" in combined:
@@ -1040,8 +1040,8 @@ def download_unit_raw_from_tc(
                         try:
                             shutil.move(str(f), str(moved_cand))
                             cand_files.append(moved_cand)
-                        except Exception:
-                            pass
+                        except Exception as mv_exc:
+                            logger.debug("Deferred move of Second Source download %s: %s", f.name, mv_exc)
             if cand_files:
                 cand = cand_files[0]
                 curr_size = cand.stat().st_size
@@ -1128,7 +1128,7 @@ def prepare_second_source_standalone_rows(
         finally:
             wb.close()
 
-        if apply_bolocbom and prune_electrical and unit.boloc_model:
+        if apply_bolocbom and unit.boloc_model:
             from src.core.model_pruner import ModelPruner
 
             live_pruner = ModelPruner(use_db=True)

@@ -185,7 +185,7 @@ def _is_bom_machine_dir(p: Path) -> bool:
     low = p.name.lower()
     if low.endswith("_bom"):
         return False
-    if re.match(r"^(110|T10)[A-Z0-9]{4,}", p.name.upper()):
+    if re.match(r"^(110|120|T10|T20|3V|TV)[A-Z0-9]{4,}", p.name.upper()):
         return True
     if (p / PROJECT_STATE_FILENAME).is_file():
         return True
@@ -459,30 +459,62 @@ def execute_undo_plans(
         restored_r3: Path | None = None
         restored_members: list[Path] = []
         archived_boms: list[Path] = []
+        move_journal: list[tuple[Path, Path]] = []
+
+        # Pre-flight write-lock probe on all files to be moved (catches locks without ~$ sentinel)
+        probe_targets: list[Path] = []
+        if archive_master_bom:
+            probe_targets.extend(fresh.master_bom_files)
+        probe_targets.extend(fresh.member_files)
+        probe_targets.extend(fresh.plm_files)
+        probe_targets.extend(fresh.r3_files)
+        locked_probe = None
+        for tf in probe_targets:
+            if tf.is_file():
+                try:
+                    with open(tf, "r+b"):
+                        pass
+                except OSError as lock_exc:
+                    locked_probe = (tf.name, str(lock_exc))
+                    break
+        if locked_probe is not None:
+            result.errors.append(
+                (fresh.machine_code, f"File đang bị khóa / không thể di chuyển ({locked_probe[0]}): {locked_probe[1]}")
+            )
+            continue
+
+        archived_cnt_this = 0
+        moved_member_this = 0
+        moved_plm_r3_this = 0
 
         try:
             if archive_master_bom and fresh.master_bom_files:
                 for bom_f in fresh.master_bom_files:
-                    archived_boms.append(_archive_master_bom_to_old(bom_f, capnhat_old_dir))
-                    result.archived_bom_count += 1
+                    dest_bom = _archive_master_bom_to_old(bom_f, capnhat_old_dir)
+                    move_journal.append((bom_f, dest_bom))
+                    archived_boms.append(dest_bom)
+                    archived_cnt_this += 1
 
             for mf in fresh.member_files:
                 dest_mf = m_dir / mf.name
                 shutil.move(str(mf), str(dest_mf))
+                move_journal.append((mf, dest_mf))
                 restored_members.append(dest_mf)
-                result.moved_member_count += 1
+                moved_member_this += 1
 
             for pf in fresh.plm_files:
                 dest_pf = m_dir / pf.name
                 shutil.move(str(pf), str(dest_pf))
+                move_journal.append((pf, dest_pf))
                 restored_plm = dest_pf
-                result.moved_plm_r3_count += 1
+                moved_plm_r3_this += 1
 
             for rf in fresh.r3_files:
                 dest_rf = m_dir / rf.name
                 shutil.move(str(rf), str(dest_rf))
+                move_journal.append((rf, dest_rf))
                 restored_r3 = dest_rf
-                result.moved_plm_r3_count += 1
+                moved_plm_r3_this += 1
 
             state_file = m_dir / PROJECT_STATE_FILENAME
             if state_file.is_file():
@@ -494,6 +526,9 @@ def execute_undo_plans(
                     meta["bom_output_file"] = ""
                 _write_project_meta_atomic(m_dir, meta)
 
+            result.archived_bom_count += archived_cnt_this
+            result.moved_member_count += moved_member_this
+            result.moved_plm_r3_count += moved_plm_r3_this
             result.restored_by_code[fresh.machine_code] = {
                 "machine_dir": m_dir,
                 "plm_file": restored_plm,
@@ -504,7 +539,14 @@ def execute_undo_plans(
             }
             result.ok_codes.append(fresh.machine_code)
         except Exception as exc:
-            logger.error("Undo failed for %s (%s): %s", fresh.machine_code, m_dir, exc)
+            logger.error("Undo failed for %s (%s): %s — rolling back %d moves", fresh.machine_code, m_dir, exc, len(move_journal))
+            for orig_src, moved_dst in reversed(move_journal):
+                try:
+                    if moved_dst.exists() and not orig_src.exists():
+                        orig_src.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.move(str(moved_dst), str(orig_src))
+                except Exception as rb_exc:
+                    logger.error("Rollback failed (%s -> %s): %s", moved_dst, orig_src, rb_exc)
             result.errors.append((fresh.machine_code, str(exc)))
 
     return result

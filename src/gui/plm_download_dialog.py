@@ -152,6 +152,15 @@ def sanitize_model_folder_name(model_name: str | None) -> str:
     return re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", clean).strip(" .")
 
 
+def unfiltered_reason(model_name: str) -> str:
+    """Explain why no rule was applied: confirmed by the user, or no rule set known."""
+    from src.core.bom_filter_manager import get_bom_filter_manager
+
+    confirmed = get_bom_filter_manager().is_filter_disabled(model_name)
+    key = "plm_download.unfiltered_confirmed" if confirmed else "plm_download.unfiltered_no_rules"
+    return t(key, model=model_name)
+
+
 def is_multi_model_batch(part_models: Sequence[str | None]) -> bool:
     """Return True when a batch contains at least 2 distinct detected model names."""
     distinct = {normalize_model_key(m) for m in part_models if sanitize_model_folder_name(m)}
@@ -1295,6 +1304,8 @@ class UnifiedBOMDownloadWorker(QObject):
         self._detected_model_cache: Dict[str, str] = {}
         self._multi_model_batch_flag: Optional[bool] = None
         self._has_any_dict_model_flag: Optional[bool] = None
+        # Part -> reason, for PLM files delivered without BolocBom filtering although it was requested
+        self._unfiltered_parts: Dict[str, str] = {}
 
     @pyqtSlot()
     def run(self) -> None:
@@ -1405,6 +1416,16 @@ class UnifiedBOMDownloadWorker(QObject):
             except OSError as rm_err:
                 logger.debug("Could not remove outer file %s after model-subdir fallback: %s", file_path, rm_err)
         return dest_path, removed_outer
+
+    def _saved_location_lines(self) -> List[str]:
+        """Return one line per folder with the full path and the files that ended up there."""
+        by_folder: Dict[str, List[str]] = {}
+        for act in self.sync_summary.actions:
+            saved = act.dest_path or act.source_path
+            names = by_folder.setdefault(str(saved.parent), [])
+            if saved.name not in names:
+                names.append(saved.name)
+        return [f"   • {folder}  →  {', '.join(names)}" for folder, names in by_folder.items()]
 
     def _route_downloaded_file(
         self,
@@ -1676,7 +1697,7 @@ class UnifiedBOMDownloadWorker(QObject):
                         rows_14 = prepare_second_source_standalone_rows(
                             staged_unit_bak,
                             u,
-                            prune_electrical=self.tc_auto_standardize,
+                            prune_electrical=False,
                             apply_bolocbom=self.apply_bolocbom,
                         )
                         sub_bak_dir.mkdir(parents=True, exist_ok=True)
@@ -1698,7 +1719,7 @@ class UnifiedBOMDownloadWorker(QObject):
                     rows_14 = prepare_second_source_standalone_rows(
                         raw_unit_bak,
                         u,
-                        prune_electrical=self.tc_auto_standardize,
+                        prune_electrical=False,
                         apply_bolocbom=self.apply_bolocbom,
                     )
                 self._second_source_mem_cache[cache_key] = rows_14
@@ -1833,7 +1854,7 @@ class UnifiedBOMDownloadWorker(QObject):
                     orig_c, final_c = standardize_plm_file(
                         raw_file,
                         tmp_target,
-                        prune_electrical=self.tc_auto_standardize,
+                        prune_electrical=False,
                         validate_item_names=True,
                         on_cm0_filtered=_emit_cm0_filter_log,
                         expected_part_codes=(part,),
@@ -2179,7 +2200,7 @@ class UnifiedBOMDownloadWorker(QObject):
                 orig_c, final_c = standardize_plm_file(
                     raw_source,
                     staged_dest,
-                    prune_electrical=self.tc_auto_standardize,
+                    prune_electrical=False,
                     validate_item_names=True,
                     on_cm0_filtered=_emit_cm0_filter_log,
                     expected_part_codes=(part,),
@@ -2273,12 +2294,16 @@ class UnifiedBOMDownloadWorker(QObject):
                     )
 
             # Apply BolocBom model filtering if requested (strictly fail-closed when model unknown)
+            # The only rows removed here are those named by a BolocBom rule, so the result is identical
+            # to downloading the full BOM and running the standalone filter afterwards.
+            self._unfiltered_parts.pop(part, None)
             if self.apply_bolocbom and target_dest.exists() and self.tc_auto_standardize:
                 if not part_model or part_model.strip().lower() == "raw":
                     logger.warning(
                         "Skipped BolocBom filtering for %s: machine model could not be identified (fail-closed raw mode).",
                         part,
                     )
+                    self._unfiltered_parts[part] = t("plm_download.unfiltered_unknown_model")
                     self.log_message.emit(
                         t("plm_download.worker_log_bolocbom_skipped_unknown", part=part)
                     )
@@ -2307,6 +2332,7 @@ class UnifiedBOMDownloadWorker(QObject):
                                 )
                             )
                         else:
+                            self._unfiltered_parts[part] = unfiltered_reason(part_model)
                             self.log_message.emit(
                                 t(
                                     "plm_download.worker_log_bolocbom_no_rules",
@@ -2315,6 +2341,8 @@ class UnifiedBOMDownloadWorker(QObject):
                                 )
                             )
                     except Exception as prune_err:
+                        logger.error("BolocBom filtering failed for %s: %s", part, prune_err, exc_info=True)
+                        self._unfiltered_parts[part] = sanitize_error_for_user(prune_err)
                         self.log_message.emit(
                             t(
                                 "plm_download.worker_log_bolocbom_warn",
@@ -2433,6 +2461,7 @@ class UnifiedBOMDownloadWorker(QObject):
         self.dest_dir.mkdir(parents=True, exist_ok=True)
         self.sync_summary = BOMSyncSummary()
         self._second_source_mem_cache.clear()
+        self._unfiltered_parts.clear()
         self._detected_model_cache.clear()
         self._multi_model_batch_flag = None
         self._has_any_dict_model_flag = None
@@ -2815,6 +2844,21 @@ class UnifiedBOMDownloadWorker(QObject):
                     count=len(self.sync_summary.inheritance_update_targets),
                 )
             )
+
+        locations = self._saved_location_lines()
+        if locations:
+            self.log_message.emit(t("plm_download.saved_locations"))
+            for line in locations:
+                self.log_message.emit(line)
+            summary_lines.append(t("plm_download.saved_locations"))
+            summary_lines.extend(locations[:8])
+            if len(locations) > 8:
+                summary_lines.append(f"   … (+{len(locations) - 8})")
+        if self._unfiltered_parts:
+            summary_lines.append(
+                t("plm_download.worker_summary_unfiltered", count=len(self._unfiltered_parts))
+            )
+            summary_lines.extend(f"   - {p}: {why}" for p, why in self._unfiltered_parts.items())
 
         full_summary = "\n".join(summary_lines)
 
@@ -3421,19 +3465,15 @@ class BOMScanDialog(QDialog):
         return self.selected_parts
 
 
-class NoScrollComboBox(QComboBox):
-    """QComboBox that ignores mouse wheel scrolling when closed.
+from src.gui.styles.widgets import NoScrollComboBox as _BaseNoScrollComboBox
 
-    Prevents accidental item switching when scrolling through the dialog with the mouse wheel.
-    The user must explicitly click to open the dropdown and select an item.
-    """
+
+class NoScrollComboBox(_BaseNoScrollComboBox):
+    """QComboBox with StrongFocus that ignores mouse wheel scrolling when closed."""
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-
-    def wheelEvent(self, e):
-        e.ignore()
 
 
 class PLMDownloadDialog(QDialog):
@@ -3592,45 +3632,39 @@ class PLMDownloadDialog(QDialog):
         super().closeEvent(event)
 
     def _clean_up_thread(self) -> None:
-        """Safely stop and release worker and thread resources."""
-        thread = getattr(self, "thread", None)
-        if thread is not None:
-            if hasattr(thread, "isRunning") and hasattr(thread, "quit"):
-                try:
-                    if thread.isRunning():
-                        thread.quit()
-                        if hasattr(thread, "wait"):
-                            finished_clean = thread.wait(3000)
-                            if not finished_clean and thread.isRunning():
-                                # Thread still running (e.g. hung in COM / network call).
-                                # Keep reference alive in _stale_threads so Python GC does not invoke
-                                # C++ destructor while thread is active, which would cause qFatal abort.
-                                if not hasattr(self, "_stale_threads"):
-                                    self._stale_threads = []
-                                self._stale_threads.append(thread)
-                                thread.finished.connect(
-                                    lambda t_ref=thread: self._stale_threads.remove(t_ref)
-                                    if hasattr(self, "_stale_threads") and t_ref in self._stale_threads
-                                    else None
-                                )
-                                self.thread = None
-                except Exception:
-                    pass
-            if self.thread is not None and hasattr(thread, "deleteLater"):
-                try:
-                    thread.deleteLater()
-                except Exception:
-                    pass
-            self.thread = None
+        """Safely stop or detach worker and thread resources without qFatal aborts."""
+        from src.gui.async_scan import detach_running_qthread
 
+        thread = getattr(self, "thread", None)
         worker = getattr(self, "worker", None)
+        self.thread = None
+        self.worker = None
+
+        sigs = []
         if worker is not None:
-            if hasattr(worker, "deleteLater"):
-                try:
-                    worker.deleteLater()
-                except Exception:
-                    pass
-            self.worker = None
+            for s_name in ("progress", "log_message", "finished"):
+                if hasattr(worker, s_name):
+                    sigs.append(getattr(worker, s_name))
+            if hasattr(worker, "cancel"):
+                cancel_fn = worker.cancel
+            else:
+                cancel_fn = None
+        else:
+            cancel_fn = None
+
+        if thread is not None:
+            detach_running_qthread(
+                thread,
+                cancel_fn=cancel_fn,
+                wait_ms=1500,
+                signals=sigs,
+                keepalive_objects=(worker,) if worker is not None else (),
+            )
+        elif worker is not None:
+            try:
+                worker.deleteLater()
+            except Exception:
+                pass
 
     def _on_thread_finished(self) -> None:
         """Slot invoked when QThread finishes its event loop."""
@@ -5376,6 +5410,12 @@ class PLMDownloadDialog(QDialog):
             )
             return
 
+        if mode != MODE_SAP and self.chk_standardize.isChecked() and self.chk_apply_bolocbom.isChecked():
+            from src.gui.rule_set_confirm_dialog import confirm_rule_sets
+
+            if not confirm_rule_sets(self, self._build_current_part_model_map().values()):
+                return
+
         tc_account = self.combo_account.currentText().split(":")[0].strip()
         tc_auto_std = self.chk_standardize.isChecked()
 
@@ -5815,19 +5855,12 @@ class PLMDownloadDialog(QDialog):
         msg_box.exec()
 
         if msg_box.clickedButton() == btn_open:
-            from src.gui.bom_update_dialog import BOMUpdateDialog
+            from src.gui.bom_batch_update_dialog import BOMBatchUpdateDialog
 
-            for act in unique_actions:
-                dlg = BOMUpdateDialog(
-                    parent=self,
-                    initial_dir=act.target_dir,
-                    initial_bom_file=act.existing_bom_output,
-                )
-                try:
-                    dlg.exec()
-                finally:
-                    dlg.deleteLater()
-
-
-# Backwards compatibility alias
-BOMDownloadDialog = PLMDownloadDialog
+            dlg = BOMBatchUpdateDialog(
+                self, machine_dirs=[act.target_dir for act in unique_actions if act.target_dir is not None]
+            )
+            try:
+                dlg.exec()
+            finally:
+                dlg.deleteLater()

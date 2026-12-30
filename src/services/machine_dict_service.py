@@ -81,8 +81,83 @@ class MachineDictService:
         self._is_loaded = False
         self._is_custom_path = excel_path is not None
 
-    def _rebuild_indices(self, machines: list[MachineInfo]) -> None:
+    def _merge_custom_codes_from_settings(self, machines: list[MachineInfo]) -> list[MachineInfo]:
+        """Overlay offline custom_model_codes from local settings.json onto loaded machine records."""
+        cfg_path = self._get_local_settings_path()
+        if not safe_exists(cfg_path):
+            return machines
+        try:
+            with open(cfg_path, "r", encoding="utf-8") as f:
+                cfg = json.load(f)
+            custom_map = cfg.get("custom_model_codes")
+            if not isinstance(custom_map, dict) or not custom_map:
+                return machines
+            by_key: dict[str, MachineInfo] = {
+                re.sub(r"\s+", "", (m.machine_name or "").strip()).lower(): m
+                for m in machines
+            }
+            for raw_model, raw_codes in custom_map.items():
+                clean_m = re.sub(r"\s+", "", str(raw_model or "").strip())
+                if not clean_m or not isinstance(raw_codes, list):
+                    continue
+                codes_clean = [str(c).strip().upper() for c in raw_codes if str(c or "").strip()]
+                if not codes_clean:
+                    continue
+                m_key = clean_m.lower()
+                if m_key in by_key:
+                    existing = by_key[m_key]
+                    ex_set = {c.strip().upper() for c in existing.machine_codes}
+                    for code in codes_clean:
+                        if code not in ex_set:
+                            existing.machine_codes.append(code)
+                            ex_set.add(code)
+                else:
+                    new_info = MachineInfo(
+                        machine_name=clean_m,
+                        machine_codes=list(dict.fromkeys(codes_clean)),
+                    )
+                    machines.append(new_info)
+                    by_key[m_key] = new_info
+        except Exception as exc:
+            logger.debug("Could not merge custom_model_codes from %s: %s", cfg_path, exc)
+        return machines
+
+    def _merge_custom_code_in_memory(
+        self,
+        clean_m: str,
+        cleaned_code: str,
+        *,
+        variant: str = "",
+        brand_segment: str = "",
+        specs: str = "",
+    ) -> None:
+        # Immediately add (clean_m, cleaned_code) to in-memory indices for offline lookups
+        machines = list(self._machines)
+        m_key = clean_m.lower()
+        target = next(
+            (m for m in machines if re.sub(r"\s+", "", (m.machine_name or "").strip()).lower() == m_key),
+            None,
+        )
+        if target is not None:
+            if cleaned_code not in {c.strip().upper() for c in target.machine_codes}:
+                target.machine_codes.append(cleaned_code)
+        else:
+            machines.append(
+                MachineInfo(
+                    machine_name=clean_m,
+                    variant=variant,
+                    brand_segment=brand_segment,
+                    machine_codes=[cleaned_code],
+                    specs=specs,
+                )
+            )
+        self._rebuild_indices(machines, include_local_custom=False)
+        self._is_loaded = True
+
+    def _rebuild_indices(self, machines: list[MachineInfo], *, include_local_custom: bool = True) -> None:
         """Build 4-char exact and 3-char series lookup indices without silent collision overwrites."""
+        if include_local_custom:
+            machines = self._merge_custom_codes_from_settings(list(machines))
         code_to_machines: dict[str, list[MachineInfo]] = {}
         code3_to_machines: dict[str, list[MachineInfo]] = {}
         code_to_machine: dict[str, MachineInfo] = {}
@@ -366,6 +441,13 @@ class MachineDictService:
         if not self._is_custom_path and self._load_from_json():
             return True
 
+        # Even if both Excel and JSON cache are absent, load offline custom_model_codes from settings.json
+        offline_machines = self._merge_custom_codes_from_settings([])
+        if offline_machines:
+            self._rebuild_indices(offline_machines, include_local_custom=False)
+            self._is_loaded = True
+            return True
+
         logger.warning("Machine dictionary file does not exist: %s and no local cache found", self.excel_path)
         return False
 
@@ -475,10 +557,12 @@ class MachineDictService:
 
         all_codes = self._code_to_machines or {k: [v] for k, v in self._code_to_machine.items()}
 
-        # Strategy 1: Exact anchored 4-char code at [2:6], [0:4], or [1:5]
+        # Strategy 1: Exact anchored 4-char code at [2:6], [3:7] (for 110/120/T10/T20 + 0xxx), [0:4], or [1:5]
         anchored_candidates: list[str] = []
         if len(clean_mat) >= 6:
             anchored_candidates.append(clean_mat[2:6])
+        if len(clean_mat) >= 7 and clean_mat[:3] in ("110", "120", "T10", "T20"):
+            anchored_candidates.append(clean_mat[3:7])
         if len(clean_mat) >= 4:
             anchored_candidates.append(clean_mat[:4])
         if len(clean_mat) >= 5:
@@ -500,7 +584,12 @@ class MachineDictService:
                     cands = [self._code_to_machine[prefixed_code]]
                 return self._resolve_candidates(cands, hint_path)
 
-        # Strategy 3: Unanchored substring fallback for freeform strings (longer & non-'0'-prefixed first)
+        # Strategy 3: Unanchored substring fallback strictly for freeform labels —
+        # NEVER match arbitrary substrings inside structured Kyocera machine/unit codes
+        # (e.g. 110C990C0V, T10Z9902Y4) which must fail closed when their anchored prefix is unregistered.
+        if re.match(r"^(?:110|120|T10|T20|3V|TV|31|T1)[A-Z0-9]{7,}$", clean_mat):
+            return None
+
         ordered_codes = sorted(all_codes.keys(), key=lambda c: (-len(c), c.startswith("0"), c))
         saw_ambiguous_exact = False
         for code in ordered_codes:
@@ -896,6 +985,9 @@ class MachineDictService:
                 logger.info("Saved code '%s' for model '%s' to %s", cleaned_code, clean_m, cfg_path)
         except Exception as exc:
             logger.warning("Could not persist code to %s: %s", cfg_path, exc)
+
+        # Immediately reflect the added code in in-memory indices so offline callers see it right away
+        self._merge_custom_code_in_memory(clean_m, cleaned_code, variant=variant, brand_segment=brand_segment, specs=specs)
 
         # 2. Try 2-way write-back to file_loaimay_nhommail.xlsx if accessible
         if self.excel_path.exists():
