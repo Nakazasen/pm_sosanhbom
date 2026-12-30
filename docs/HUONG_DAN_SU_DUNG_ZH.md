@@ -1,4 +1,4 @@
-# SSBOM Manager 使用指南 (v1.3.0)
+# SSBOM Manager 使用指南 (v1.3.1)
 
 SSBOM Manager 用于协助制造技术部 (PE) 完成作业指示书 (CTTT) 零件分工录入、从 Teamcenter (PLM) 与 SAP R3 获取并筛选 BOM、生成总 BOM 对比表以及通过 Outlook 发送确认邮件。
 
@@ -312,10 +312,10 @@ SSBOM Manager 用于协助制造技术部 (PE) 完成作业指示书 (CTTT) 零�
 打开公司共享目录，双击运行以下安装程序：
 
 ```
-\\fstvn01.kdtvn.local\Data\00_KDTVN Common(KDTVN共通)\⑤Production Engineering(製造技術)\Hang muc can luu\Vinh\Pm_sosanhBOM\SSBOM_Manager_Setup_1.3.0.exe
+\\fstvn01.kdtvn.local\Data\00_KDTVN Common(KDTVN共通)\⑤Production Engineering(製造技術)\Hang muc can luu\Vinh\Pm_sosanhBOM\SSBOM_Manager_Setup_1.3.1.exe
 ```
 
-按界面提示一路点击 **Next** 即可完成（无需电脑管理员权限）。安装完毕后从桌面图标启动软件，右下角显示 `v1.3.0` 即表示安装成功。
+按界面提示一路点击 **Next** 即可完成（无需电脑管理员权限）。安装完毕后从桌面图标启动软件，右下角显示 `v1.3.1` 即表示安装成功。
 
 ### 1.2 更新至新版本
 
@@ -335,7 +335,7 @@ SSBOM Manager 用于协助制造技术部 (PE) 完成作业指示书 (CTTT) 零�
 
 - 顶部是菜单栏（**系统**、**工作区**、**语言 (Language)**、**帮助**）和常用功能快捷工具栏。
 - 中间是两个主要工作标签页：**组长**（步骤 1 到步骤 4）和 **工序成员**。
-- 底部状态栏显示查看运行记录的 **运行日志** (`Ctrl+L`)、TC24 / SAP R3 状态提示以及版本号 `v1.3.0`。
+- 底部状态栏显示查看运行记录的 **运行日志** (`Ctrl+L`)、TC24 / SAP R3 状态提示以及版本号 `v1.3.1`。
 
 如使用中遇到异常报错，只需点击菜单 **帮助 > 发送诊断错误日志至共享服务器 (00_KDTVN Common)**，即可一键把错误记录发给支持人员排查。
 

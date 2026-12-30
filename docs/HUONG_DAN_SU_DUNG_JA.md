@@ -1,4 +1,4 @@
-# SSBOM Manager 使用手順書 (v1.3.0)
+# SSBOM Manager 使用手順書 (v1.3.1)
 
 SSBOM Manager は、製造技術部 (PE) における作業指示書 (CTTT) 部品の担当割当・入力、Teamcenter (PLM) および SAP R3 からの BOM 取得・フィルタリング、マスター BOM の一括作成、Outlook での確認メール送信をまとめて行える業務ツールです。
 
@@ -312,10 +312,10 @@ PC に Microsoft Excel が入っており、社内ネットワークに接続で
 社内共有フォルダにある以下のインストーラーを実行してください。
 
 ```
-\\fstvn01.kdtvn.local\Data\00_KDTVN Common(KDTVN共通)\⑤Production Engineering(製造技術)\Hang muc can luu\Vinh\Pm_sosanhBOM\SSBOM_Manager_Setup_1.3.0.exe
+\\fstvn01.kdtvn.local\Data\00_KDTVN Common(KDTVN共通)\⑤Production Engineering(製造技術)\Hang muc can luu\Vinh\Pm_sosanhBOM\SSBOM_Manager_Setup_1.3.1.exe
 ```
 
-画面の案内に沿って **Next** を進めるだけで完了します（管理者権限は不要です）。インストール後にデスクトップのアイコンから起動し、ウィンドウ右下に `v1.3.0` と表示されていれば準備完了です。
+画面の案内に沿って **Next** を進めるだけで完了します（管理者権限は不要です）。インストール後にデスクトップのアイコンから起動し、ウィンドウ右下に `v1.3.1` と表示されていれば準備完了です。
 
 ### 1.2 新しいバージョンへの更新
 
@@ -335,7 +335,7 @@ PC に Microsoft Excel が入っており、社内ネットワークに接続で
 
 - 上段にはメニューバー（**システム**、**ワークスペース**、**言語 (Language)**、**ヘルプ**）と、よく使う機能を開くツールバーがあります。
 - 中央には **リーダー**（ステップ 1 から 4）と **工程メンバー** の 2 つのタブがあります。
-- 下段のステータスバーには、処理履歴を見る **動作ログ** (`Ctrl+L`)、TC24 / SAP R3 の接続表示、現在のバージョン `v1.3.0` が表示されます。
+- 下段のステータスバーには、処理履歴を見る **動作ログ** (`Ctrl+L`)、TC24 / SAP R3 の接続表示、現在のバージョン `v1.3.1` が表示されます。
 
 もしソフトの動作中にエラーが出た場合は、メニューの **ヘルプ > 診断エラーログを共有サーバーへ送信 (00_KDTVN Common)** を押すだけで担当者に状況を送れます。
 

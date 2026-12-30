@@ -12,6 +12,7 @@ Provides:
 from __future__ import annotations
 
 import logging
+import os
 import sys
 from pathlib import Path
 from typing import Any, Optional
@@ -44,6 +45,7 @@ from src.core.path_utils import (
     safe_is_dir,
     safe_is_file,
 )
+from src.gui.async_scan import finish_background_jobs
 from src.gui.guide_panel import AVATAR_FILE, GuidePanel
 from src.gui.leader_view import LeaderWorkspaceView
 from src.gui.member_view import MemberWorkspaceView
@@ -1222,7 +1224,11 @@ def main() -> None:
     app = QApplication(sys.argv)
     window = SSBOMMainWindow()
     window.show()
-    sys.exit(app.exec())
+    exit_code = app.exec()
+    # A NAS scan still running here made the normal teardown hang or crash, so end the process directly.
+    finish_background_jobs()
+    logging.shutdown()
+    os._exit(exit_code)
 
 
 if __name__ == "__main__":

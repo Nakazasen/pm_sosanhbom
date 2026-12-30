@@ -32,7 +32,7 @@ logging.basicConfig(
 logger = logging.getLogger("package_app")
 
 APP_NAME = "SSBOM_Manager"
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.3.1"
 DEFAULT_MIN_APP_VERSION = "1.0.0"
 
 KNOWN_ISCC_PATHS = [

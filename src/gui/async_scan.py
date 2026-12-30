@@ -22,6 +22,24 @@ _DETACHED_QTHREADS_LOCK = threading.Lock()
 _DETACHED_QTHREADS: set[QThread] = set()
 _DETACHED_KEEPALIVE: set[QObject] = set()
 
+_UNFINISHED_JOBS_LOCK = threading.Lock()
+_unfinished_jobs = 0  # pool jobs that may be writing files; scans that only read are not counted
+
+
+def _count_unfinished_job(step: int) -> None:
+    global _unfinished_jobs
+    with _UNFINISHED_JOBS_LOCK:
+        _unfinished_jobs += step
+
+
+def finish_background_jobs(scan_grace_ms: int = 1500) -> None:
+    """Before the process ends: let jobs that write files finish, but do not wait for read-only NAS scans."""
+    pool = QThreadPool.globalInstance()
+    if pool.waitForDone(scan_grace_ms):
+        return
+    while _unfinished_jobs > 0 and not pool.waitForDone(200):
+        pass
+
 
 def is_qthread_running(thread: QThread | None) -> bool:
     """Safely check QThread.isRunning() without raising RuntimeError on deleted C++ wrappers."""
@@ -224,8 +242,10 @@ class _ScanRunnable(QRunnable):
         gen_id: int,
         fn: Callable[[], Any],
         controller: GenerationalScanController,
+        must_finish: bool = False,
     ) -> None:
         super().__init__()
+        self._must_finish = must_finish
         # Let QThreadPool own and destroy the C++ QRunnable AFTER run() returns.
         self.setAutoDelete(True)
         self._gen_id = gen_id
@@ -255,6 +275,8 @@ class _ScanRunnable(QRunnable):
                     pass
         finally:
             ctrl._mark_task_done(self._gen_id, emitted)
+            if self._must_finish:
+                _count_unfinished_job(-1)
 
 
 class GenerationalScanController(QObject):
@@ -347,15 +369,21 @@ class GenerationalScanController(QObject):
         on_error: Callable[[str], None] | None = None,
     ) -> int:
         """Submit ``fn`` to ``QThreadPool.globalInstance()`` with a fresh generation id."""
-        return self.submit_cancellable(lambda _is_cancelled: fn(), on_result=on_result, on_error=on_error)
+        return self.submit_cancellable(
+            lambda _is_cancelled: fn(), on_result=on_result, on_error=on_error, must_finish=True
+        )
 
     def submit_cancellable(
         self,
         fn_with_cancel: Callable[[Callable[[], bool]], Any],
         on_result: Callable[[Any], None],
         on_error: Callable[[str], None] | None = None,
+        must_finish: bool = False,
     ) -> int:
-        """Submit ``fn_with_cancel(is_cancelled)`` to ``QThreadPool`` with cooperative cancellation."""
+        """Submit ``fn_with_cancel(is_cancelled)`` to ``QThreadPool`` with cooperative cancellation.
+
+        ``must_finish`` marks a job that writes files: closing the program waits for it.
+        """
         with self._lock:
             if self._disposed:
                 return self._generation
@@ -370,7 +398,10 @@ class GenerationalScanController(QObject):
             gen_id=gen_id,
             fn=lambda f=fn_with_cancel, cc=cancel_check: f(cc),
             controller=self,
+            must_finish=must_finish,
         )
+        if must_finish:
+            _count_unfinished_job(1)
         QThreadPool.globalInstance().start(runnable)
         return gen_id
 

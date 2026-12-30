@@ -1,4 +1,4 @@
-# Hướng dẫn sử dụng SSBOM Manager (v1.3.0)
+# Hướng dẫn sử dụng SSBOM Manager (v1.3.1)
 
 SSBOM Manager giúp bộ phận Kỹ thuật chế tạo (PE) phân công nhập linh kiện CTTT, tải và lọc BOM từ Teamcenter (PLM) cùng SAP R3, gộp thành file Excel so sánh BOM Tổng và gửi báo cáo qua Outlook.
 
@@ -312,10 +312,10 @@ Máy tính của bạn chỉ cần cài sẵn Microsoft Excel, kết nối mạn
 Mở thư mục mạng chung của phòng và chạy file cài đặt theo đường dẫn sau:
 
 ```
-\\fstvn01.kdtvn.local\Data\00_KDTVN Common(KDTVN共通)\⑤Production Engineering(製造技術)\Hang muc can luu\Vinh\Pm_sosanhBOM\SSBOM_Manager_Setup_1.3.0.exe
+\\fstvn01.kdtvn.local\Data\00_KDTVN Common(KDTVN共通)\⑤Production Engineering(製造技術)\Hang muc can luu\Vinh\Pm_sosanhBOM\SSBOM_Manager_Setup_1.3.1.exe
 ```
 
-Làm theo các bước bấm **Next** cho tới khi hoàn tất (không cần quyền quản trị máy tính). Sau khi cài xong, mở phần mềm từ biểu tượng ngoài màn hình chính. Bạn sẽ thấy số phiên bản `v1.3.0` ở góc dưới bên phải cửa sổ.
+Làm theo các bước bấm **Next** cho tới khi hoàn tất (không cần quyền quản trị máy tính). Sau khi cài xong, mở phần mềm từ biểu tượng ngoài màn hình chính. Bạn sẽ thấy số phiên bản `v1.3.1` ở góc dưới bên phải cửa sổ.
 
 ### 1.2 Cập nhật phiên bản mới
 
@@ -335,7 +335,7 @@ Cửa sổ chính chia thành 3 khu vực rõ ràng:
 
 - Hàng trên cùng là thanh menu (**Hệ thống**, **Không gian làm việc**, **Ngôn ngữ**, **Trợ giúp**) và thanh nút mở nhanh các công cụ thường dùng.
 - Giữa màn hình là 2 thẻ làm việc chính: **Trưởng Nhóm** (gồm 4 bước từ Bước 1 đến Bước 4) và **Thành Viên Công Đoạn**.
-- Thanh đáy dưới cùng hiển thị nút **Nhật ký** (`Ctrl+L`) để xem lại tiến trình phần mềm vừa chạy, trạng thái kết nối TC24 / SAP R3 và số phiên bản `v1.3.0`.
+- Thanh đáy dưới cùng hiển thị nút **Nhật ký** (`Ctrl+L`) để xem lại tiến trình phần mềm vừa chạy, trạng thái kết nối TC24 / SAP R3 và số phiên bản `v1.3.1`.
 
 Khi phần mềm gặp lỗi bất thường, bạn vào menu **Trợ giúp > Gửi nhật ký chẩn đoán lỗi về Server (00_KDTVN Common)** để gửi ngay thông tin lỗi cho người phụ trách kỹ thuật kiểm tra.
 

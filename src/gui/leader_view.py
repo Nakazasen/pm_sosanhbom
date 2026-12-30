@@ -12638,6 +12638,7 @@ class LeaderWorkspaceView(QWidget):
                                 jb, cancel_check=is_cancelled
                             ),
                             on_result=lambda _n: None,
+                            must_finish=True,
                         )
                     else:
                         self._persist_step_meta_jobs(save_jobs)
