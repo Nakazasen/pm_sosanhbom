@@ -123,10 +123,12 @@ Trước khi đọc chi tiết, hãy chọn đúng vai trò công việc của b
 ### Tải PLM, R3 và lọc luôn trong một lần
 
 1. Ở Bước 2, bấm **Tải BOM Tự Động (PLM TC24 / SAP R3)** (`Ctrl+D`).
-2. Giữ dấu tích ở ô **Tự động áp dụng Bộ lọc BOM (BolocBom) theo từng loại máy ngay sau khi tải**.
-3. Bấm **Tải đồng thời cả PLM & SAP R3**.
-4. Nếu hiện cửa sổ hỏi bộ luật, xem việc “Chọn bộ luật lọc cho dòng máy mới”.
-5. Chạy xong, đọc phần tóm tắt: mã nào **chưa được lọc** và file nằm ở đường dẫn nào đều ghi rõ ở đó.
+2. Xem ô danh sách mã máy. Còn trống thì copy mã từ Excel rồi bấm **Dán từ Clipboard**.
+3. Giữ dấu tích ở ô **Tự động áp dụng Bộ lọc BOM (BolocBom) theo từng loại máy ngay sau khi tải**.
+4. Bấm **Tải đồng thời cả PLM & SAP R3**.
+5. Nếu hiện cửa sổ hỏi bộ luật, xem việc “Chọn bộ luật lọc cho dòng máy mới”.
+6. Mỗi mã máy mất khoảng 2 phút. Đừng thao tác trên trình duyệt và SAP mà chương trình tự mở.
+7. Chạy xong, đọc phần tóm tắt: mã nào **chưa được lọc** và file nằm ở đường dẫn nào đều ghi rõ ở đó.
 
 ![Tải PLM, R3 và lọc luôn trong một lần](images/g01_plm_download_tc24.png)
 
@@ -282,7 +284,7 @@ Trước khi đọc chi tiết, hãy chọn đúng vai trò công việc của b
 ### Đổi ngôn ngữ, nền sáng hoặc tối
 
 1. Mở menu **Ngôn ngữ** và chọn ngôn ngữ. Màn hình đổi ngay.
-2. Bấm **Đổi Giao Diện Sáng/Tối** (`Ctrl+T`) để đổi nền.
+2. Bấm nút **Giao diện: Sáng [Ctrl+T]** trên thanh công cụ để đổi nền. Tên nút cho biết nền đang dùng.
 
 ### Cập nhật chương trình
 

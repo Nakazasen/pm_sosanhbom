@@ -5,11 +5,12 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-from PyQt6.QtWidgets import QMainWindow, QPushButton
+from PyQt6.QtCore import QTimer
+from PyQt6.QtWidgets import QApplication, QComboBox, QDialog, QMainWindow, QPushButton, QVBoxLayout
 
 from src.core.path_utils import get_asset_path
 from src.gui.app import SSBOMMainWindow
-from src.gui.guide_panel import AVATAR_FILE, SCREEN_TOPICS, GuidePanel, find_control, search_topics
+from src.gui.guide_panel import AVATAR_FILE, SCREEN_TOPICS, GuidePanel, _DialogGuide, find_control, search_topics
 from src.gui.styles import get_theme_manager
 from src.services.guide_topics import GUIDE_TOPICS, LANGS, render_topics
 from src.ui.i18n import get_i18n, t
@@ -88,3 +89,44 @@ def test_main_window_shows_guide_button_first_and_follows_the_screen(qapp, tmp_p
     finally:
         window.close()
     assert get_theme_manager().receivers(get_theme_manager().theme_changed) < before
+
+
+def test_buttons_with_a_number_and_list_choices_are_found(qapp, panel: GuidePanel) -> None:
+    dialog = QDialog()
+    layout = QVBoxLayout(dialog)
+    layout.addWidget(QPushButton(t("bom_batch.run", count=4)))
+    combo = QComboBox()
+    combo.addItem(t("rule_set.no_filter"))
+    layout.addWidget(combo)
+    dialog.setWindowTitle(t("rule_set.title"))
+    dialog.show()
+    try:
+        for control in ("bom_batch.run", "rule_set.no_filter", "rule_set.title"):
+            assert panel.point_at(control), control
+    finally:
+        dialog.close()
+
+
+def test_steps_follow_the_user_into_a_modal_dialog(qapp) -> None:
+    window = QMainWindow()
+    guide = GuidePanel(window)
+    window.show()
+    guide.show_topic("batch_update")
+    dialog = QDialog(window)
+    seen: list[tuple[str | None, bool]] = []
+
+    def look() -> None:
+        guide._on_focus_window(None)
+        guide._on_focus_window(None)  # focus moves often: one helper per dialog
+        helpers = dialog.findChildren(_DialogGuide)
+        seen.extend((h.panel._topic_id, h.isVisible()) for h in helpers)
+        dialog.reject()
+
+    QTimer.singleShot(50, look)
+    try:
+        dialog.exec()
+        assert seen == [("batch_update", True)]
+        assert QApplication.activeModalWidget() is None
+    finally:
+        guide.release()
+        window.close()

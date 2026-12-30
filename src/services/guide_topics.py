@@ -11,6 +11,7 @@ when a step names a button that no longer exists.
 
 from __future__ import annotations
 
+from functools import lru_cache
 import json
 from pathlib import Path
 import re
@@ -143,9 +144,11 @@ GUIDE_TOPICS: list[dict[str, Any]] = [
         "download_filter", "leader", "Tải PLM, R3 và lọc luôn trong một lần", "PLM・R3をダウンロードし、そのままフィルターする", "一次完成PLM、R3下载与过滤",
         "tai bom|download plm|tai plm|tai r3|tai sap|loc tu dong|buoc 2|ダウンロード|下载",
         ("leader.step2.btn_download_plm", "Ở Bước 2, bấm **{}** (`Ctrl+D`).", "ステップ2で**{}**（`Ctrl+D`）を押します。", "在步骤2点击**{}**（`Ctrl+D`）。"),
+        ("plm_download.btn_paste", "Xem ô danh sách mã máy. Còn trống thì copy mã từ Excel rồi bấm **{}**.", "機種コード欄を確認します。空ならExcelからコピーして**{}**を押します。", "查看机型代码栏。若为空，从Excel复制后点击**{}**。"),
         ("plm_download.chk_apply_bolocbom", "Giữ dấu tích ở ô **{}**.", "**{}**のチェックを入れたままにします。", "保持勾选**{}**。"),
         ("plm_download.btn_both", "Bấm **{}**.", "**{}**を押します。", "点击**{}**。"),
         ("", "Nếu hiện cửa sổ hỏi bộ luật, xem việc “Chọn bộ luật lọc cho dòng máy mới”.", "ルールの確認画面が出たら、「新しい機種のフィルタールールを選ぶ」を見てください。", "若弹出规则确认窗口，请参阅“为新机型选择过滤规则”。"),
+        ("", "Mỗi mã máy mất khoảng 2 phút. Đừng thao tác trên trình duyệt và SAP mà chương trình tự mở.", "1機種あたり約2分です。ソフトが開いたブラウザーとSAPは操作しないでください。", "每个机型约需2分钟。请勿操作程序自动打开的浏览器和SAP。"),
         ("", "Chạy xong, đọc phần tóm tắt: mã nào **chưa được lọc** và file nằm ở đường dẫn nào đều ghi rõ ở đó.",
          "終わったら要約を読みます。**フィルターされなかった**コードと保存先のパスが書かれています。", "完成后阅读摘要：其中写明哪些代码**未过滤**以及文件保存路径。"),
         image="g01_plm_download_tc24.png",
@@ -314,7 +317,7 @@ GUIDE_TOPICS: list[dict[str, Any]] = [
         "language_theme", "everyone", "Đổi ngôn ngữ, nền sáng hoặc tối", "言語・ライト／ダークを切り替える", "切换语言、浅色或深色",
         "ngon ngu|tieng nhat|tieng trung|nen toi|giao dien|言語|テーマ|语言|主题",
         ("app.menu.language", "Mở menu **{}** và chọn ngôn ngữ. Màn hình đổi ngay.", "メニュー**{}**で選びます。すぐに切り替わります。", "打开菜单**{}**选择语言，立即生效。"),
-        ("app.action.toggle_theme", "Bấm **{}** (`Ctrl+T`) để đổi nền.", "**{}**（`Ctrl+T`）で背景を切り替えます。", "点击**{}**（`Ctrl+T`）切换背景。"),
+        ("app.action.theme_light", "Bấm nút **{}** trên thanh công cụ để đổi nền. Tên nút cho biết nền đang dùng.", "ツールバーの**{}**を押すと背景が切り替わります。ボタン名は現在の背景です。", "点击工具栏的**{}**切换背景。按钮名称表示当前背景。"),
     ),
     _topic(
         "update_app", "everyone", "Cập nhật chương trình", "ソフトを更新する", "更新程序",
@@ -340,12 +343,23 @@ ROLE_TITLES = {
 }
 
 
+@lru_cache(maxsize=2048)
+def _plain(text: str) -> str:
+    """Drop icons, doubled `&` and trailing dots."""
+    text = "".join(ch for ch in text.replace("&&", "&") if unicodedata.category(ch) not in ("So", "Sk", "Cn", "Co", "Mn", "Cf"))
+    return re.sub(r"\s+", " ", text).strip(" .…")
+
+
 def button_label(text: str) -> str:
     """Turn an i18n label into what the user reads on the button: no icon, no `&&`, no `{count}` part."""
     text = re.sub(r"\s*[（(][^()（）]*\{\w+\}[^()（）]*[)）]", "", text.replace("&&", "&"))
-    text = re.sub(r"\{\w+\}", "N", text)
-    text = "".join(ch for ch in text if unicodedata.category(ch) not in ("So", "Sk", "Cn", "Co", "Mn", "Cf"))
-    return re.sub(r"\s+", " ", text).strip(" .…")
+    return _plain(re.sub(r"\{\w+\}", "N", text))
+
+
+def is_label(shown: str, text: str) -> bool:
+    """Whether the words on a button come from i18n `text`, whatever number stands in place of `{count}`."""
+    parts = re.split(r"\{\w+\}", _plain(text))
+    return bool(_plain(text)) and re.fullmatch(".+?".join(map(re.escape, parts)), _plain(shown)) is not None
 
 
 def render_topics(locales: dict[str, dict[str, str]]) -> list[dict[str, Any]]:

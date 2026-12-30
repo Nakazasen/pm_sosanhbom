@@ -369,6 +369,13 @@ class PLMTreeParser:
                 default_idx=detected_mapping.get("level", 1),
             )
 
+        child_col = detected_mapping.get("has_children")
+        if header_row_idx >= 0 and child_col is not None and child_col < len(all_rows[header_row_idx]):
+            if "assembly" in _clean_str(all_rows[header_row_idx][child_col]).lower():
+                # Teamcenter also flags single parts as assemblies; the standardized file (and so filtering during
+                # download) goes by the child rows, so a raw export must be read the same way.
+                del detected_mapping["has_children"]
+
         skip_row_indices: set[int] | None = None
         if is_first_sheet and header_row_idx >= 0:
             cm0_res = extract_tc24_removed_row_indices(

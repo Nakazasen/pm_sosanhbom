@@ -21,10 +21,14 @@ import pandas as pd
 import pytest
 
 import os
+import tempfile
 
 # Unit tests must not launch real Excel; set SSBOM_TEST_REAL_EXCEL=1 to exercise the COM path.
 if os.environ.get("SSBOM_TEST_REAL_EXCEL") != "1":
     os.environ["SSBOM_DISABLE_EXCEL_COM"] = "1"
+
+# Path.home() holds the personal ~/.ssbom/config.json: tests must neither read nor change the theme and projects in it.
+os.environ["USERPROFILE"] = os.environ["HOME"] = tempfile.mkdtemp(prefix="ssbom_test_home_")
 
 
 @pytest.fixture(autouse=True)

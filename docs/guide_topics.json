@@ -548,6 +548,12 @@
     "zh": "在步骤2点击**自动下载BOM (PLM TC24 / SAP R3)**（`Ctrl+D`）。"
    },
    {
+    "control": "plm_download.btn_paste",
+    "vi": "Xem ô danh sách mã máy. Còn trống thì copy mã từ Excel rồi bấm **Dán từ Clipboard**.",
+    "ja": "機種コード欄を確認します。空ならExcelからコピーして**貼り付け**を押します。",
+    "zh": "查看机型代码栏。若为空，从Excel复制后点击**从剪贴板粘贴**。"
+   },
+   {
     "control": "plm_download.chk_apply_bolocbom",
     "vi": "Giữ dấu tích ở ô **Tự động áp dụng Bộ lọc BOM (BolocBom) theo từng loại máy ngay sau khi tải**.",
     "ja": "**取得直後に各 Model の BOM フィルター (BolocBom) を自動適用する**のチェックを入れたままにします。",
@@ -564,6 +570,12 @@
     "vi": "Nếu hiện cửa sổ hỏi bộ luật, xem việc “Chọn bộ luật lọc cho dòng máy mới”.",
     "ja": "ルールの確認画面が出たら、「新しい機種のフィルタールールを選ぶ」を見てください。",
     "zh": "若弹出规则确认窗口，请参阅“为新机型选择过滤规则”。"
+   },
+   {
+    "control": "",
+    "vi": "Mỗi mã máy mất khoảng 2 phút. Đừng thao tác trên trình duyệt và SAP mà chương trình tự mở.",
+    "ja": "1機種あたり約2分です。ソフトが開いたブラウザーとSAPは操作しないでください。",
+    "zh": "每个机型约需2分钟。请勿操作程序自动打开的浏览器和SAP。"
    },
    {
     "control": "",
@@ -1385,10 +1397,10 @@
     "zh": "打开菜单**语言 (Language)**选择语言，立即生效。"
    },
    {
-    "control": "app.action.toggle_theme",
-    "vi": "Bấm **Đổi Giao Diện Sáng/Tối** (`Ctrl+T`) để đổi nền.",
-    "ja": "**ライト/ダーク切替**（`Ctrl+T`）で背景を切り替えます。",
-    "zh": "点击**切换浅色/深色主题**（`Ctrl+T`）切换背景。"
+    "control": "app.action.theme_light",
+    "vi": "Bấm nút **Giao diện: Sáng [Ctrl+T]** trên thanh công cụ để đổi nền. Tên nút cho biết nền đang dùng.",
+    "ja": "ツールバーの**テーマ: ライト [Ctrl+T]**を押すと背景が切り替わります。ボタン名は現在の背景です。",
+    "zh": "点击工具栏的**主题: 浅色 [Ctrl+T]**切换背景。按钮名称表示当前背景。"
    }
   ],
   "image": ""

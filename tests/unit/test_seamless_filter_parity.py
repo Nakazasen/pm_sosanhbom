@@ -103,3 +103,29 @@ def test_shared_write_is_reported_as_success_when_cache_copy_fails(
         return "saved"
 
     assert mgr._execute_dual_write(_write) == (True, "saved", False)
+
+
+def test_raw_export_flagging_a_single_part_as_assembly_is_filtered_like_the_standardized_file(tmp_path) -> None:
+    """Refiltering the raw backup kept parts Teamcenter calls an assembly although they have no child rows."""
+    import openpyxl
+
+    from src.core.model_pruner import ModelPruner, ModelRule
+
+    def write(name: str, header: list, flag_column: list) -> object:
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.append(header)
+        for (level, code, item), flag in zip(parts, flag_column):
+            ws.append([level, "Parts", code, flag, 1, item])
+        wb.save(tmp_path / name)
+        return tmp_path / name
+
+    parts = [(0, "T10C4C3NL0", "MFP"), (1, "302YJ00001", "CASE UNIT"), (2, "302YJ14A20", "SEAL CASE DLP B"), (2, "302YJ14580", "SPRING")]
+    raw = write("raw.xlsx", ["Level", "Item Type", "Item Id", "Assembly Indicator", "Quantity", "Item Name"], ["Fixed Assembly"] * 3 + [None])
+    std = write("std.xlsx", ["Level", "Item Type", "Item Id", "Has Children", "Quantity", "Item Name"], ["True", "True", "False", "False"])
+    rules = [ModelRule(item_name="CASE DLP", match_mode="Part_name")]
+    kept = []
+    for path in (raw, std):
+        ModelPruner().prune_file(path, rules=rules, create_backup=False)
+        kept.append([row[2] for row in openpyxl.load_workbook(path).active.iter_rows(min_row=2, values_only=True)])
+    assert kept[0] == kept[1] == ["T10C4C3NL0", "302YJ00001", "302YJ14580"]

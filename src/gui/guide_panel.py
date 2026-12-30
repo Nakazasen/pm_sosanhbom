@@ -15,15 +15,18 @@ from PyQt6.QtGui import QIcon
 from PyQt6.QtWidgets import (
     QAbstractButton,
     QApplication,
+    QComboBox,
+    QDialog,
     QDockWidget,
+    QFileDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
     QListWidget,
     QListWidgetItem,
-    QMainWindow,
     QMenuBar,
+    QMessageBox,
     QPushButton,
     QScrollArea,
     QStackedWidget,
@@ -34,10 +37,12 @@ from PyQt6.QtWidgets import (
 
 from src.core.path_utils import get_asset_path
 from src.gui.styles import get_theme_manager
-from src.services.guide_topics import ROLE_TITLES, button_label, render_topics
+from src.services.guide_topics import ROLE_TITLES, button_label, is_label, render_topics
 from src.ui.i18n import get_i18n, t
 
 AVATAR_FILE = "staff_so_sanh_bom.svg"
+# Buttons whose words change with their state
+SAME_BUTTON = {"app.action.theme_light": ("app.action.theme_dark",)}
 # Jobs that belong to the screen in front of the user: leader steps 1-4, then the member screen
 SCREEN_TOPICS: dict[str, tuple[str, ...]] = {
     "leader1": ("leader_flow", "new_project", "resume", "pcd_plan", "roster", "new_model", "first_setup"),
@@ -100,28 +105,52 @@ class _Spotlight(QFrame):
             self.deleteLater()
 
 
-def find_control(label: str) -> tuple[QWidget, QRect] | None:
-    """The visible button, tab or menu showing `label`, looking in the active window first."""
-    if not label:
-        return None
-    active = QApplication.activeWindow()
+def find_control(text: str) -> tuple[QWidget, QRect] | None:
+    """The visible button, tab, choice, menu or window named by the i18n `text`, looking in the active window first."""
+    active = QApplication.activeModalWidget() or QApplication.activeWindow()
     windows = [w for w in QApplication.topLevelWidgets() if w.isVisible()]
     windows.sort(key=lambda w: w is not active)
     for window in windows:
         for tabs in window.findChildren(QTabBar):
             for i in range(tabs.count()):
-                if tabs.isVisible() and button_label(tabs.tabText(i)) == label:
+                if tabs.isVisible() and is_label(tabs.tabText(i), text):
                     return tabs, tabs.tabRect(i)
         for button in window.findChildren(QAbstractButton):
-            if button.isVisible() and button_label(button.text()) == label and not button.property("guide_own"):
+            if button.isVisible() and is_label(button.text(), text) and not button.property("guide_own"):
                 return button, button.rect()
+        for combo in window.findChildren(QComboBox):
+            if combo.isVisible() and any(is_label(combo.itemText(i), text) for i in range(combo.count())):
+                return combo, combo.rect()
         for bar in window.findChildren(QMenuBar):
             for action in bar.actions():
-                menu = action.menu()
-                inside = [button_label(a.text()) for a in menu.actions()] if menu else []
-                if bar.isVisible() and label in (button_label(action.text()), *inside):
+                inside = [a.text() for a in action.menu().actions()] if action.menu() else []
+                if bar.isVisible() and any(is_label(name, text) for name in (action.text(), *inside)):
                     return bar, bar.actionGeometry(action)
+        if isinstance(window, QDialog) and is_label(window.windowTitle(), text):
+            return window, window.rect().adjusted(8, 8, -8, -8)
     return None
+
+
+class _DialogGuide(QWidget):
+    """The same job beside an open dialog: a modal dialog blocks the main window, but not its own children."""
+
+    def __init__(self, dialog: QDialog, topic_id: str) -> None:
+        super().__init__(dialog, Qt.WindowType.Tool | Qt.WindowType.WindowTitleHint | Qt.WindowType.WindowCloseButtonHint)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        self.setWindowTitle(t("guide.title"))
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        self.panel = GuidePanel(self, follow_dialogs=False)
+        self.panel.setTitleBarWidget(QWidget())
+        layout.addWidget(self.panel)
+        self.panel.show_topic(topic_id)
+        frame, area = dialog.frameGeometry(), dialog.screen().availableGeometry()
+        width, height = 340, min(max(frame.height(), 460), area.height() - 60)
+        right = frame.right() + 8
+        left = right if right + width <= area.right() else max(area.left(), frame.left() - width - 8)
+        if left < frame.right() and left + width > frame.left():  # no room beside it: keep to the screen edge
+            left = area.right() - width
+        self.setGeometry(left, max(area.top() + 30, min(frame.top() + 30, area.bottom() - height)), width, height)
 
 
 class GuidePanel(QDockWidget):
@@ -129,7 +158,7 @@ class GuidePanel(QDockWidget):
 
     open_full_guide = pyqtSignal()
 
-    def __init__(self, parent: QMainWindow | None = None) -> None:
+    def __init__(self, parent: QWidget | None = None, *, follow_dialogs: bool = True) -> None:
         super().__init__(parent)
         self.setObjectName("guidePanel")
         self.setAllowedAreas(Qt.DockWidgetArea.RightDockWidgetArea | Qt.DockWidgetArea.LeftDockWidgetArea)
@@ -200,7 +229,20 @@ class GuidePanel(QDockWidget):
 
         get_theme_manager().theme_changed.connect(self._on_theme)
         get_i18n().subscribe(self.retranslate_ui)
+        self._follow_dialogs = follow_dialogs
+        if follow_dialogs:
+            QApplication.instance().focusWindowChanged.connect(self._on_focus_window)
         self.retranslate_ui()
+
+    def _on_focus_window(self, _window: object) -> None:
+        """When a dialog opens during a job, show the steps next to it (once per dialog)."""
+        dialog = QApplication.activeModalWidget()
+        if not self._topic_id or self.isHidden() or not isinstance(dialog, QDialog):
+            return
+        if isinstance(dialog, (QMessageBox, QFileDialog)) or dialog.property("guide_shown"):
+            return
+        dialog.setProperty("guide_shown", True)
+        _DialogGuide(dialog, self._topic_id).show()
 
     # ---- What is shown ---------------------------------------------------------------------------------------
 
@@ -326,10 +368,10 @@ class GuidePanel(QDockWidget):
 
     def point_at(self, control: str) -> bool:
         """Blink a frame around the real button, or say why it is not on the screen yet."""
-        label = button_label(get_i18n().catalogs[get_i18n().current_language][control])
-        found = find_control(label)
+        texts = [get_i18n().catalogs[get_i18n().current_language][key] for key in (control, *SAME_BUTTON.get(control, ()))]
+        found = next(filter(None, map(find_control, texts)), None)
         if found is None:
-            self.lbl_note.setText(t("guide.not_on_screen", name=label))
+            self.lbl_note.setText(t("guide.not_on_screen", name=button_label(texts[0])))
             self.lbl_note.show()
             return False
         self.lbl_note.hide()
@@ -348,4 +390,9 @@ class GuidePanel(QDockWidget):
             get_theme_manager().theme_changed.disconnect(self._on_theme)
         except (TypeError, RuntimeError):
             pass
+        if self._follow_dialogs:
+            try:
+                QApplication.instance().focusWindowChanged.disconnect(self._on_focus_window)
+            except (AttributeError, TypeError, RuntimeError):
+                pass
         get_i18n().unsubscribe(self.retranslate_ui)
